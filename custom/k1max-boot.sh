@@ -11,6 +11,11 @@ if [ -d /usr/data/klipper/klippy/plugins ]; then
     for f in $C/*.py; do
         ln -sf $f /usr/data/klipper/klippy/plugins/$(basename $f)
     done
+    # klipper-phase-correction, where it is installed ([phase_correction] in tuning.cfg)
+    if [ -d /usr/data/phase-correction/phase_correction ]; then
+        ln -sfn /usr/data/phase-correction/phase_correction \
+            /usr/data/klipper/klippy/plugins/phase_correction
+    fi
 fi
 
 # retire Pellcorp's time-based Bed_Warp_Stabilisation (Adaptive Glass Soak

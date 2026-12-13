@@ -8,7 +8,125 @@
 #
 # Lives in pellcorp-overrides/custom and is symlinked into klippy/plugins.
 #
+# Works on Pellcorp's Kalico aug2026 and nov2026. nov2026 differs: the load
+# cell probe has no LOAD_CELL_PROBE command of its own any more (only PROBE
+# PROBE=load_cell_probe; _connect registers LOAD_CELL_PROBE so the macros keep
+# working), axis_twist_compensation is a mesh per probe (and leaves the load
+# cell alone by itself), and probes live in probe_list.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import importlib
+
+
+def load_cell_probe(printer):
+    """The load cell's probe object (last_z_result, cmd_PROBE) or None."""
+    lcp = printer.lookup_object("load_cell_probe", None)
+    if lcp is None:
+        return None
+    get = getattr(lcp, "get_printer_probe", None)
+    if get is not None:                                     # aug2026
+        return get()
+    pl = printer.lookup_object("probe_list", None)          # nov2026
+    return pl.get_probe("load_cell_probe") if pl is not None else None
+
+
+class _LegacyTwist:
+    """aug2026: one X table (z_compensations) inside the module."""
+
+    def __init__(self, atc):
+        self.atc = atc
+
+    def calibrate_spots(self):
+        a = self.atc
+        return a.calibrate_start_x, a.calibrate_end_x, a.calibrate_y
+
+    def current(self):
+        return list(self.atc.z_compensations)
+
+    def save(self):
+        a = self.atc
+        return (list(a.z_compensations), a.compensation_start_x,
+                a.compensation_end_x)
+
+    def restore(self, st):
+        a = self.atc
+        a.z_compensations, a.compensation_start_x, a.compensation_end_x = st
+
+    def clear(self):
+        self.atc.clear_compensations("X")
+
+    def apply(self, comp, start, end, error):
+        a = self.atc
+        a.z_compensations = comp
+        a.compensation_start_x = start
+        a.compensation_end_x = end
+
+
+class _LegacyValues:
+    """Just enough of a config section for nov2026's _import_legacy_mesh."""
+
+    def __init__(self, printer, error, values):
+        self.printer, self.error, self.values = printer, error, values
+
+    def get_printer(self):
+        return self.printer
+
+    def getlists(self, option, default=None, parser=float, **kw):
+        v = self.values.get(option)
+        return default if v is None else [parser(x) for x in v]
+
+    def getfloat(self, option, default=None, **kw):
+        return self.values.get(option, default)
+
+
+class _MeshTwist:
+    """nov2026: a compensation mesh per probe; the X table of the
+    [axis_twist_compensation] section (z_compensations) is still read and
+    turned into the default probe's mesh at start, as long as that probe has
+    no mesh of its own saved. The table is applied the same way here."""
+
+    def __init__(self, printer, atc, last):
+        self.printer, self.atc = printer, atc
+        self.probe = printer.lookup_object("probe_list").get_default_probe()
+        self.last = last
+        self.module = importlib.import_module(type(atc).__module__)
+
+    def calibrate_spots(self):
+        c = self.atc.config
+        return (c.getfloat("calibrate_start_x"), c.getfloat("calibrate_end_x"),
+                c.getfloat("calibrate_y"))
+
+    def current(self):
+        if self.last is not None:
+            return list(self.last)
+        return self.atc.config.getlists("z_compensations", [], parser=float)
+
+    def _comp(self):
+        return self.atc.get_compensation(self.probe)
+
+    def save(self):
+        c = self._comp()
+        return c.mesh if c is not None else None
+
+    def restore(self, st):
+        c = self._comp()
+        if c is not None:
+            c.mesh = st
+
+    def clear(self):
+        c = self._comp()
+        if c is not None:
+            c.mesh = None
+
+    def apply(self, comp, start, end, error):
+        mesh = self.module._import_legacy_mesh(_LegacyValues(
+            self.printer, error, {"z_compensations": comp,
+                                  "compensation_start_x": start,
+                                  "compensation_end_x": end}), self.probe)
+        c = self._comp()
+        if c is None:
+            c = self.atc._create_compensation(self.probe, error)
+        c.mesh = mesh
 
 
 def _solve(a, b):
@@ -71,6 +189,9 @@ class TwistTouch:
         self.applied = False
         # never apply a result this far from the current values
         self.max_change = config.getfloat("max_change", 0.1, above=0.0)
+        # nov2026: the table applied in this session (the config still holds
+        # the one from the start)
+        self.last_table = None
         self.gcode = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("klippy:connect", self._connect)
         self.gcode.register_command(
@@ -80,6 +201,9 @@ class TwistTouch:
         )
 
     def _connect(self):
+        if self.printer.lookup_object("probe_list", None) is not None:
+            self._connect_nov2026()
+            return
         # Pellcorp's probe.py adds the axis twist compensation to every probe
         # result, the load cell touch included. The compensation corrects the
         # Microprobe against the nozzle; on the nozzle's own touch it would
@@ -102,6 +226,23 @@ class TwistTouch:
 
         pp._probe = _probe
 
+    def _connect_nov2026(self):
+        # The compensation is per probe here: the load cell gets none, so no
+        # patch. Its LOAD_CELL_PROBE command is gone (PROBE PROBE=
+        # load_cell_probe instead, which aug2026 would ignore and probe with
+        # the Microprobe): give the macros their command back.
+        pp = load_cell_probe(self.printer)
+        if pp is None or "LOAD_CELL_PROBE" in self.gcode.ready_gcode_handlers:
+            return
+        self.gcode.register_command(
+            "LOAD_CELL_PROBE", pp.cmd_PROBE,
+            desc="Probe with the load cells (PROBE PROBE=load_cell_probe)")
+
+    def _twist(self, atc):
+        if hasattr(atc, "z_compensations"):
+            return _LegacyTwist(atc)
+        return _MeshTwist(self.printer, atc, self.last_table)
+
     def _run(self, script):
         self.gcode.run_script_from_command(script)
 
@@ -118,9 +259,12 @@ class TwistTouch:
         if atc is None:
             raise gcmd.error("AXIS_TWIST_TOUCH_CALIBRATE: no [axis_twist_compensation]")
         probe = self.printer.lookup_object("probe")
-        lc = self.printer.lookup_object("load_cell_probe").get_printer_probe()
+        lc = load_cell_probe(self.printer)
+        if lc is None:
+            raise gcmd.error("AXIS_TWIST_TOUCH_CALIBRATE: no load cell probe")
+        tw = self._twist(atc)
         x_off, y_off = probe.get_offsets()[:2]
-        x0, x1, y = atc.calibrate_start_x, atc.calibrate_end_x, atc.calibrate_y
+        x0, x1, y = tw.calibrate_spots()
         n = self.points
         xs = [x0 + (x1 - x0) * i / (n - 1) for i in range(n)]
         samples = gcmd.get_int("SAMPLES", self.samples, minval=1)
@@ -155,22 +299,17 @@ class TwistTouch:
         bed_mesh = self.printer.lookup_object("bed_mesh", None)
         mesh = bed_mesh.get_mesh() if bed_mesh is not None else None
 
-        old = (
-            list(atc.z_compensations),
-            atc.compensation_start_x,
-            atc.compensation_end_x,
-        )
+        old_table = tw.current()
+        old = tw.save()
 
         def restore(msg):
-            atc.z_compensations = old[0]
-            atc.compensation_start_x = old[1]
-            atc.compensation_end_x = old[2]
+            tw.restore(old)
             gcmd.respond_info(
                 "Axis twist: %s, keeping the current compensation" % (msg,)
             )
 
         # measure without any compensation applied
-        atc.clear_compensations("X")
+        tw.clear()
         gcmd.respond_info(
             "Axis twist: %d spots X%.0f-X%.0f at Y%.0f, %d passes%s"
             % (n, x0, x1, y, self.passes,
@@ -230,8 +369,8 @@ class TwistTouch:
             except Exception as e:
                 lidar_err = e
         try:
-            self._probe_result(gcmd, atc, meas, n, xs, x0, x1, x_off, old,
-                               restore)
+            self._probe_result(gcmd, tw, meas, n, xs, x0, x1, x_off,
+                               old_table, restore)
         except Exception:
             if not self.applied:
                 restore("applying the result failed")
@@ -239,7 +378,7 @@ class TwistTouch:
         if lidar_err is not None:
             raise gcmd.error("LiDAR twist: not saved (%s)" % (lidar_err,))
 
-    def _probe_result(self, gcmd, atc, meas, n, xs, x0, x1, x_off, old,
+    def _probe_result(self, gcmd, tw, meas, n, xs, x0, x1, x_off, old_table,
                       restore):
         try:
             means, offsets, drift, res = fit_twist(meas, n, self.passes)
@@ -258,17 +397,16 @@ class TwistTouch:
             return
         avg = sum(means) / len(means)
         comp = [avg - m for m in means]
-        if len(old[0]) == len(comp):
-            change = max(abs(a - b) for a, b in zip(comp, old[0]))
+        if len(old_table) == len(comp):
+            change = max(abs(a - b) for a, b in zip(comp, old_table))
             if change > self.max_change:
                 restore("result differs %.3fmm from the current values" % (change,))
                 return
         # Klipper looks the value up by the nozzle X at the moment it probes,
         # which is the spot minus the probe x_offset
         start, end = x0 - x_off, x1 - x_off
-        atc.z_compensations = comp
-        atc.compensation_start_x = start
-        atc.compensation_end_x = end
+        tw.apply(comp, start, end, gcmd.error)
+        self.last_table = list(comp)
         configfile = self.printer.lookup_object("configfile")
         section = "axis_twist_compensation"
         configfile.set(section, "z_compensations", ", ".join("%.6f" % c for c in comp))

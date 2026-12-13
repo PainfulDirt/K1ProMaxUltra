@@ -3087,8 +3087,7 @@ class Lidar:
     def cmd_LIDAR_TIMING(self, gcmd):
         toolhead = self.printer.lookup_object("toolhead")
         mcu = self.printer.lookup_object("mcu")
-        trapq = self.printer.lookup_object("motion_report").trapqs[
-            "toolhead"]
+        trapq = self._toolhead_trapq()
         z0 = gcmd.get_float("Z", self.scan_z)
         dz = gcmd.get_float("DZ", 1.5, above=0.3, maxval=2.0)
         speed = gcmd.get_float("SPEED", 5.0, above=0.2, maxval=10.0)
@@ -3187,6 +3186,43 @@ class Lidar:
         xo, yo = self._xo(z), self._yo(z)
         dx = [self._skewed([0.0, y - yo, z])[0] for y in (y0, y1)]
         return lo + xo - min(dx) + margin, hi + xo - max(dx) - margin
+
+    # Kalico API differences, aug2026 (motion_report.trapqs, load cell probe
+    # with its own LOAD_CELL_PROBE command, axis_twist_compensation
+    # z_compensations) vs nov2026 (dtrapqs, one PROBE command with
+    # PROBE=<name>, mesh-based twist compensation per probe). Each works on
+    # both.
+    def _toolhead_trapq(self):
+        mr = self.printer.lookup_object("motion_report")
+        d = getattr(mr, "dtrapqs", None)
+        return (d if d is not None else mr.trapqs)["toolhead"]
+
+    def _load_cell(self, gcmd):
+        """(probe object with last_z_result, probe command) of the load
+        cell probe."""
+        lcp = self.printer.lookup_object("load_cell_probe", None)
+        if lcp is None:
+            raise gcmd.error("LiDAR: no [load_cell_probe]")
+        get = getattr(lcp, "get_printer_probe", None)
+        if get is not None:
+            return get(), "LOAD_CELL_PROBE"
+        pl = self.printer.lookup_object("probe_list", None)
+        pp = pl.get_probe("load_cell_probe") if pl is not None else None
+        if pp is None:
+            raise gcmd.error("LiDAR: load cell probe not registered")
+        return pp, "PROBE PROBE=%s" % (pp.probe_name,)
+
+    def _probe_twist_on(self):
+        """Is the probe's (Microprobe's) axis twist compensation active?"""
+        atc = self.printer.lookup_object("axis_twist_compensation", None)
+        if atc is None:
+            return False
+        if hasattr(atc, "z_compensations"):
+            return bool(atc.z_compensations)
+        pl = self.printer.lookup_object("probe_list", None)
+        p = pl.get_default_probe() if pl is not None else None
+        c = atc.get_compensation(p) if p is not None else None
+        return bool(c is not None and getattr(c, "mesh", None) is not None)
 
     def _check_reach(self, gcmd, segs, z=None, need_homed=True):
         """segs: (x0, y0, x1, y1) lines the toolhead will follow, nozzle
@@ -3691,10 +3727,7 @@ class Lidar:
         heater off just for each touch (its switching disturbs the load
         cells; a few seconds don't cool the bed). Returns [(x, y, z, time,
         is_ref)]."""
-        lcp = self.printer.lookup_object("load_cell_probe", None)
-        if lcp is None:
-            raise gcmd.error("LiDAR: no [load_cell_probe]")
-        lc = lcp.get_printer_probe()
+        lc, lcmd = self._load_cell(gcmd)
         bm = self.printer.lookup_object("bed_mesh")
         if ref is None:
             ref = list(bm.bmc.zero_ref_pos or (153.0, 173.3))
@@ -3720,12 +3753,12 @@ class Lidar:
         try:
             run("G90\nG0 Z5 F900")
             # the first nozzle tap after a wipe reads off: throw it away
-            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%sLOAD_CELL_PROBE"
-                " SAMPLES=1\n%sG0 Z5 F900" % (ref[0], ref[1], off, on))
+            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%s%s"
+                " SAMPLES=1\n%sG0 Z5 F900" % (ref[0], ref[1], off, lcmd, on))
             for k, (x, y) in enumerate(order):
                 run("G0 Z5 F900\nG0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%s"
-                    "LOAD_CELL_PROBE SAMPLES=%d SAMPLES_RESULT=median\n%s"
-                    "G0 Z5 F900" % (x, y, off, samples, on))
+                    "%s SAMPLES=%d SAMPLES_RESULT=median\n%s"
+                    "G0 Z5 F900" % (x, y, off, lcmd, samples, on))
                 out.append((x, y, lc.last_z_result, self.reactor.monotonic(),
                             (x, y) == tuple(ref)))
                 gcmd.respond_info("  touch %d/%d X%.1f Y%.1f: z %.4f" % (
@@ -3768,8 +3801,7 @@ class Lidar:
         the same scan, its frames added to the few it has."""
         toolhead = self.printer.lookup_object("toolhead")
         mcu = self.printer.lookup_object("mcu")
-        trapq = self.printer.lookup_object("motion_report").trapqs[
-            "toolhead"]
+        trapq = self._toolhead_trapq()
         period, lo, hi, src = self._timing(self.scan_level)
         lag = self.moving_lag
         xo, yo = self._xo(z), self._yo(z)
@@ -4006,8 +4038,7 @@ class Lidar:
                                                        minval=2.0))
         except self.printer.command_error as e:
             raise gcmd.error("MESH_COMPARE: %s" % (e,))
-        atc = self.printer.lookup_object("axis_twist_compensation", None)
-        tw = bool(atc is not None and atc.z_compensations)
+        tw = self._probe_twist_on()
         gcmd.respond_info(
             "MESH_COMPARE %s - %s over X%.0f-%.0f Y%.0f-%.0f (%d points):\n"
             "  offset %+.1f um, plane X %+.1f Y %+.1f um/100mm\n"
@@ -4073,7 +4104,6 @@ class Lidar:
                                  " repeat<level>)" % (m,))
             plans.append((m, o))
         bm = self.printer.lookup_object("bed_mesh")
-        atc = self.printer.lookup_object("axis_twist_compensation", None)
         run = self.gcode.run_script_from_command
         stamp = time.strftime("%Y%m%d-%H%M%S")
         done = []      # (name, profile, seconds, note, own touches)
@@ -4086,7 +4116,7 @@ class Lidar:
                     " MESH_MAX=%.1f,%.1f PROBE_COUNT=12,12" % (
                         prof, area["x0"], area["y0"], area["x1"],
                         area["y1"]))
-                tw = bool(atc is not None and atc.z_compensations)
+                tw = self._probe_twist_on()
                 note = "axis twist compensation %s" % (
                     "ON" if tw else "OFF (carries the X-beam twist)")
                 self.mesh_info[prof] = {
@@ -4222,10 +4252,7 @@ class Lidar:
             self.reactor.monotonic())["state"]
         if state in ("printing", "paused"):
             raise gcmd.error("LiDAR: not while a print is running")
-        lcp = self.printer.lookup_object("load_cell_probe", None)
-        if lcp is None:
-            raise gcmd.error("LiDAR: no [load_cell_probe]")
-        lc = lcp.get_printer_probe()
+        lc, lcmd = self._load_cell(gcmd)
         z = gcmd.get_float("Z", self.scan_z)
         axis = gcmd.get("AXIS", "X").upper()
         if axis not in ("X", "Y"):
@@ -4292,13 +4319,13 @@ class Lidar:
         try:
             run("G90\nG0 Z5 F900")
             # the first nozzle tap after a wipe reads off: throw it away
-            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\nLOAD_CELL_PROBE SAMPLES=1"
-                "\nG0 Z5 F900" % spots[0])
+            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%s SAMPLES=1"
+                "\nG0 Z5 F900" % (spots[0][0], spots[0][1], lcmd))
             for p in range(passes):
                 for x, y in (spots if p % 2 == 0 else spots[::-1]):
                     run("G0 Z5 F900\nG0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%s"
-                        "LOAD_CELL_PROBE SAMPLES=%d SAMPLES_RESULT=median\n"
-                        "G0 Z5 F900%s" % (x, y, off, samples, on))
+                        "%s SAMPLES=%d SAMPLES_RESULT=median\n"
+                        "G0 Z5 F900%s" % (x, y, off, lcmd, samples, on))
                     nz = lc.last_z_result
                     h = self.twist_reading(x, y, z)
                     diffs[(x, y)].append((self.reactor.monotonic(), h - nz))
@@ -4365,10 +4392,7 @@ class Lidar:
             self.reactor.monotonic())["state"]
         if state in ("printing", "paused"):
             raise gcmd.error("LiDAR: not while a print is running")
-        lcp = self.printer.lookup_object("load_cell_probe", None)
-        if lcp is None:
-            raise gcmd.error("LiDAR: no [load_cell_probe]")
-        lc = lcp.get_printer_probe()
+        lc, lcmd = self._load_cell(gcmd)
         z = gcmd.get_float("Z", self.scan_z)
         try:
             cnt = [int(v) for v in gcmd.get("COUNT", "7,5").split(",")]
@@ -4418,8 +4442,8 @@ class Lidar:
         try:
             run("G90\nG0 Z5 F900")
             # the first nozzle tap after a wipe reads off: throw it away
-            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\nLOAD_CELL_PROBE SAMPLES=1"
-                "\nG0 Z5 F900" % pts[0])
+            run("G0 X%.2f Y%.2f F9000\nG0 Z2 F900\n%s SAMPLES=1"
+                "\nG0 Z5 F900" % (pts[0][0], pts[0][1], lcmd))
             for p in range(passes):
                 for i, j in (order if p % 2 == 0 else order[::-1]):
                     x, y = xs[i], ys[j]
@@ -4436,7 +4460,7 @@ class Lidar:
                                     ", ".join("%.4f" % t for t in taps)))
                         if taps:
                             run("G91\nG0 Z1 F600\nG90")
-                        run("%sLOAD_CELL_PROBE SAMPLES=1%s" % (off, on))
+                        run("%s%s SAMPLES=1%s" % (off, lcmd, on))
                         taps.append(lc.last_z_result)
                         nz = agreeing_value(taps, MIN_AGREEING_TAPS, tol)
                     retaps += len(taps) - MIN_AGREEING_TAPS

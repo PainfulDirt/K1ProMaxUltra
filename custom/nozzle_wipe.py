@@ -34,6 +34,20 @@
 import random
 
 
+def _load_cell_probe(printer):
+    """The load cell's probe object (has last_z_result): Kalico aug2026 via
+    get_printer_probe(), nov2026 via probe_list. LOAD_CELL_PROBE itself is
+    registered by twist_touch.py on nov2026."""
+    lcp = printer.lookup_object("load_cell_probe")
+    get = getattr(lcp, "get_printer_probe", None)
+    if get is not None:
+        return get()
+    pp = printer.lookup_object("probe_list").get_probe("load_cell_probe")
+    if pp is None:
+        raise printer.command_error("NOZZLE_WIPE: no load cell probe")
+    return pp
+
+
 class NozzleWipe:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -137,7 +151,7 @@ class NozzleWipe:
             )
             z = probe.last_z_result - z_off
         else:
-            lc = self.printer.lookup_object("load_cell_probe").get_printer_probe()
+            lc = _load_cell_probe(self.printer)
             self._run(
                 "G0 Z5 F900\nG0 X%.2f Y%.2f F6000\nG0 Z1 F900\n"
                 "LOAD_CELL_PROBE SAMPLES=1\nG0 Z5 F900" % (x, y)
