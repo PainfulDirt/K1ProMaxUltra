@@ -4,10 +4,13 @@
 # few hundred samples a deploy isn't seen in time and PROBE fails with "Probe
 # triggered prior to movement" (2026-11-17: it cancelled a print in the glass
 # soak; 140 deploys in a row, hot and with only 60 ms to deploy, all worked).
-# PROBE_RETRY takes PROBE's parameters; on exactly that error it stows the
-# pin, lifts, waits, goes back to where the probe started and tries again.
-# Every other error stops as before. Retries are counted in variables.cfg
-# (probe_glitches).
+# PROBE_RETRY takes PROBE's parameters; on exactly that error, or on the
+# trsync "Communication timeout during homing" (a probe move whose trigger
+# message got lost), it stows the pin, lifts, waits, goes back to where the
+# probe started and tries again. Every other error stops as before. Retries
+# are counted in variables.cfg (probe_glitches / probe_comm_timeouts).
+# Before every attempt (first try and retries) the move queue is drained
+# (M400) and the printer waits 100 ms (G4 P100) so the probe starts settled.
 #
 #   [probe_retry]
 #   retries: 2         # extra tries per PROBE_RETRY (RETRIES= overrides)
@@ -18,7 +21,11 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-GLITCH = "triggered prior to movement"
+RETRIED = {"triggered prior to movement": "probe_glitches",
+           "Communication timeout during homing": "probe_comm_timeouts"}
+# console wording per error kind (the counter variable names the kind)
+WHAT = {"probe_glitches": "probe triggered before moving",
+        "probe_comm_timeouts": "communication timeout during homing"}
 OWN = ("RETRIES",)
 
 
@@ -32,17 +39,19 @@ class ProbeRetry:
         self.gcode = gcode
         gcode.register_command(
             "PROBE_RETRY", self.cmd_PROBE_RETRY,
-            desc="PROBE (same parameters) that retries the Microprobe's"
-                 " 'triggered prior to movement' glitch (RETRIES=)")
+            desc="PROBE (same parameters) that settles first (M400, G4 P100)"
+                 " and retries the Microprobe's 'triggered prior to"
+                 " movement' glitch and the trsync 'Communication timeout"
+                 " during homing' (RETRIES=)")
 
-    def _count(self):
+    def _count(self, var):
         sv = self.printer.lookup_object("save_variables", None)
         if sv is None:
             return None
         n = int((getattr(sv, "allVariables", None) or {}).get(
-            "probe_glitches", 0)) + 1
+            var, 0)) + 1
         self.gcode.run_script_from_command(
-            "SAVE_VARIABLE VARIABLE=probe_glitches VALUE=%d" % (n,))
+            "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (var, n))
         return n
 
     def cmd_PROBE_RETRY(self, gcmd):
@@ -55,10 +64,13 @@ class ProbeRetry:
         run = self.gcode.run_script_from_command
         for attempt in range(retries + 1):
             try:
+                run("M400\nG4 P100")
                 run(probe)
                 return
             except self.printer.command_error as e:
-                if GLITCH not in str(e) or attempt == retries:
+                var = next((v for t, v in RETRIED.items() if t in str(e)),
+                           None)
+                if var is None or attempt == retries:
                     raise
                 # Kalico ends the probe's multi-probe session only on the
                 # gcode:command_error event, which a caught error never
@@ -66,12 +78,13 @@ class ProbeRetry:
                 pr = self.printer.lookup_object("probe", None)
                 if getattr(pr, "multi_probe_pending", False):
                     pr.multi_probe_end()
-                n = self._count()
+                n = self._count(var)
                 gcmd.respond_info(
-                    "Microprobe: deploy glitch at X%.1f Y%.1f (%s), retry"
-                    " %d/%d%s" % (x, y, e, attempt + 1, retries,
+                    "Microprobe: %s at X%.1f Y%.1f (%s), retry"
+                    " %d/%d%s" % (WHAT.get(var, "probe error"), x, y, e,
+                                  attempt + 1, retries,
                                   "" if n is None else
-                                  ", %d so far (probe_glitches)" % (n,)))
+                                  ", %d so far (%s)" % (n, var)))
                 stow = self.stow if self.printer.lookup_object(
                     "gcode_macro %s" % (self.stow,), None) is not None \
                     else None

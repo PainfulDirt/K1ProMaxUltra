@@ -117,6 +117,11 @@ class NozzleWipe:
         self.gcode.register_command(
             "NOZZLE_SCRUB", self.cmd_NOZZLE_SCRUB, desc=self.cmd_NOZZLE_SCRUB_help
         )
+        self.gcode.register_command(
+            "NOZZLE_PREWIPE_DATA",
+            self.cmd_NOZZLE_PREWIPE_DATA,
+            desc=self.cmd_NOZZLE_PREWIPE_DATA_help,
+        )
 
     def get_status(self, eventtime):
         return {"active": self.active}
@@ -176,6 +181,63 @@ class NozzleWipe:
         except self.printer.command_error as e:
             gcmd.respond_info("Nozzle wipe skipped: %s" % (e,))
             self._run("G90\nG0 Z5 F900\nM106 S0")
+
+    cmd_NOZZLE_PREWIPE_DATA_help = (
+        "Data only: touch X Y with the load cells (not homing), then the"
+        " Microprobe on the same spot, and report the difference"
+    )
+
+    def cmd_NOZZLE_PREWIPE_DATA(self, gcmd):
+        # Called before the wipe, on the dirty nozzle, only to see how far off
+        # that touch is (START_REPORT STEP=prewipe). A failing touch must not
+        # stop the print start: whatever goes wrong is a message, never an
+        # error, and the nozzle is lifted again.
+        x = gcmd.get_float("X")
+        y = gcmd.get_float("Y")
+        try:
+            lc = _load_cell_probe(self.printer)
+            probe = self.printer.lookup_object("probe")
+            x_off, y_off, z_off = probe.get_offsets()[:3]
+            retry = self.printer.lookup_object("probe_retry", None)
+            self._run("G90\nG0 Z5 F900\nG0 X%.2f Y%.2f F6000" % (x, y))
+            # ONE tap, no retry, no scrub: BAD_PROBE_STRATEGY=IGNORE makes
+            # Kalico accept the tap whatever it classifies as (nov2026
+            # probe.py RetryPolicyFactory.customize / RetryState.
+            # evaluate_probe), so scrub_nozzle (the load cell's
+            # nozzle_scrubber_gcode = NOZZLE_SCRUB) is never reached. active
+            # also turns a NOZZLE_SCRUB call into a no-op, as a second guard
+            self.active = True
+            try:
+                self._run("LOAD_CELL_PROBE SAMPLES=1 BAD_PROBE_STRATEGY=IGNORE")
+            finally:
+                self.active = False
+            z_lc = lc.last_z_result
+            # the pin lands where the nozzle just touched
+            self._run(
+                "G0 Z5 F900\nG0 X%.2f Y%.2f F6000\n%s SAMPLES=3"
+                " SAMPLES_RESULT=median\nG0 Z5 F900"
+                % (x - x_off, y - y_off, "PROBE_RETRY" if retry else "PROBE")
+            )
+            # the formula of _LOAD_CELL_TOUCH_CHECK after LOAD_CELL_PROBE
+            # HOME=Z (Kalico makes the contact Z = the load cell's z_offset)
+            diff = probe.last_z_result - z_lc - z_off
+        except Exception as e:
+            gcmd.respond_info("pre-wipe data: not available: %s" % (e,))
+            try:
+                self._run("G90\nG0 Z5 F900")
+            except Exception:
+                pass
+            return
+        gcmd.respond_info(
+            "True Zero pre-wipe data: the dirty nozzle touches %+.3fmm off"
+            " the Microprobe" % (diff,)
+        )
+        report = self.printer.lookup_object("start_report", None)
+        if report is not None:
+            try:
+                report.step("prewipe", diff=round(diff, 4))
+            except Exception:
+                pass
 
     cmd_NOZZLE_SCRUB_help = (
         "Nozzle wipe without the strip touches, back to where it started"

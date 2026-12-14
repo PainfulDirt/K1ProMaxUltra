@@ -70,7 +70,7 @@ if [ -z "$(pids_of lidar-direct.py)" ]; then
 fi
 # forward the driver's socket to the helper computer that runs lidar_service.py
 # (helper/): only that address may connect
-LIDAR_HELPER=10.0.1.34
+LIDAR_HELPER=192.168.50.1
 if [ -z "$(pids_of lidar-bridge.py)" ]; then
     setsid python3 $C/lidar-bridge.py 7130 $LIDAR_HELPER < /dev/null > /dev/null 2>&1 &
 fi

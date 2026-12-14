@@ -34,6 +34,10 @@ fi
 
 [ "$1" = "links" ] && exit 0
 
+# update check 10 minutes after boot (check-updates.sh refuses while printing;
+# the K1 has no `timeout`); the 04:00 cron entry below stays
+( sleep 600; nice -n 19 $C/check-updates.sh ) > /dev/null 2>&1 &
+
 # nightly update check: merge our job into root's crontab (other entries are
 # kept; an older version of our line is replaced); idempotent
 mkdir -p /etc/crontabs
