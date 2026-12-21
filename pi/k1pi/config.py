@@ -80,6 +80,7 @@ class Settings:
     ntfy_token: str = ""
     telegram_token: str = ""
     telegram_chat: str = ""
+    spoolman_url: str = ""
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "Settings":
@@ -100,6 +101,7 @@ class Settings:
             telegram_token=env_str(
                 environ, "K1PI_TELEGRAM_TOKEN", d.telegram_token),
             telegram_chat=env_str(environ, "K1PI_TELEGRAM_CHAT", d.telegram_chat),
+            spoolman_url=env_str(environ, "K1PI_SPOOLMAN_URL", d.spoolman_url),
         )
 
     def __repr__(self) -> str:

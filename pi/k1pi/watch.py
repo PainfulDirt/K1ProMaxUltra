@@ -414,8 +414,16 @@ def make_clients(settings: config.Settings, environ: Mapping[str, str]) -> Clien
 FACTORY: Callable[[config.Settings, Mapping[str, str]], Clients] = make_clients
 
 # Hooks for print_started and filament_key actions: hook(action, settings)
-# returns more actions (notify only). Task 8 registers the spool link.
+# returns more actions (notify only). register_hooks adds the spool link.
 HOOKS: List[Callable[[Action, config.Settings], List[Action]]] = []
+
+
+def register_hooks(settings: config.Settings) -> None:
+    """The spool link (FG20) only when K1PI_SPOOLMAN_URL is set."""
+    if settings.spoolman_url:
+        from . import spool_link  # imports this module: not at the top
+        if spool_link.hook not in HOOKS:
+            HOOKS.append(spool_link.hook)
 
 
 def _run_simple(action: Action, clients: Clients, settings, cfg: WatchConfig,
@@ -483,6 +491,7 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None) -> int:
     except ValueError as e:
         print("k1-watch: %s" % e, file=sys.stderr)
         return 1
+    register_hooks(settings)
     clients = FACTORY(settings, environ)
     watch = Watch(cfg)
 
