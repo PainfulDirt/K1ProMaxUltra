@@ -30,7 +30,9 @@
 #           URL comes from the command's environment, never from the env
 #           file: sudo K1PI_DETECT_MODEL_URL=<url> sh pi/install.sh detector
 #   trend   publishes the LiDAR trend page (/var/lib/k1-lidar/trend.html)
-#           to Fluidd after each change (k1-trend-publish.path; needs common)
+#           to Fluidd after each change (k1-trend-publish.path; needs common).
+#           User k1pi joins the LiDAR service's group k1lidar, which owns
+#           the page (mode 0640); install the LiDAR helper first
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -295,9 +297,17 @@ install_detector() {
 }
 
 TREND_FILE=/var/lib/k1-lidar/trend.html
+LIDAR_GROUP=k1lidar
 
 install_trend() {
     need_common trend
+    # the LiDAR service (helper/, W3) writes the page mode 0640, group k1lidar
+    if [ "$STAGE" -eq 0 ] && ! getent group "$LIDAR_GROUP" >/dev/null 2>&1; then
+        log "group $LIDAR_GROUP is missing: install the LiDAR helper, then rerun: sudo sh pi/install.sh trend"
+    else
+        sys usermod -aG "$LIDAR_GROUP" "$USER_NAME"
+        log "user $USER_NAME joins group $LIDAR_GROUP (reads $TREND_FILE)"
+    fi
     install -d -m 0755 "$D/etc/systemd/system"
     for f in k1-trend-publish.path k1-trend-publish.service; do
         install -m 0644 "$HERE/systemd/$f" "$D/etc/systemd/system/"

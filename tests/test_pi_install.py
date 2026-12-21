@@ -181,6 +181,21 @@ class TestInstallStage(unittest.TestCase):
                 self.tmp, "etc/systemd/system", name)), name)
         self.assertTrue(os.path.isfile(
             os.path.join(self.tmp, "opt/k1-pi/k1pi/trend_publish.py")))
+        self.assertIn("user k1pi joins group k1lidar", r.stdout)
+
+    def test_trend_joins_lidar_group(self):
+        # W3 writes trend.html mode 0640, group k1lidar: k1pi needs the group
+        with open(INSTALL) as f:
+            text = f.read()
+        self.assertIn("\nLIDAR_GROUP=k1lidar\n", text)
+        body = text[text.index("install_trend() {"):]
+        body = body[:body.index("\n}\n")]
+        join = body.index('sys usermod -aG "$LIDAR_GROUP" "$USER_NAME"')
+        # before the units start, so the first upload already has the group
+        self.assertLess(join, body.index("systemctl enable --now"))
+        self.assertLess(join, body.index("systemctl start"))
+        # a missing group (LiDAR helper not installed yet) is only reported
+        self.assertIn('getent group "$LIDAR_GROUP"', body)
 
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
