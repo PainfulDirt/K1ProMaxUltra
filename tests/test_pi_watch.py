@@ -501,6 +501,21 @@ class TestAutoOff(WatchCase):
         self.assertEqual(len(notifies(self.step(3070, down()))), 1)
 
 
+    def test_plug_on_after_auto_off_rearms_down_alarm(self):
+        # M7: the user switches the plug on the next day and the printer
+        # does not boot: that is reported
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        self.assertIn("power_off", kinds(self.fire(600)))
+        for t in range(720, 2000, 10):
+            self.assertEqual(self.step(t, down(plug_on=False)), [], t)
+        self.assertEqual(self.step(5000, down(plug_on=True)), [])
+        self.assertEqual(self.step(5050, down(plug_on=True)), [])
+        acts = notifies(self.step(5060, down(plug_on=True)))
+        self.assertEqual(len(acts), 1)
+        self.assertTrue(acts[0].message.startswith("Printer unreachable for 60 s"))
+
+
 class FakeClient:
     def __init__(self, status=None, info=None, query_error=None, info_error=None):
         self.status = status

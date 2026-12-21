@@ -216,6 +216,10 @@ class Watch:
     # --- rule 1 -------------------------------------------------------------
     def _unreachable(self, now: float, snap: Snapshot, notify,
                      silenced: bool) -> None:
+        if self.powered_off and snap.plug_on is True:
+            # switched on again after our auto-off: a printer that does not
+            # come up is reported (without a plug status this can't be told)
+            self.powered_off = False
         if snap.plug_on is False or self.powered_off:
             # switched off on purpose: no alarm; the clock starts again
             # once the plug is no longer known to be off
