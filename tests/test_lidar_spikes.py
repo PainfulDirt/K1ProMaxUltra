@@ -19,6 +19,7 @@ import tests.lidar_fixture  # noqa: F401  (custom/ and helper/ on sys.path)
 import lidar
 import spike_shrink
 import spike_zdrift
+import spike_tare
 
 
 class FakeMoonraker:
@@ -241,6 +242,83 @@ class ZDriftTest(unittest.TestCase):
 
     def test_log_refused_needs_human(self):
         rc, recs = self._log(FakeMoonraker({}, refuse=401))
+        self.assertEqual(rc, 2)
+        self.assertEqual(recs, [])
+
+
+# --- FL10 ---------------------------------------------------------------------
+def _tare_run(label, t0, n, step=0.0, seed=1, drift=0.002, sigma=0.5):
+    rng = random.Random(seed)
+    return [{"t": t0 + i, "label": label, "bed": 100.0, "bed_tgt": 100.0,
+             "value": 100.0 + drift * (t0 + i) + step + rng.gauss(0, sigma)}
+            for i in range(n)]
+
+
+class TareTest(unittest.TestCase):
+    def test_compare_detects_5g(self):
+        empty = _tare_run("empty", 0, 600, seed=1)
+        part = _tare_run("part5g", 600, 600, step=5.0, seed=2)
+        c = spike_tare.compare(empty, part)
+        self.assertAlmostEqual(c["sigma"], 0.5, delta=0.05)
+        self.assertAlmostEqual(c["delta"], 5.0, delta=0.2)
+        self.assertGreaterEqual(c["ratio"], 3)
+
+    def test_compare_small_part_below_3_sigma(self):
+        empty = _tare_run("empty", 0, 600, seed=3, sigma=2.0)
+        part = _tare_run("part5g", 600, 600, step=5.0, seed=4, sigma=2.0)
+        self.assertLess(spike_tare.compare(empty, part)["ratio"], 3)
+
+    def test_compare_reads_w6_rows_and_skips_bed_off(self):
+        def w6(r, bed=100.0):
+            return {"t": r["t"], "ps": "standby", "layer": 0, "fil_mm": 0.0,
+                    "bed": bed, "bed_tgt": 100.0, "fan": 0.0,
+                    "lc": {"force_g": r["value"]}}
+        empty = [w6(r) for r in _tare_run("empty", 0, 300, seed=5)]
+        # a wild sample while the bed is 3 C off its target: left out
+        empty.append(dict(w6(_tare_run("x", 300, 1)[0], bed=97.0),
+                          lc={"force_g": 500.0}))
+        part = _tare_run("part5g", 301, 300, step=5.0, seed=6)
+        c = spike_tare.compare(empty, part)
+        self.assertEqual(c["n_empty"], 300)
+        self.assertGreaterEqual(c["ratio"], 3)
+
+    def _log(self, mr, label="empty", samples=3):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        out = os.path.join(d, "tare.jsonl")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = spike_tare.main(
+                ["log", "--moonraker", "http://k1:7125", "--label", label,
+                 "--samples", str(samples), "--interval", "1", "--out", out],
+                opener=mr, sleep=lambda s: None, environ={})
+        recs = []
+        if os.path.exists(out):
+            with open(out) as f:
+                recs = [json.loads(x) for x in f]
+        return rc, recs, buf.getvalue()
+
+    def test_log_records(self):
+        st = {"load_cell_probe": {"force_g": 12.5, "tare_counts": 100,
+                                  "is_calibrated": True, "name": "lc"},
+              "heater_bed": {"temperature": 60.1, "target": 60.0}}
+        mr = FakeMoonraker(st)
+        rc, recs, out = self._log(mr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recs), 3)
+        r = recs[0]
+        self.assertEqual((r["label"], r["bed"], r["bed_tgt"], r["value"]),
+                         ("empty", 60.1, 60.0, 12.5))
+        self.assertEqual(r["lc"], {"force_g": 12.5, "tare_counts": 100})
+        self.assertIn('"is_calibrated": true', out)   # full dict printed
+        # constant value: not live
+        self.assertIn("NO-GO", out)
+        self.assertEqual([q[0] for q in mr.reqs], ["GET"] * 3)
+        self.assertIn("load_cell_probe&heater_bed", mr.reqs[0][1])
+
+    def test_log_refused_needs_human(self):
+        rc, recs, out = self._log(FakeMoonraker({}, refuse=403))
         self.assertEqual(rc, 2)
         self.assertEqual(recs, [])
 
