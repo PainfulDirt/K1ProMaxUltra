@@ -3934,6 +3934,15 @@ class Lidar:
                 "" if twist else ", NO twist table", extra))
         return res
 
+    def _wait_nozzle(self, temp):
+        """Set the nozzle to temp and wait until it is there, cooling
+        included (lidar_checks.nozzle_wait_script)."""
+        heater = self.printer.lookup_object("toolhead").get_extruder() \
+            .get_heater()
+        cur = heater.get_temp(self.reactor.monotonic())[0]
+        self.gcode.run_script_from_command(
+            lidar_checks.nozzle_wait_script(cur, temp))
+
     def _mesh_fine(self, gcmd, o, xs, ys, z, twist, touch):
         # strips that use the whole laser line (+-14mm), side by side,
         # covering the mesh area
@@ -3972,7 +3981,8 @@ class Lidar:
             tx = self._grid(x0 + m, x1 - m, n)
             ty = self._grid(y0 + m, y1 - m, n)
             run = self.gcode.run_script_from_command
-            run("M109 S%.0f" % (tt,))
+            # (M109 would not wait while the nozzle cools: C2)
+            self._wait_nozzle(tt)
             if o.get("wipe", 1) and self.printer.lookup_object(
                     "gcode_macro _TOUCH_NOZZLE_WIPE", None) is not None:
                 run("_TOUCH_NOZZLE_WIPE")
