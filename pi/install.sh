@@ -16,6 +16,8 @@
 #           group k1pi
 #   watch   the k1-watch service (watchdog, part ready, auto-off; needs
 #           common) and /usr/local/bin/k1-silence (sudo k1-silence 2h|30m|0)
+#   timelapse  the k1-timelapse service (frame per layer, mp4 on the Pi,
+#           served on port 8092; needs common) and ffmpeg from apt
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -33,7 +35,7 @@ COMPONENTS=""
 
 usage() {
     echo "usage: sh pi/install.sh [--stage] <component>..." >&2
-    echo "components: common plug watch" >&2
+    echo "components: common plug watch timelapse" >&2
     exit 2
 }
 
@@ -56,7 +58,7 @@ sys() {
 
 known_component() {
     case "$1" in
-        common|plug|watch) return 0 ;;
+        common|plug|watch|timelapse) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -163,11 +165,18 @@ install_watch() {
     install_unit k1-watch
 }
 
+install_timelapse() {
+    need_common timelapse
+    sys apt-get install -y ffmpeg
+    install_unit k1-timelapse
+}
+
 for c in $COMPONENTS; do
     case "$c" in
         common) install_common ;;
         plug) install_plug ;;
         watch) install_watch ;;
+        timelapse) install_timelapse ;;
     esac
 done
 log "done:$COMPONENTS"

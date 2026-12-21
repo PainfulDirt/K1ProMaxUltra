@@ -81,6 +81,18 @@ class TestInstallStage(unittest.TestCase):
         self.assertIn("cd /opt/k1-pi", text)
         self.assertIn('exec python3 -m k1pi.watch --silence "$1"', text)
 
+    def test_stage_timelapse(self):
+        r = run_install(self.tmp, "--stage", "common", "timelapse")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.tmp, "etc/systemd/system/k1-timelapse.service")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/timelapse.py")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/camera.py")))
+        with open(INSTALL) as f:
+            self.assertIn("apt-get install -y ffmpeg", f.read())
+
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
         self.assertNotEqual(r.returncode, 0)
