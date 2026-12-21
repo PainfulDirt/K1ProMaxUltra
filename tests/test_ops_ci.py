@@ -231,12 +231,22 @@ class CfgLintTest(unittest.TestCase):
         self.assertIn("SKIP", out)
         self.assertIn("foo", out)
 
-    def test_lint_phase_correction_info_before_task11(self):
+    def test_lint_phase_correction_fail_without_include(self):
+        # W4 Task 11 switched check 4 from INFO to FAIL
         r = self.repo()
         r.write("tuning.cfg", "[printer]\nx: 1\n[phase_correction]\n")
         rc, out = r.lint()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL tuning.cfg:3", out)
+        self.assertIn("phase_correction*.cfg", out)
+
+    def test_lint_phase_correction_include_only_ok(self):
+        r = self.repo()
+        r.write("tuning.cfg",
+                "[include /usr/data/k1max/phase_correction*.cfg]\n"
+                "[printer]\nx: 1\n")
+        rc, out = r.lint()
         self.assertEqual(rc, 0, out)
-        self.assertIn("INFO tuning.cfg:3", out)
 
     def test_lint_phase_correction_fail_after_task11(self):
         r = self.repo()

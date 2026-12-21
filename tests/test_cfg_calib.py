@@ -259,7 +259,11 @@ class SaveTests(unittest.TestCase):
                                     "(Klipper restarts)'"), arm)
 
     def test_save_without_backup_section(self):
-        L = lines("delayed_gcode _CALIB_SAVE", self.idle_pending())
+        # tuning.cfg has the section since W4 Task 11: drop it to test the guard
+        p = self.idle_pending()
+        p["configfile"]["config"].pop("gcode_shell_command backup_printer_cfg",
+                                      None)
+        L = lines("delayed_gcode _CALIB_SAVE", p)
         self.assertGreaterEqual(
             index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT DURATION=1"), 0)
         self.assertFalse(any("backup_printer_cfg" in l for l in L))

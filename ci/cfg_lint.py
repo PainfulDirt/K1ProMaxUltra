@@ -10,8 +10,9 @@ Checks, on the root *.cfg and custom/*.cfg files:
   3. plugin list: a section named after custom/<name>.py needs <name> in
      the PLUGINS= line of custom/k1max-boot.sh, and every PLUGINS entry needs
      its custom/<name>.py
-  4. [phase_correction] in tuning.cfg: INFO while tuning.cfg has no
-     phase_correction*.cfg include (before W4 Task 11), FAIL once it has one
+  4. [phase_correction] in tuning.cfg is a FAIL: since W4 Task 11 the
+     section lives in custom/phase_correction.cfg, which tuning.cfg's
+     phase_correction*.cfg glob include loads when the plugin is installed
   5. jinja: the gcode: of every gcode_macro and delayed_gcode compiles in
      klippy's environment; "SKIP jinja2" without jinja2
   6. unused options (Kalico error_on_unused_config_options): each plugin
@@ -141,14 +142,14 @@ class Lint:
             for sec in cf.sections:
                 if sec.name != "phase_correction":
                     continue
-                if guarded:
-                    self.fail(cf.rel, sec.line,
-                              "[phase_correction] must not be in tuning.cfg: "
-                              "the phase_correction*.cfg include provides it")
-                else:
-                    self.info("%s:%d [phase_correction] still in tuning.cfg "
-                              "(moves to custom/phase_correction.cfg in W4 "
-                              "Task 11)" % (cf.rel, sec.line))
+                self.fail(cf.rel, sec.line,
+                          "[phase_correction] must not be in tuning.cfg: "
+                          + ("the phase_correction*.cfg include provides it"
+                             if guarded else
+                             "use [include /usr/data/k1max/"
+                             "phase_correction*.cfg] (custom/"
+                             "phase_correction.cfg; Klipper stops when the "
+                             "plugin is missing)"))
 
     # --- 5. jinja ----------------------------------------------------------
     def check_jinja(self):
