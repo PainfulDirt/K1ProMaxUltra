@@ -29,15 +29,18 @@ id k1lidar > /dev/null 2>&1 ||
         --no-create-home --shell /usr/sbin/nologin k1lidar
 mkdir -p /opt/k1-lidar /var/lib/k1-lidar
 chown -R k1lidar:k1lidar /var/lib/k1-lidar
+# group-traversable: W6's k1pi (a member of group k1lidar) reads trend.html
+chmod 0750 /var/lib/k1-lidar
 printf '# written by helper/install.sh from custom/k1max-net.env\n%s\n' \
     "$ENV" > /etc/default/k1-lidar
 chmod 0644 /etc/default/k1-lidar
 # the service, the camera/PA/flow modules it imports, the trend page
 # renderer (lidar_trend.py: /var/lib/k1-lidar/trend.html, mode 0640, group
-# k1lidar) and the shared analysis (lidar.py imports lidar_checks.py)
+# k1lidar), the shared analysis (lidar.py imports lidar_checks.py) and the
+# FL8-FL10 spike scripts (spike_*.py, run by hand; they import lidar.py)
 cp "$R/custom/lidar.py" "$R/custom/lidar_checks.py" "$R"/helper/lidar_*.py \
-    /opt/k1-lidar/
-for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py lidar_trend.py; do
+    "$R"/helper/spike_*.py /opt/k1-lidar/
+for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py lidar_trend.py spike_shrink.py spike_tare.py spike_zdrift.py; do
     [ -f "/opt/k1-lidar/$m" ] || { echo "missing /opt/k1-lidar/$m"; exit 1; }
 done
 ls /opt/k1-lidar

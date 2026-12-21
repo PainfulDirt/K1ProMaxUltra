@@ -81,6 +81,29 @@ class TestInstall(unittest.TestCase):
         self.assertNotIn("runs as root", sh)
         self.assertIn("lidar_checks.py", sh)
 
+    def test_install_copies_spikes(self):
+        # the FL8-FL10 spike scripts run on the Pi, next to lidar.py
+        sh = _read("helper/install.sh")
+        self.assertIn('"$R"/helper/spike_*.py', sh)
+        spikes = sorted(f for f in os.listdir(os.path.join(ROOT, "helper"))
+                        if f.startswith("spike_") and f.endswith(".py"))
+        self.assertEqual(spikes, ["spike_shrink.py", "spike_tare.py",
+                                  "spike_zdrift.py"])
+        for f in spikes:
+            self.assertIn(f, sh)
+
+    def test_data_dir_group_traversable(self):
+        # W6's k1pi (in group k1lidar) reads /var/lib/k1-lidar/trend.html:
+        # the folder is 0750, group k1lidar, after the chown, and systemd's
+        # StateDirectory keeps that mode
+        sh = _read("helper/install.sh")
+        own = sh.index("chown -R k1lidar:k1lidar /var/lib/k1-lidar")
+        mode = sh.index("chmod 0750 /var/lib/k1-lidar")
+        self.assertGreater(mode, own)
+        unit = [l.strip() for l in
+                _read("helper/k1-lidar.service").splitlines()]
+        self.assertIn("StateDirectoryMode=0750", unit)
+
 
 class TestBridge(unittest.TestCase):
     def setUp(self):

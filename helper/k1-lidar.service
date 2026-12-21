@@ -21,6 +21,8 @@ OOMScoreAdjust=-500
 User=k1lidar
 Group=k1lidar
 StateDirectory=k1-lidar
+# group k1lidar may enter it (W6's k1pi reads trend.html)
+StateDirectoryMode=0750
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
