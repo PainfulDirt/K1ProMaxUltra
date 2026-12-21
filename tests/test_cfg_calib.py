@@ -398,6 +398,39 @@ class BootTests(unittest.TestCase):
         self.assertFalse(any(l.startswith("RESPOND TYPE=error") for l in L))
         self.assert_flags_cleared(L)
 
+    def test_boot_option_names_case_insensitive(self):
+        # review fix: Klipper's PID_CALIBRATE pends "pid_Kp" (configfile.set
+        # keeps the case), configfile.config holds what configparser read
+        # back: "pid_kp". The keys compare case-insensitively
+        items = {"heater_bed": {"pid_Kp": "70.1", "pid_Ki": "1.2",
+                                "pid_Kd": "900.0"}}
+        p = make_printer(cfg, {"configfile": {
+            "save_config_pending_items": items}})
+        M = lines("gcode_macro _CALIB_MARK_PENDING", p,
+                  {"KIND": "heater", "HOURS": "390"})
+        cp = literal_of(M[index_of(M, "SAVE_VARIABLE VARIABLE=cal_pending ")])
+        loaded = {"heater_bed": {"pid_kp": "70.1", "pid_ki": "1.2",
+                                 "pid_kd": "900.0"}}
+        for rec in (cp, {"heater": {"hours": 390.0, "expect": {
+                "heater_bed|pid_Kp": "70.1"}}}):
+            p = make_printer(cfg, {"save_variables": {"variables": {
+                "cal_pending_save": 1, "cal_pending": rec}}})
+            p["configfile"]["config"].pop("heater_bed", None)
+            p = merged(p, {"configfile": {"config": loaded}})
+            L = lines(BOOT, p)
+            self.assertIn(
+                "SAVE_VARIABLE VARIABLE=cal_heater_hours VALUE=390.0", L)
+            self.assertFalse(any(l.startswith("RESPOND TYPE=error")
+                                 for l in L), L)
+        # a different value is still caught
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending_save": 1, "cal_pending": cp}}})
+        p["configfile"]["config"].pop("heater_bed", None)
+        p = merged(p, {"configfile": {"config": {"heater_bed": {
+            "pid_kp": "71.0", "pid_ki": "1.2", "pid_kd": "900.0"}}}})
+        self.assertFalse(any("cal_heater_hours" in l
+                             for l in lines(BOOT, p)))
+
     def test_boot_value_trimmed(self):
         L = lines(BOOT, self.boot_printer(config={"input_shaper": {
             "shaper_freq_y": " 44.0 "}}))
