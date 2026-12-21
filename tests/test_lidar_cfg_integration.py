@@ -18,6 +18,7 @@ TUNING = (ROOT / "tuning.cfg").read_text(encoding="utf-8")
 
 BEFORE = "gcode_macro _SAF_START_PRINT_BEFORE_BED_MESH"
 SOAK = "gcode_macro _GLASS_SOAK"
+PROBE_SOAK = "gcode_macro _GLASS_SOAK_PROBE"
 MESH = "gcode_macro _START_PRINT_BED_MESH"
 AFTER = "gcode_macro _SAF_START_PRINT_AFTER_BED_MESH"
 PURGE = "gcode_macro _SAF_LINE_PURGE"
@@ -168,11 +169,15 @@ class SoakTests(unittest.TestCase):
         L = lines(SOAK, soak_printer({"LiDAR_Soak": 1}))
         i = index_of(L, "LIDAR_SOAK")
         self.assertGreaterEqual(i, 0, L)
-        self.assertTrue(L[i].endswith(" FORCE=0"), L[i])
+        self.assertTrue(L[i].endswith(" FORCE=0 FALLBACK=0"), L[i])
+        # review fix: the probe fallback is a macro of its own, run after
+        # LIDAR_SOAK (rendered then, it sees lidar.soak_failed)
+        self.assertEqual(L[i + 1], "_GLASS_SOAK_PROBE FORCE=0"
+                                   " IF_LIDAR_FAILED=1")
         self.assertEqual(index_of(L, "_GLASS_SOAK_STEP"), -1, L)
         self.assertEqual(index_of(L, "_GLASS_SOAK_REPORT"), -1, L)
-        self.assertEqual(index_of(L, "SET_GCODE_VARIABLE MACRO=_GLASS_SOAK"),
-                         -1, L)
+        self.assertEqual(index_of(L, "SET_GCODE_VARIABLE MACRO=_GLASS_SOAK_"
+                                     "STEP"), -1, L)
         # W1 removed _START_STATE (ruling 5)
         self.assertFalse(any("_START_STATE" in l for l in L), L)
 
@@ -202,7 +207,7 @@ class SoakTests(unittest.TestCase):
         P = lines(SOAK, soak_printer(objects=objs))
         pts = eval(re.search(r'VARIABLE=points VALUE="(.*)"',
                              P[index_of(P, "SET_GCODE_VARIABLE MACRO="
-                                        "_GLASS_SOAK_STEP VARIABLE=points")])
+                                        "_GLASS_SOAK_PROBE VARIABLE=points")])
                    .group(1))
         self.assertEqual(len(spots), len(pts))
         for s, q in zip(spots, pts):
@@ -213,24 +218,64 @@ class SoakTests(unittest.TestCase):
         L = lines(SOAK, soak_printer({"LiDAR_Soak": 1,
                                       "Adaptive_Glass_Soak": 0}),
                   {"FORCE": "1"})
-        self.assertTrue(L[index_of(L, "LIDAR_SOAK")].endswith(" FORCE=1"))
+        self.assertTrue(L[index_of(L, "LIDAR_SOAK")].endswith(
+            " FORCE=1 FALLBACK=0"))
 
     def test_method_probe_runs_probe_soak(self):
-        # LIDAR_SOAK's fallback: _GLASS_SOAK FORCE=1 METHOD=probe
+        # a manual LIDAR_SOAK's fallback: _GLASS_SOAK FORCE=1 METHOD=probe
         L = lines(SOAK, soak_printer({"LiDAR_Soak": 1}),
                   {"FORCE": "1", "METHOD": "probe"})
         self.assertEqual(index_of(L, "LIDAR_SOAK"), -1, L)
-        self.assertGreaterEqual(index_of(L, "_GLASS_SOAK_STEP N=1"), 0, L)
-        self.assertEqual(L[-1], "_GLASS_SOAK_REPORT")
+        self.assertEqual(L[-1], "_GLASS_SOAK_PROBE FORCE=1")
 
     def test_switch_off_probe_soak(self):
         L = lines(SOAK, soak_printer())
         self.assertEqual(index_of(L, "LIDAR_SOAK"), -1, L)
-        self.assertEqual(L[-1], "_GLASS_SOAK_REPORT")
+        self.assertEqual(L[-1], "_GLASS_SOAK_PROBE FORCE=0")
 
     def test_no_lidar_probe_soak(self):
         L = lines(SOAK, soak_printer({"LiDAR_Soak": 1}, lidar=False))
         self.assertEqual(index_of(L, "LIDAR_SOAK"), -1, L)
+        self.assertEqual(L[-1], "_GLASS_SOAK_PROBE FORCE=0")
+
+    def test_never_calls_itself(self):
+        # review fix: Klipper refuses a macro that calls itself (directly
+        # or through a command it runs), so neither _GLASS_SOAK nor
+        # _GLASS_SOAK_PROBE may emit a _GLASS_SOAK line, and LIDAR_SOAK is
+        # told not to run its own fallback (FALLBACK=0)
+        for sw in ({}, {"LiDAR_Soak": 1}):
+            for sec, params in ((SOAK, {}), (SOAK, {"FORCE": "1"}),
+                                (PROBE_SOAK, {}),
+                                (PROBE_SOAK, {"IF_LIDAR_FAILED": "1"})):
+                p = soak_printer(sw, lidar={"soak_failed": True})
+                L = lines(sec, p, params)
+                self.assertFalse([l for l in L if l.split()[0] ==
+                                  "_GLASS_SOAK"], (sec, L))
+                for l in L:
+                    if l.startswith("LIDAR_SOAK"):
+                        self.assertIn(" FALLBACK=0", l)
+
+    def test_probe_soak_runs_when_lidar_failed(self):
+        p = soak_printer({"LiDAR_Soak": 1}, lidar={"soak_failed": True})
+        p[PROBE_SOAK] = {"points": [[153.0, 153.0], [10.0, 20.0]],
+                         "area": [10.0, 200.0, 20.0, 250.0]}
+        L = lines(PROBE_SOAK, p, {"IF_LIDAR_FAILED": "1", "FORCE": "0"})
+        self.assertGreaterEqual(index_of(L, "_GLASS_SOAK_STEP N=1"), 0, L)
+        self.assertEqual(L[-1], "_GLASS_SOAK_REPORT")
+        pts = eval(re.search(r'VARIABLE=points VALUE="(.*)"',
+                             L[index_of(L, "SET_GCODE_VARIABLE MACRO="
+                                        "_GLASS_SOAK_STEP VARIABLE=points")])
+                   .group(1))
+        self.assertEqual(pts, [[153.0, 153.0], [10.0, 20.0]])
+        self.assertTrue(any("X10-200 Y20-250" in l for l in L), L)
+
+    def test_probe_soak_skipped_when_lidar_soaked(self):
+        for st in ({"soak_failed": False}, {"soak_failed": None}, {}):
+            p = soak_printer({"LiDAR_Soak": 1}, lidar=st)
+            L = lines(PROBE_SOAK, p, {"IF_LIDAR_FAILED": "1"})
+            self.assertEqual(L, [], (st, L))
+        # no IF_LIDAR_FAILED: always the probe soak
+        L = lines(PROBE_SOAK, soak_printer(lidar={"soak_failed": False}))
         self.assertEqual(L[-1], "_GLASS_SOAK_REPORT")
 
     def test_soak_off_stays_off(self):

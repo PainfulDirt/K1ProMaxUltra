@@ -2356,6 +2356,9 @@ class Lidar:
         # this job ({"key": job key, "names": [...]}, _note_scan)
         self.plate_clear = None
         self.plate_scans = None
+        # LIDAR_SOAK: None until it runs, True when the LiDAR could not soak
+        # (_GLASS_SOAK_PROBE IF_LIDAR_FAILED=1 then runs the probe soak)
+        self.soak_failed = None
         for cmd in ("LIDAR_STATUS", "LIDAR_SCAN", "LIDAR_PA_CREALITY",
                     "LIDAR_OFFSET_CALIBRATE", "LIDAR_TIMING",
                     "LIDAR_BED_MESH", "LIDAR_TWIST_CALIBRATE",
@@ -2387,6 +2390,7 @@ class Lidar:
                 "preflight_reason": "" if pf is None or pf["ok"]
                 else str(pf.get("reason") or ""),
                 "plate_clear": self.plate_clear,
+                "soak_failed": self.soak_failed,
                 "module_temp": self.module_temp}
 
     OFFSET_VARS = (("x_offset", "lidar_x_offset"),
@@ -3546,15 +3550,22 @@ class Lidar:
         "Glass soak with the LiDAR: the home spot and the print-area corners"
         " every 40 s until the bed stops moving (BED_TEMP= heats first,"
         " SPOTS=\"x,y;...\", FORCE=1 with the switch off); on a LiDAR"
-        " failure the probe soak runs; never fails")
+        " failure the probe soak runs (FALLBACK=0: only lidar.soak_failed is"
+        " set, the caller runs it); never fails")
 
     def cmd_LIDAR_SOAK(self, gcmd):
-        # never raises: a LiDAR failure becomes the probe soak
+        # never raises: a LiDAR failure becomes the probe soak. FALLBACK=0
+        # (from inside _GLASS_SOAK): only soak_failed is set and the caller
+        # runs the probe soak; _GLASS_SOAK run from here would be refused by
+        # Klipper as a recursive macro call
+        self.soak_failed = None
+        fallback = str(gcmd.get("FALLBACK", "1")).strip() != "0"
         try:
             reason = self._soak(gcmd)
         except Exception as e:
             logging.exception("LIDAR_SOAK")
             reason = "error: %s" % (e,)
+        self.soak_failed = reason is not None
         if reason is None:
             return
         if self.printer.is_shutdown():
@@ -3567,7 +3578,8 @@ class Lidar:
             self._trend_log("soak", {
                 "date": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "method": "probe", "reason": reason})
-            self.gcode.run_script_from_command(self.SOAK_FALLBACK)
+            if fallback:
+                self.gcode.run_script_from_command(self.SOAK_FALLBACK)
         except Exception as e:
             logging.exception("LIDAR_SOAK: probe soak")
             try:
