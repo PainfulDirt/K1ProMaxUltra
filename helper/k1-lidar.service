@@ -4,10 +4,28 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/k1-lidar/lidar_service.py --printer 192.168.50.2:7130 --listen 0.0.0.0:7131 --allow 192.168.50.2 --data /var/lib/k1-lidar
+# addresses: /etc/default/k1-lidar, written by helper/install.sh from
+# custom/k1max-net.env (ETH0_ADDR, HELPER_ADDR, LIDAR_BRIDGE_PORT,
+# LIDAR_SERVICE_PORT). Until HELPER_ADDR is up the bind fails and
+# Restart=always tries again.
+EnvironmentFile=/etc/default/k1-lidar
+ExecStart=/usr/bin/python3 /opt/k1-lidar/lidar_service.py --printer ${ETH0_ADDR}:${LIDAR_BRIDGE_PORT} --listen ${HELPER_ADDR}:${LIDAR_SERVICE_PORT} --allow ${ETH0_ADDR} --data /var/lib/k1-lidar
+Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=always
 RestartSec=5
 Nice=5
+# kept alive before the other Pi services when memory runs out
+OOMScoreAdjust=-500
+# unprivileged: user k1lidar (group k1lidar, made by install.sh), writes only
+# its data folder
+User=k1lidar
+Group=k1lidar
+StateDirectory=k1-lidar
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/k1-lidar
 
 [Install]
 WantedBy=multi-user.target
