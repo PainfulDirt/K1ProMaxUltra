@@ -3833,7 +3833,9 @@ class Lidar:
             {"cmd": "purge_analyze", "job": self._safe_job(self._job_key()),
              "patch": [px, py, w, d], "plan": plan}, self.PURGE_SPEC, 60.0)
         plate = self._job_plate()
-        bias = self._fl_bias_for(plate, key) or 0.0
+        # the bias table is kept under the LIDAR_PLATE name (FIRST_LAYER_BIAS,
+        # as _fl_analyze reads it), not the slicer's plate type
+        bias = self._fl_bias_for(self._saved().get("lidar_plate"), key) or 0.0
         cov = rep["coverage"]
         adj, t = lidar_checks.purge_offset(rep["median_raw"], height, bias)
         rec = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "method": "patch",
