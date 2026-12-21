@@ -326,5 +326,241 @@ class SaveTests(unittest.TestCase):
                                   "UPDATE_DELAYED_GCODE"), -1)
 
 
+BOOT = "delayed_gcode _CALIB_BOOT"
+TREND = "gcode_macro _SHAPER_TREND"
+NOTIFY = {"gcode_macro _NOTIFY": {}}
+
+
+@unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
+class BootTests(unittest.TestCase):
+    def boot_printer(self, expect=None, config=None, extra=None):
+        v = {"cal_pending_save": 1, "cal_pending": {"shaper": {
+            "hours": 400.0,
+            "expect": ({"input_shaper|shaper_freq_y": "44.0"}
+                       if expect is None else expect)}}}
+        p = make_printer(cfg, {"save_variables": {"variables": v}})
+        # configfile.config as the restarted Klipper loaded it
+        p["configfile"]["config"].pop("input_shaper", None)
+        p = merged(p, {"configfile": {"config": (
+            {"input_shaper": {"shaper_freq_y": "44.0"}}
+            if config is None else config)}})
+        return merged(p, extra or {})
+
+    def assert_flags_cleared(self, L):
+        self.assertIn('SAVE_VARIABLE VARIABLE=cal_pending VALUE="{}"', L)
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_pending_save VALUE=0", L)
+
+    def test_boot_initial_duration(self):
+        self.assertEqual(cfg.get(BOOT, "initial_duration"), "3")
+
+    def test_boot_commits_verified(self):
+        L = lines(BOOT, self.boot_printer())
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
+        self.assertGreater(
+            index_of(L, "SAVE_VARIABLE VARIABLE=cal_pending_save VALUE=0"),
+            index_of(L, "SAVE_VARIABLE VARIABLE=cal_shaper_hours"))
+        self.assertGreater(
+            index_of(L, "SAVE_VARIABLE VARIABLE=cal_pending "),
+            index_of(L, "SAVE_VARIABLE VARIABLE=cal_shaper_hours"))
+        self.assert_flags_cleared(L)
+        self.assertFalse(any(l.startswith("RESPOND TYPE=error") for l in L))
+        self.assertEqual(L[-1], "_SHAPER_TREND")
+
+    def test_boot_commits_after_manual_save(self):
+        # Review Focus 2: the user ran SAVE_CONFIG by hand before the
+        # automatic save. The expect dict came from _CALIB_MARK_PENDING, no
+        # _CALIB_SAVE involved: the values are in printer.cfg -> committed,
+        # no false "lost" alarm
+        p = make_printer(cfg, {"configfile": {"save_config_pending_items": {
+            "input_shaper": {"shaper_freq_y": "44.0",
+                             "shaper_type_y": "mzv"}}}})
+        M = lines("gcode_macro _CALIB_MARK_PENDING", p,
+                  {"KIND": "shaper", "HOURS": "400"})
+        cp = literal_of(M[index_of(M, "SAVE_VARIABLE VARIABLE=cal_pending ")])
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending_save": 1, "cal_pending": cp}}})
+        p = merged(p, {"configfile": {"config": {"input_shaper": {
+            "shaper_freq_y": "44.0", "shaper_type_y": "mzv"}}}})
+        L = lines(BOOT, p)
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
+        self.assertFalse(any(l.startswith("RESPOND TYPE=error") for l in L))
+        self.assert_flags_cleared(L)
+
+    def test_boot_value_trimmed(self):
+        L = lines(BOOT, self.boot_printer(config={"input_shaper": {
+            "shaper_freq_y": " 44.0 "}}))
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
+
+    def test_boot_lost_when_config_differs(self):
+        # Review Focus 1
+        L = lines(BOOT, self.boot_printer(config={"input_shaper": {
+            "shaper_freq_y": "52.0"}}))
+        self.assertFalse(any("cal_shaper_hours" in l for l in L))
+        err = [l for l in L if l.startswith("RESPOND TYPE=error")]
+        self.assertEqual(len(err), 1)
+        self.assertIn("the shaper results were not saved", err[0])
+        self.assertIn("it runs again before the next print", err[0])
+        self.assertNotIn(";", err[0])
+        self.assert_flags_cleared(L)
+        self.assertEqual(L[-1], "_SHAPER_TREND")
+
+    def test_boot_lost_when_power_off_before_save(self):
+        # Review Focus 1: printer.cfg has no input_shaper section at all
+        L = lines(BOOT, self.boot_printer(config={}))
+        self.assertFalse(any("cal_shaper_hours" in l for l in L))
+        self.assertEqual(len([l for l in L if l.startswith("RESPOND TYPE=error")]), 1)
+        self.assert_flags_cleared(L)
+
+    def test_boot_lost_when_option_missing(self):
+        L = lines(BOOT, self.boot_printer(config={"input_shaper": {
+            "shaper_freq_x": "44.0"}}))
+        self.assertFalse(any("cal_shaper_hours" in l for l in L))
+
+    def test_boot_unverifiable_commits(self):
+        L = lines(BOOT, self.boot_printer(expect={}))
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
+        self.assertTrue(any(l.startswith("RESPOND") and "not verified" in l
+                            for l in L))
+        self.assertFalse(any(l.startswith("RESPOND TYPE=error") for l in L))
+        self.assert_flags_cleared(L)
+
+    def test_boot_two_kinds(self):
+        v = {"cal_pending": {
+            "shaper": {"hours": 400.0, "expect": {
+                "input_shaper|shaper_freq_y": "44.0"}},
+            "heater": {"hours": 390.0, "expect": {
+                "heater_bed|pid_kp": "70.1"}}}}
+        p = merged(self.boot_printer(), {"save_variables": {"variables": v}})
+        L = lines(BOOT, p)
+        self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
+        self.assertFalse(any("cal_heater_hours" in l for l in L))
+        err = [l for l in L if l.startswith("RESPOND TYPE=error")]
+        self.assertEqual(len(err), 1)
+        self.assertIn("the heater results were not saved", err[0])
+
+    def test_boot_notify_only_when_defined(self):
+        bad = {"input_shaper": {"shaper_freq_y": "52.0"}}
+        L = lines(BOOT, self.boot_printer(config=bad, extra=NOTIFY))
+        self.assertGreaterEqual(index_of(L, "_NOTIFY LEVEL=warn"), 0)
+        self.assertNotIn(";", L[index_of(L, "_NOTIFY LEVEL=warn")])
+        L = lines(BOOT, self.boot_printer(config=bad))
+        self.assertFalse(any(l.startswith("_NOTIFY") for l in L))
+        # a verified commit notifies nothing
+        L = lines(BOOT, self.boot_printer(extra=NOTIFY))
+        self.assertFalse(any(l.startswith("_NOTIFY") for l in L))
+
+    def test_boot_rearms_belts(self):
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_belts_pending": 1}}})
+        self.assertEqual(lines(BOOT, p), [
+            "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=300", "_SHAPER_TREND"])
+
+    def test_boot_flag_only_cleared(self):
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending_save": 1}}})
+        L = lines(BOOT, p)
+        self.assert_flags_cleared(L)
+        self.assertEqual(L[-1], "_SHAPER_TREND")
+
+    def test_boot_garbage_pending_cleared(self):
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending": "garbage", "cal_pending_save": 0}}})
+        L = lines(BOOT, p)
+        self.assert_flags_cleared(L)
+        self.assertFalse(any("_hours" in l for l in L))
+
+    def test_boot_nothing_pending_writes_nothing(self):
+        self.assertEqual(lines(BOOT, make_printer(cfg)), ["_SHAPER_TREND"])
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending": {}, "cal_pending_save": 0}}})
+        self.assertEqual(lines(BOOT, p), ["_SHAPER_TREND"])
+
+
+@unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
+class ShaperTrendTests(unittest.TestCase):
+    S = {"input_shaper": {"shaper_type_x": "3hump_ei", "shaper_freq_x": 79.2,
+                          "shaper_type_y": "mzv", "shaper_freq_y": 44.0}}
+
+    def trend_printer(self, hist, extra=None):
+        p = make_printer(cfg, {"configfile": {"settings": self.S},
+                               "save_variables": {"variables": {
+                                   "shaper_history": hist}},
+                               "start_report": {"today": "2026-12-21"}})
+        return merged(p, extra or {})
+
+    def saved(self, L):
+        return literal_of(L[index_of(L, "SAVE_VARIABLE VARIABLE=shaper_history")])
+
+    def test_trend_seeds_and_warns(self):
+        hist = [["2026-10-01", "3hump_ei", 77.6, "mzv", 52.0]]
+        L = lines(TREND, self.trend_printer(hist))
+        self.assertEqual(self.saved(L), [
+            ["2026-10-01", "3hump_ei", 77.6, "mzv", 52.0],
+            ["2026-12-21", "3hump_ei", 79.2, "mzv", 44.0]])
+        err = [l for l in L if l.startswith("RESPOND TYPE=error")
+               and "Shaper trend: Y" in l]
+        self.assertEqual(err, [
+            'RESPOND TYPE=error MSG="Shaper trend: Y 52.0 -> 44.0 Hz '
+            '(-15.4 %) since 2026-10-01: check the belt tension '
+            '(BELTS_SHAPER_CALIBRATION)"'])
+        self.assertFalse(any("Shaper trend: X" in l for l in L))  # X: 2.1 %
+        self.assertFalse(any(l.startswith("_NOTIFY") for l in L))
+
+    def test_trend_notify_when_defined(self):
+        hist = [["2026-10-01", "3hump_ei", 77.6, "mzv", 52.0]]
+        L = lines(TREND, self.trend_printer(hist, NOTIFY))
+        n = [l for l in L if l.startswith("_NOTIFY LEVEL=warn")]
+        self.assertEqual(len(n), 1)
+        self.assertIn("Shaper trend: Y", n[0])
+
+    def test_trend_seeds_empty(self):
+        for hist in ([], "garbage", {"a": 1}, None):
+            with self.subTest(hist=hist):
+                p = self.trend_printer(hist)
+                if hist is None:
+                    p["save_variables"]["variables"].pop("shaper_history")
+                L = lines(TREND, p)
+                self.assertEqual(self.saved(L), [
+                    ["2026-12-21", "3hump_ei", 79.2, "mzv", 44.0]])
+                self.assertFalse(any(l.startswith("RESPOND") for l in L))
+
+    def test_trend_unchanged_writes_nothing(self):
+        hist = [["2026-10-01", "3hump_ei", 79.2, "mzv", 44.04]]
+        self.assertEqual(lines(TREND, self.trend_printer(hist)), [])
+
+    def test_trend_type_change_appends_without_warning(self):
+        hist = [["2026-10-01", "ei", 79.2, "mzv", 44.0]]
+        L = lines(TREND, self.trend_printer(hist))
+        self.assertEqual(len(self.saved(L)), 2)
+        self.assertFalse(any(l.startswith("RESPOND") for l in L))
+
+    def test_trend_small_shift_appends_without_warning(self):
+        hist = [["2026-10-01", "3hump_ei", 79.2, "mzv", 43.0]]   # 2.3 %
+        L = lines(TREND, self.trend_printer(hist))
+        self.assertEqual(len(self.saved(L)), 2)
+        self.assertFalse(any(l.startswith("RESPOND") for l in L))
+
+    def test_trend_caps_at_20(self):
+        hist = [["2026-01-%02d" % (i + 1), "3hump_ei", 79.2, "mzv", 40.0 + i * 0.1]
+                for i in range(20)]
+        L = lines(TREND, self.trend_printer(hist))
+        new = self.saved(L)
+        self.assertEqual(len(new), 20)
+        self.assertEqual(new[0], hist[1])
+        self.assertEqual(new[-1], ["2026-12-21", "3hump_ei", 79.2, "mzv", 44.0])
+
+    def test_trend_without_start_report_date_empty(self):
+        p = self.trend_printer([])
+        del p["start_report"]
+        L = lines(TREND, p)
+        self.assertEqual(self.saved(L), [["", "3hump_ei", 79.2, "mzv", 44.0]])
+
+    def test_trend_without_shaper_section(self):
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "shaper_history": []}}})
+        p["configfile"]["settings"].pop("input_shaper", None)
+        self.assertEqual(lines(TREND, p), [])
+
+
 if __name__ == "__main__":
     unittest.main()
