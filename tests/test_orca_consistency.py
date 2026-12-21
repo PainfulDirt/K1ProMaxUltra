@@ -16,7 +16,10 @@ from tests.orca_util import ORCA, committed, load_mp, mp
 
 
 def build():
-    return mp.build_files(mp.load_base())
+    """Everything from the committed inputs, as main() builds it: the base
+    snapshot and orcaslicer/learned/filament_store_export.json if present."""
+    learned, _ = mp.learned_input()
+    return mp.build_files(mp.load_base(), learned)
 
 
 class TestRegeneration(unittest.TestCase):

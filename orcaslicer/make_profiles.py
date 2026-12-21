@@ -10,7 +10,7 @@ functions return the presets in memory, and main() writes them.
 
 Inputs: the tables in this file and base/creality_k1max.json, a frozen
 snapshot of Creality's K1 Max system printers (updated by hand only)."""
-import argparse, copy, json, os, re, sys, zipfile
+import argparse, copy, json, math, os, re, sys, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_FILE = os.path.join(HERE, "base", "creality_k1max.json")
@@ -134,6 +134,132 @@ MATERIALS = {
     "ASA":  dict(parent="Creality Generic ASA @K1-all", nozzle=260, bed=100, density=1.07, heat=1.6,
                  vol=16, pa=0.04, chamber=60, aux=0, fan=(0, 30), chamber_soak=45),
 }
+
+# ---------------------------------------------------------------- learned values
+# The printer's export of what it learned per filament and nozzle
+# (FILAMENT_STORE_EXPORT, contract "filament_store export" of the master plan):
+#   {"version": 1, "exported": "<ISO date>",
+#    "filaments": {"<store key>|<nozzle %.1f>": {"pa": float|null,
+#                  "flow": float|null, "z_offset": ..., "shrink_pct": ...}}}
+# Old keys without "|<nozzle>" are the 0.4 nozzle. Only pa and flow are used.
+PA_RANGE = (0.0, 0.2)
+FLOW_RANGE = (0.8, 1.2)     # FLOW_MIN, FLOW_MAX in custom/filament_store.py
+_EXPORTED_RE = re.compile(r"^[0-9A-Za-z:.+\- ]{1,40}$")
+
+class Learned(dict):
+    """learned[store_name][nozzle] = {"pa": float|None, "flow": float|None},
+    plus the export's date as .exported ("" when unknown)."""
+    exported = ""
+
+def store_key(name):
+    """The printer's key of a filament name (filament_store.filament_key):
+    spaces as "_", quotes removed."""
+    return str(name).replace(" ", "_").replace('"', "").replace("'", "")
+
+def split_key(key):
+    """(store name, nozzle) of an export key: split at the last "|" when the
+    text after it is a finite number, else an old key of the 0.4 nozzle.
+    Names themselves contain "@" (PLA_@K1_Max_Tuned), so "@" never splits."""
+    name, sep, nozzle = key.rpartition("|")
+    if sep and name:
+        try:
+            n = float(nozzle)
+        except ValueError:
+            n = None
+        if n is not None and math.isfinite(n):
+            return name, n
+    return key, 0.4
+
+def _value(key, entry, field, lo, hi, warnings):
+    """entry[field] when it is a finite number within [lo, hi], else None
+    (with a warning unless it is missing or null)."""
+    v = entry.get(field)
+    if v is None:
+        return None
+    f = math.nan
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            f = float(v)
+        except OverflowError:   # an int beyond float
+            pass
+    if not (math.isfinite(f) and lo <= f <= hi):
+        warnings.append(f"{key}: {field} {str(v)[:40]!r} is not a number in {lo}..{hi}, dropped")
+        return None
+    return f
+
+def parse_export(data):
+    """(Learned, warnings) from the parsed export. Bad values, unknown
+    nozzles and odd entries are dropped with a warning; a file that is not
+    an export at all raises ValueError."""
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    version = data.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"version {version!r}, expected 1")
+    filaments = data.get("filaments")
+    if not isinstance(filaments, dict):
+        raise ValueError('"filaments" is not an object')
+    warnings = []
+    learned = Learned()
+    exported = data.get("exported")
+    if isinstance(exported, str) and _EXPORTED_RE.fullmatch(exported):
+        learned.exported = exported
+    elif exported is not None:
+        warnings.append(f"exported {str(exported)[:40]!r} is not a date, ignored")
+    found = {}          # (name, nozzle) -> (is new-style key, key, values)
+    for key in sorted(filaments):
+        entry = filaments[key]
+        if not isinstance(entry, dict):
+            warnings.append(f"{key}: not an object, skipped")
+            continue
+        name, nozzle = split_key(key)
+        known = [n for n in NOZZLES if abs(n - nozzle) < 0.01]
+        if not known:
+            warnings.append(f"{key}: no {nozzle:g} nozzle preset, skipped")
+            continue
+        values = {"pa": _value(key, entry, "pa", *PA_RANGE, warnings),
+                  "flow": _value(key, entry, "flow", *FLOW_RANGE, warnings)}
+        if values["pa"] is None and values["flow"] is None:
+            continue
+        new = name != key
+        slot = (name, known[0])
+        if slot in found:
+            old_new, old_key, _ = found[slot]
+            if old_new and not new:
+                warnings.append(f"{key}: {old_key} is newer, {key} ignored")
+                continue
+            warnings.append(f"{old_key}: {key} is newer, {old_key} ignored" if new and not old_new
+                            else f"{old_key}: {key} is the same filament and nozzle, {old_key} ignored")
+        found[slot] = (new, key, values)
+    for (name, nozzle), (_, _, values) in sorted(found.items()):
+        learned.setdefault(name, {})[nozzle] = values
+    return learned, warnings
+
+def load_learned(path=LEARNED_FILE):
+    """The printer's export as parsed JSON (not validated: parse_export does
+    that), or None when there is no export file."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ValueError(f"{path}: {e}") from None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError as e:     # JSONDecodeError and UnicodeDecodeError
+        raise ValueError(f"{path}: not valid JSON: {e}") from None
+
+def learned_input(path=LEARNED_FILE):
+    """(Learned or None, warnings) from the export file at path. ValueError
+    naming the path when the file is not a valid export."""
+    raw = load_learned(path)
+    if raw is None:
+        return None, []
+    try:
+        return parse_export(raw)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
 
 def tier_makes_sense(n, h, tier, nozzle):
     """As few profiles as possible: a tier only where it changes the print.
@@ -527,7 +653,8 @@ def main(argv=None):
                     help="where machine/, process/, filament/ and the zip go (default: %(default)s)")
     args = ap.parse_args(argv)
     # everything is built in memory before anything is written
-    files = build_files(load_base())
+    learned, _ = learned_input()
+    files = build_files(load_base(), learned)
     write_tree(args.out_dir, files)
     write_zip(os.path.join(args.out_dir, ZIP_NAME), files)
     print("written to", args.out_dir)
