@@ -2,6 +2,13 @@
 # (pi/k1pi/detector.py). Installed DISABLED by:
 #   sudo sh pi/install.sh common detector
 # Enable it only after the gate (Task 11): sudo systemctl enable --now k1-detector
+# The gate measures the model's real memory peak under this unit's limit:
+#   cd /opt/k1-pi && sudo systemd-run --scope -p MemoryMax=512M \
+#       venv-detector/bin/python -m k1pi.detector --image frame.jpg
+# Its last line gives the MemoryMax the model needs (peak x 1.25); exit 3
+# means 512M is too small: raise MemoryHigh/MemoryMax here to that value (and
+# re-check MemAvailable during a LiDAR first-layer check), or keep it off.
+# The model is loaded only while a print runs (from layer 2) and dropped after.
 # Settings: /etc/k1-pi/k1-pi.env (K1PI_DETECT_*). Report-only unless
 # K1PI_DETECT_PAUSE=1. Runs below the LiDAR service (k1-lidar) and is the
 # first service the kernel kills under memory pressure.
@@ -9,6 +16,9 @@
 Description=K1 Max spaghetti detector (k1pi)
 After=network-online.target
 Wants=network-online.target
+# an OOM kill at every model load stops after 3 tries in an hour
+StartLimitIntervalSec=3600
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -24,8 +34,8 @@ Nice=15
 CPUWeight=20
 CPUQuota=100%
 IOSchedulingClass=idle
-MemoryHigh=280M
-MemoryMax=320M
+MemoryHigh=448M
+MemoryMax=512M
 OOMScoreAdjust=800
 NoNewPrivileges=yes
 ProtectSystem=strict

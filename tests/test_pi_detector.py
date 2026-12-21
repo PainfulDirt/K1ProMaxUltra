@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ from tests.pi_util import PI_DIR
 from k1pi import detector  # noqa: E402
 from k1pi.moonraker import MoonrakerError  # noqa: E402
 
+MIB = 1024 * 1024
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16 + b"\xff\xd9"
 
 
@@ -398,13 +400,75 @@ class TestMain(unittest.TestCase):
         with self.assertRaises(ValueError):
             loop_load()
 
-    def test_image_mode_prints_scores(self):
+    def image_main(self, peak_mib, cgroup_max):
         img = os.path.join(self._tmp.name, "a.jpg")
         with open(img, "wb") as f:
             f.write(JPEG)
-        rc, out, err, factory = self.run_main(["--image", img, img])
+        with mock.patch.object(detector, "_peak_rss_bytes",
+                               return_value=peak_mib * MIB), \
+                mock.patch.object(detector, "_cgroup_memory_max",
+                                  return_value=cgroup_max):
+            return img, self.run_main(["--image", img, img])
+
+    def test_image_mode_prints_scores(self):
+        img, (rc, out, err, factory) = self.image_main(300, None)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.splitlines(), ["0.500 " + img, "0.000 " + img])
+        lines = out.splitlines()
+        self.assertEqual(lines[:2], ["0.500 " + img, "0.000 " + img])
+        # the gate measures the real peak and gives the MemoryMax to set:
+        # peak x 1.25, rounded up to 16 MiB
+        self.assertEqual(lines[2], "memory: peak RSS 300 MiB; "
+                                   "MemoryMax needs >= 384M (cgroup max: none)")
+
+    def test_image_mode_fails_above_the_cgroup_limit(self):
+        img, (rc, out, err, factory) = self.image_main(420, 512 * MIB)
+        self.assertEqual(rc, 3)
+        self.assertIn("MemoryMax needs >= 528M (cgroup max: 512M)", out)
+        self.assertIn("raise MemoryMax", err)
+        img, (rc, out, err, factory) = self.image_main(400, 512 * MIB)
+        self.assertEqual(rc, 0, err)
+
+    def test_cgroup_memory_max(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "system.slice", "gate.scope"))
+            proc = os.path.join(root, "cgroup")
+            with open(proc, "w") as f:
+                f.write("0::/system.slice/gate.scope\n")
+            path = os.path.join(root, "system.slice", "gate.scope", "memory.max")
+            with open(path, "w") as f:
+                f.write("536870912\n")
+            self.assertEqual(detector._cgroup_memory_max(proc, root), 512 * MIB)
+            with open(path, "w") as f:
+                f.write("max\n")
+            self.assertIsNone(detector._cgroup_memory_max(proc, root))
+            self.assertIsNone(detector._cgroup_memory_max(proc + "x", root))
+
+    def test_peak_rss_is_bytes(self):
+        # ru_maxrss is in KiB on Linux: this process uses more than 1 MiB
+        self.assertGreater(detector._peak_rss_bytes(), MIB)
+
+
+class TestOnnxSession(unittest.TestCase):
+    def test_session_options_keep_the_peak_low(self):
+        # I4: no CPU memory arena, no memory pattern, basic graph
+        # optimisation (full optimisation copies the weights while folding)
+        from k1pi import detector_onnx
+        fake = types.ModuleType("onnxruntime")
+
+        class Opts:
+            pass
+        fake.SessionOptions = Opts
+        fake.GraphOptimizationLevel = types.SimpleNamespace(
+            ORT_ENABLE_BASIC="basic", ORT_ENABLE_ALL="all")
+        fake.InferenceSession = mock.Mock(return_value="session")
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake}):
+            self.assertEqual(detector_onnx._session("m.onnx", 1), "session")
+        opts = fake.InferenceSession.call_args[1]["sess_options"]
+        self.assertEqual((opts.intra_op_num_threads, opts.inter_op_num_threads),
+                         (1, 1))
+        self.assertIs(opts.enable_cpu_mem_arena, False)
+        self.assertIs(opts.enable_mem_pattern, False)
+        self.assertEqual(opts.graph_optimization_level, "basic")
 
 
 class TestImports(unittest.TestCase):

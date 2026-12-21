@@ -2,7 +2,8 @@
 
     python -m k1pi.detector                  service loop (systemd: k1-detector)
     python -m k1pi.detector --inspect        model input/output names and shapes
-    python -m k1pi.detector --image F...     score per image (the measured gate)
+    python -m k1pi.detector --image F...     score per image and the memory peak
+                                             (the measured gate, see below)
     python -m k1pi.detector --duration S     run the loop for S seconds
 
 Report-only by default: a "warn" and an "alert" message per print. With
@@ -15,6 +16,12 @@ reaches layer 2, checked against K1PI_DETECT_MODEL_SHA256 again, and dropped
 when the print ends (complete, cancelled, error, standby), so it is never in
 memory while the timelapse renders (that runs only when no print runs).
 
+The gate measures the real footprint: --image ends with the peak RSS and the
+MemoryMax it needs (peak x 1.25, rounded up to 16 MiB), and exits 3 when the
+cgroup it runs in allows less. Run it under the unit's limit:
+    cd /opt/k1-pi && sudo systemd-run --scope -p MemoryMax=512M \
+        venv-detector/bin/python -m k1pi.detector --image frame.jpg
+
 This module is stdlib only. The ONNX backend (numpy, PIL, onnxruntime) lives
 in detector_onnx.py and is imported only when a model is loaded, inside the
 detector venv (/opt/k1-pi/venv-detector).
@@ -24,8 +31,10 @@ import ctypes
 import gc
 import hashlib
 import logging
+import math
 import os
 import re
+import resource
 import sys
 import time
 from dataclasses import dataclass
@@ -44,6 +53,8 @@ from .notify import Notifier
 log = logging.getLogger("k1pi.detector")
 
 TITLE = "K1 Max"
+MIB = 1024 * 1024
+MEMORY_HEADROOM = 1.25
 POLL_S = 5.0
 KEEP_FRAMES = 50
 PRINTING = ("printing", "paused")
@@ -314,6 +325,29 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _peak_rss_bytes() -> int:
+    """The peak resident set of this process (ru_maxrss is KiB on Linux)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def _cgroup_memory_max(proc: str = "/proc/self/cgroup",
+                       root: str = "/sys/fs/cgroup") -> Optional[int]:
+    """memory.max of this process's cgroup (v2) in bytes; None when there is
+    no limit or it can't be read."""
+    try:
+        with open(proc) as f:
+            lines = f.read().splitlines()
+        path = next(line[3:] for line in lines if line.startswith("0::"))
+        with open(os.path.join(root, path.lstrip("/"), "memory.max")) as f:
+            return int(f.read().strip())
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
+def memory_needed_mib(peak_bytes: int) -> int:
+    return int(math.ceil(peak_bytes * MEMORY_HEADROOM / MIB / 16)) * 16
+
+
 def _poll(client) -> Tuple[str, int, str]:
     status = client.query(QUERY)
     ps = status.get("print_stats") if isinstance(status, dict) else None
@@ -358,6 +392,17 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None) -> int:
             with open(path, "rb") as f:
                 score = frame_score(nms(backend.detect(f.read())))
             print("%.3f %s" % (score, path))
+        peak = _peak_rss_bytes()
+        need = memory_needed_mib(peak)
+        limit = _cgroup_memory_max()
+        print("memory: peak RSS %d MiB; MemoryMax needs >= %dM (cgroup max: %s)"
+              % (peak // MIB, need,
+                 "none" if limit is None else "%dM" % (limit // MIB)))
+        if limit is not None and need * MIB > limit:
+            print("k1-detector: the model needs more memory than this cgroup "
+                  "allows: raise MemoryMax in k1-detector.service, or keep "
+                  "the detector off", file=sys.stderr)
+            return 3
         return 0
 
     if not cfg.model_sha256:

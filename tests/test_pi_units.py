@@ -79,13 +79,24 @@ class TestUnits(unittest.TestCase):
         svc = cp["Service"]
         expected = {
             "ExecStart": "/opt/k1-pi/venv-detector/bin/python -m k1pi.detector",
-            "Nice": "15", "CPUQuota": "100%", "MemoryHigh": "280M",
-            "MemoryMax": "320M", "OOMScoreAdjust": "800",
+            "Nice": "15", "CPUQuota": "100%", "MemoryHigh": "448M",
+            "MemoryMax": "512M", "OOMScoreAdjust": "800",
             "WorkingDirectory": "/opt/k1-pi", "ProtectHome": "yes",
             "PrivateTmp": "yes", "StateDirectory": "k1-pi",
+            "Restart": "on-failure",
         }
         for key, value in expected.items():
             self.assertEqual(svc.get(key), value, key)
+        # I4: an OOM kill at every model load must not loop forever
+        unit = cp["Unit"]
+        self.assertEqual(unit.get("StartLimitIntervalSec"), "3600")
+        self.assertEqual(unit.get("StartLimitBurst"), "3")
+        # the gate that sets MemoryMax is described where the limit is set
+        with open(os.path.join(PI_DIR, "systemd", "k1-detector.service"),
+                  encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("systemd-run --scope -p MemoryMax=512M", text)
+        self.assertIn("--image", text)
 
 
 if __name__ == "__main__":

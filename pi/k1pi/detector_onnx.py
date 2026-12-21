@@ -18,10 +18,16 @@ MIN_CONF = 0.05  # boxes below this are dropped before NMS
 
 
 def _session(model_path: str, threads: int = 1):
+    """A low-memory session: no CPU arena and no memory pattern (both keep
+    buffers sized for the largest run), and basic graph optimisation (the
+    full level folds constants into copies of the weights while loading)."""
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = threads
     opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     return ort.InferenceSession(model_path, sess_options=opts,
                                 providers=["CPUExecutionProvider"])
 
