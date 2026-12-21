@@ -1,0 +1,27 @@
+# k1-trend-publish: uploads /var/lib/k1-lidar/trend.html to the printer's
+# config/lidar/trend.html through Moonraker (pi/k1pi/trend_publish.py).
+# Started by k1-trend-publish.path; no [Install] section of its own.
+[Unit]
+Description=Publish the LiDAR trend page to Fluidd (k1pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=k1pi
+Group=k1pi
+WorkingDirectory=/opt/k1-pi
+EnvironmentFile=/etc/k1-pi/k1-pi.env
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m k1pi.trend_publish
+TimeoutStartSec=120
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryMax=32M
+OOMScoreAdjust=300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=k1-pi

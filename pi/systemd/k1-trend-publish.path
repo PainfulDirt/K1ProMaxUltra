@@ -1,0 +1,12 @@
+# Publishes the LiDAR trend page (written by k1-lidar, W3) to Fluidd after
+# each change: starts k1-trend-publish.service. Installed by:
+#   sudo sh pi/install.sh common trend
+[Unit]
+Description=Watch the LiDAR trend page (k1pi)
+
+[Path]
+PathModified=/var/lib/k1-lidar/trend.html
+Unit=k1-trend-publish.service
+
+[Install]
+WantedBy=paths.target

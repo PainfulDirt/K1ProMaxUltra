@@ -1,0 +1,36 @@
+# k1-timelapse: one camera frame per layer, rendered to mp4 on the Pi
+# (pi/k1pi/timelapse.py). Installed by: sudo sh pi/install.sh common timelapse
+# Videos: /var/lib/k1-pi/timelapse, served on K1PI_TL_HTTP_PORT (8092).
+# Runs below the LiDAR service (k1-lidar); ffmpeg runs at nice 19, idle I/O.
+[Unit]
+Description=K1 Max per-layer timelapse (k1pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=k1pi
+Group=k1pi
+WorkingDirectory=/opt/k1-pi
+EnvironmentFile=/etc/k1-pi/k1-pi.env
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m k1pi.timelapse
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUWeight=20
+CPUQuota=200%
+IOSchedulingClass=idle
+MemoryHigh=320M
+MemoryMax=384M
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=k1-pi
+RuntimeDirectory=k1-pi
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

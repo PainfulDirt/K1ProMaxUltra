@@ -80,20 +80,23 @@ class WatchConfig:
     auto_off: bool = False
     auto_off_delay_s: float = 600
     auto_off_extruder_c: float = 50.0
-    auto_off_bed_c: float = 40.0
+    auto_off_bed_c: float = 35.0  # follows part_ready_c (from_env)
     plug_device: str = "printer_plug"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "WatchConfig":
         d = cls()
+        part_ready_c = config.env_float(environ, "K1PI_PART_READY_C",
+                                        d.part_ready_c)
         c = cls(
             poll_s=config.env_float(environ, "K1PI_POLL_S", d.poll_s),
             down_after_s=config.env_float(environ, "K1PI_DOWN_AFTER_S",
                                           d.down_after_s),
             stall_after_s=config.env_float(environ, "K1PI_STALL_AFTER_S",
                                            d.stall_after_s),
-            part_ready_c=config.env_float(environ, "K1PI_PART_READY_C",
-                                          d.part_ready_c),
+            part_ready_c=part_ready_c,
+            # auto-off waits for "part ready", so one message says both
+            auto_off_bed_c=part_ready_c,
             auto_off=config.env_bool(environ, "K1PI_AUTO_OFF", d.auto_off),
             auto_off_delay_s=config.env_float(environ, "K1PI_AUTO_OFF_DELAY_S",
                                               d.auto_off_delay_s),
@@ -247,16 +250,7 @@ class Watch:
             self.completed_at = now
             self.auto_off_done = False
 
-        # 6. part ready
-        if self.part_armed_at is not None:
-            if now - self.part_armed_at > cfg.part_ready_timeout_s:
-                self.part_armed_at = None
-            elif snap.bed_temp <= cfg.part_ready_c:
-                self.part_armed_at = None
-                notify(f"Part ready to remove: {self.part_filename} "
-                       f"(bed {snap.bed_temp:.0f} °C)")
-
-        # 7. auto power-off
+        # 7. auto power-off (before 6: when both are due, one message)
         if cfg.auto_off and self.completed_at is not None and \
                 not self.auto_off_done and state not in PRINTING and \
                 now - self.completed_at >= cfg.auto_off_delay_s and \
@@ -266,11 +260,33 @@ class Watch:
             self.auto_off_done = True
             self.completed_at = None
             self.powered_off = True
-            # the printer goes dark: "part ready" can no longer be measured
-            self.part_armed_at = None
             actions.append(Action("power_off"))
-            notify(f"Powering the printer off after cooldown "
-                   f"(bed {snap.bed_temp:.0f} °C)")
+            if self._part_ready_due(now, snap):
+                # the printer goes dark: say "part ready" now, in one message
+                notify("Powering the printer off after cooldown. "
+                       + self._part_ready_text(snap))
+            else:
+                notify(f"Powering the printer off after cooldown "
+                       f"(bed {snap.bed_temp:.0f} °C)")
+            self.part_armed_at = None
+            return
+
+        # 6. part ready
+        if self.part_armed_at is not None:
+            if self._part_ready_due(now, snap):
+                notify(self._part_ready_text(snap))
+                self.part_armed_at = None
+            elif now - self.part_armed_at > cfg.part_ready_timeout_s:
+                self.part_armed_at = None
+
+    def _part_ready_due(self, now: float, snap: Snapshot) -> bool:
+        return self.part_armed_at is not None and \
+            now - self.part_armed_at <= self.cfg.part_ready_timeout_s and \
+            snap.bed_temp <= self.cfg.part_ready_c
+
+    def _part_ready_text(self, snap: Snapshot) -> str:
+        return (f"Part ready to remove: {self.part_filename} "
+                f"(bed {snap.bed_temp:.0f} °C)")
 
 
 # --- I/O ----------------------------------------------------------------------
@@ -398,8 +414,16 @@ def make_clients(settings: config.Settings, environ: Mapping[str, str]) -> Clien
 FACTORY: Callable[[config.Settings, Mapping[str, str]], Clients] = make_clients
 
 # Hooks for print_started and filament_key actions: hook(action, settings)
-# returns more actions (notify only). Task 8 registers the spool link.
+# returns more actions (notify only). register_hooks adds the spool link.
 HOOKS: List[Callable[[Action, config.Settings], List[Action]]] = []
+
+
+def register_hooks(settings: config.Settings) -> None:
+    """The spool link (FG20) only when K1PI_SPOOLMAN_URL is set."""
+    if settings.spoolman_url:
+        from . import spool_link  # imports this module: not at the top
+        if spool_link.hook not in HOOKS:
+            HOOKS.append(spool_link.hook)
 
 
 def _run_simple(action: Action, clients: Clients, settings, cfg: WatchConfig,
@@ -467,6 +491,7 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None) -> int:
     except ValueError as e:
         print("k1-watch: %s" % e, file=sys.stderr)
         return 1
+    register_hooks(settings)
     clients = FACTORY(settings, environ)
     watch = Watch(cfg)
 

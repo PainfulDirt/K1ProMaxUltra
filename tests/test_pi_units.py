@@ -61,5 +61,32 @@ class TestUnits(unittest.TestCase):
         self.assertEqual(cp["Install"].get("WantedBy"), "multi-user.target")
 
 
+    def test_k1_timelapse(self):
+        cp = load(os.path.join(PI_DIR, "systemd", "k1-timelapse.service"))
+        svc = cp["Service"]
+        expected = {
+            "ExecStart": "/usr/bin/python3 -m k1pi.timelapse",
+            "MemoryMax": "384M", "MemoryHigh": "320M", "CPUQuota": "200%",
+            "OOMScoreAdjust": "500", "WorkingDirectory": "/opt/k1-pi",
+            "ProtectHome": "yes", "PrivateTmp": "yes", "StateDirectory": "k1-pi",
+        }
+        for key, value in expected.items():
+            self.assertEqual(svc.get(key), value, key)
+
+
+    def test_k1_detector(self):
+        cp = load(os.path.join(PI_DIR, "systemd", "k1-detector.service"))
+        svc = cp["Service"]
+        expected = {
+            "ExecStart": "/opt/k1-pi/venv-detector/bin/python -m k1pi.detector",
+            "Nice": "15", "CPUQuota": "100%", "MemoryHigh": "280M",
+            "MemoryMax": "320M", "OOMScoreAdjust": "800",
+            "WorkingDirectory": "/opt/k1-pi", "ProtectHome": "yes",
+            "PrivateTmp": "yes", "StateDirectory": "k1-pi",
+        }
+        for key, value in expected.items():
+            self.assertEqual(svc.get(key), value, key)
+
+
 if __name__ == "__main__":
     unittest.main()
