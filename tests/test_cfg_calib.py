@@ -235,7 +235,8 @@ class PendingTests(unittest.TestCase):
 
 BACKUP = {"configfile": {"config": {
     "gcode_shell_command backup_printer_cfg": {"command": "x"}}}}
-SAVES = ("delayed_gcode _CALIB_SAVE", "delayed_gcode _CALIB_SAVE_COMMIT")
+COMMIT = "gcode_macro _CALIB_SAVE_DO"
+SAVES = ("delayed_gcode _CALIB_SAVE", COMMIT)
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
@@ -279,10 +280,22 @@ class SaveTests(unittest.TestCase):
                     for l in L))
 
     def test_commit_rearms_retry_then_saves(self):
-        L = lines("delayed_gcode _CALIB_SAVE_COMMIT", self.idle_pending())
+        L = lines(COMMIT, self.idle_pending())
         self.assertEqual(L[-1], "SAVE_CONFIG")
         self.assertIn("UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=1800",
                       L[:-1])
+
+    def test_commit_checks_busy_under_the_mutex(self):
+        # review fix: a delayed_gcode renders its template before it takes
+        # the G-code mutex, so its busy check would be stale (a print started
+        # meanwhile runs first). The timer only calls a macro, which is
+        # rendered when it runs, under the mutex
+        for ov in ({}, {"print_stats": {"state": "printing"}},
+                   {"heater_bed": {"target": 60.0}}):
+            p = merged(self.idle_pending(), ov)
+            self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p),
+                             ["_CALIB_SAVE_DO"])
+        self.assertIn(COMMIT, cfg.sections())
 
     def test_commit_has_no_initial_duration(self):
         self.assertFalse(cfg.has_option("delayed_gcode _CALIB_SAVE_COMMIT",
@@ -307,8 +320,7 @@ class SaveTests(unittest.TestCase):
     def test_ready_is_idle(self):
         p = self.idle_pending(extra={"idle_timeout": {"state": "Ready"},
                                      "extruder": {"temperature": 60.0}})
-        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p)[-1],
-                         "SAVE_CONFIG")
+        self.assertEqual(lines(COMMIT, p)[-1], "SAVE_CONFIG")
 
     def test_no_ram_pending_no_save(self):
         p = self.idle_pending(pending={}, extra=BACKUP)
@@ -316,7 +328,7 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(index_of(L, "SAVE_CONFIG"), -1)
         self.assertEqual(index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT"), -1)
         self.assertEqual(index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg"), -1)
-        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p), [])
+        self.assertEqual(lines(COMMIT, p), [])
 
     def test_belts_graph_kept(self):
         p = self.idle_pending(pending={}, extra={"save_variables": {
