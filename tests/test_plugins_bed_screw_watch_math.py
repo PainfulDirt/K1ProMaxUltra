@@ -1,6 +1,6 @@
-"""bed_screws: the pure math (plane fit, shape map, advice, jumps).
+"""bed_screw_watch: the pure math (plane fit, shape map, advice, jumps).
 
-    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screws_math.py
+    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screw_watch_math.py
 """
 import math
 import os
@@ -44,7 +44,7 @@ def grid(x0, x1, y0, y1, nx, ny, f):
 
 class MathTest(unittest.TestCase):
     def setUp(self):
-        self.bs = load("bed_screws")
+        self.bs = load("bed_screw_watch")
 
     def test_fit_plane_exact(self):
         pts = [(x, y, 0.5 + 2e-4 * (x - 100) - 3e-5 * (y - 50))

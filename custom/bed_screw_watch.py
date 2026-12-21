@@ -1,4 +1,6 @@
-# Bed screws: how far to turn each bed levelling screw (FG8, FG24)
+# Bed screw watch: how far to turn each bed levelling screw (FG8, FG24).
+# Named bed_screw_watch ([bed_screw_watch]) because Klipper's own
+# extras/bed_screws.py and extras/bed_tilt.py are other modules.
 #
 # Pure math at module level (no Klipper imports), usable on a PC:
 #   fit_plane(pts)            least squares z = a (x-cx) + b (y-cy) + c (Fit)
@@ -32,7 +34,7 @@
 # are stored reduced to [A-Za-z0-9_.-] so SAVE_VARIABLE VALUE="..." is safe.
 #   BED_SCREWS_RECORD [SOURCE=]   BED_SCREWS_STATUS [ALL=1]
 #   SCREWS_ADJUSTED [NOTE=]       BED_SCREWS_SHAPE
-# Screws: screw1.. of [bed_screws] (physical positions), else those of
+# Screws: screw1.. of [bed_screw_watch] (physical positions), else those of
 # [screws_tilt_adjust] when it has use_probe_xy_offsets: True.
 #
 # Feature B (FG24): SCREWS_TILT_TOUCH [BED=] [SOAK=300] [CLEAN=1] [PASSES=]
@@ -595,11 +597,11 @@ class BedScrews:
             if sta is None or not sta.getboolean("use_probe_xy_offsets",
                                                  False):
                 raise config.error(
-                    "[bed_screws]: give screw1.. (physical positions), or"
+                    "[bed_screw_watch]: give screw1.. (physical positions), or"
                     " [screws_tilt_adjust] with use_probe_xy_offsets: True")
             screws, names = self._screws_of(sta)
         if len(screws) < 3:
-            raise config.error("[bed_screws]: at least 3 screws needed")
+            raise config.error("[bed_screw_watch]: at least 3 screws needed")
         self.screws, self.names = screws, names
         self.pitch = config.getfloat("pitch", 0.7, above=0.0)
         self.cw_raises = config.getboolean("cw_raises", True)
@@ -615,7 +617,7 @@ class BedScrews:
         self.z_tooth = config.getfloat("z_tooth", None, above=0.0)
         given = [z for z in zs if z is not None]
         if given and len(given) != 3:
-            raise config.error("[bed_screws]: give all of z_screw1..3")
+            raise config.error("[bed_screw_watch]: give all of z_screw1..3")
         self.z_screws = [tuple(z) for z in given] or None
         self.touch_passes = config.getint("touch_passes", 2, minval=1,
                                           maxval=10)
@@ -665,7 +667,7 @@ class BedScrews:
         tilt = check_tilt(raw)
         if tilt is not None:
             return tilt, False
-        logging.warning("bed_screws: bed_tilt unreadable, reset: %r",
+        logging.warning("bed_screw_watch: bed_tilt unreadable, reset: %r",
                         str(raw)[:200])
         if gcmd is not None:
             gcmd.respond_info("bed screws: bed_tilt was unreadable or of"
@@ -725,7 +727,7 @@ class BedScrews:
         try:
             sr.step("tilt", msg=msg)
         except Exception:
-            logging.exception("bed_screws: start_report step")
+            logging.exception("bed_screw_watch: start_report step")
 
     def _twist4(self, h):
         """What a plane cannot take: (h0 - h1 + h2 - h3) / 4, 4 screws."""
@@ -816,7 +818,7 @@ class BedScrews:
                 tilt = check_tilt(src) if src is not None else new_tilt()
                 self._cache = self._compute(tilt or new_tilt())
             except Exception:
-                logging.exception("bed_screws: status")
+                logging.exception("bed_screw_watch: status")
                 self._cache = {"advice": "", "due": False, "text": "",
                                "span": 0.0, "flag": "", "screws": [],
                                "prints": 0}
@@ -833,7 +835,7 @@ class BedScrews:
         try:
             self._record(gcmd)
         except Exception as e:
-            logging.exception("bed_screws: BED_SCREWS_RECORD")
+            logging.exception("bed_screw_watch: BED_SCREWS_RECORD")
             try:
                 gcmd.respond_info("bed screws: not recorded (%s)" % (e,))
             except Exception:
@@ -1090,7 +1092,7 @@ class BedScrews:
             raise
         except Exception as e:
             # everything was restored on the way out of _touch
-            logging.exception("bed_screws: SCREWS_TILT_TOUCH")
+            logging.exception("bed_screw_watch: SCREWS_TILT_TOUCH")
             raise gcmd.error("SCREWS_TILT_TOUCH: internal error: %s" % (e,))
 
     @staticmethod
@@ -1307,7 +1309,7 @@ class BedScrews:
         try:
             self._run("G0 Z5 F900")
         except Exception:
-            logging.exception("bed_screws: lift")
+            logging.exception("bed_screw_watch: lift")
 
     def _tap(self, xy, samples, bed, lc, median_of=True):
         """One visit: above the spot, down to touch_z, bed heater off for
@@ -1636,7 +1638,7 @@ class BedScrews:
         gcmd.respond_info(
             "%s: %+.3f mm per quarter turn clockwise: cw_raises %s, pitch"
             " %.2f\nNothing was written: set cw_raises and pitch in"
-            " [bed_screws] by hand. %s was turned: turn it back, or run"
+            " [bed_screw_watch] by hand. %s was turned: turn it back, or run"
             " SCREWS_ADJUSTED" % (name, c, c > 0.0, 4.0 * abs(c), name))
         gcmd.respond_raw("// action:prompt_end")
         return False
@@ -1669,7 +1671,7 @@ class BedScrews:
                 self._run(script)
                 gcmd.respond_info(msg)
         except Exception:
-            logging.exception("bed_screws: bed heater restore")
+            logging.exception("bed_screw_watch: bed heater restore")
 
     def _bed_timeout(self, eventtime):
         s = self.bed_session
@@ -1704,24 +1706,24 @@ class BedScrews:
                 elif bed0 is not None and bed.target() != bed0:
                     bed.set(bed0)
         except Exception:
-            logging.exception("bed_screws: bed heater restore")
+            logging.exception("bed_screw_watch: bed heater restore")
         try:
             if (clean and ext0 is not None and ext0 != touch_temp
                     and self._target("extruder") == touch_temp):
                 self._run("M104 S%.0f" % (ext0,))
         except Exception:
-            logging.exception("bed_screws: extruder restore")
+            logging.exception("bed_screw_watch: extruder restore")
         try:
             fan = self._fan_speed()
             if fan0 is not None and fan is not None and \
                     abs(fan - fan0) > 0.004:
                 self._run("M106 S%d" % (int(round(fan0 * 255.0)),))
         except Exception:
-            logging.exception("bed_screws: fan restore")
+            logging.exception("bed_screw_watch: fan restore")
         try:
             self._run("RESTORE_GCODE_STATE NAME=%s" % (GCODE_STATE,))
         except Exception:
-            logging.exception("bed_screws: G-code state restore")
+            logging.exception("bed_screw_watch: G-code state restore")
 
     def _touch_report(self, gcmd, p, h, info, bed_c):
         adv = advice(h, self.names, self.pitch, self.cw_raises,

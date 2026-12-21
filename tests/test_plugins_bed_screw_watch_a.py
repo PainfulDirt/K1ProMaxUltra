@@ -1,6 +1,6 @@
-"""bed_screws feature A: BED_SCREWS_RECORD, tilt history, advice, jump flag.
+"""bed_screw_watch feature A: BED_SCREWS_RECORD, tilt history, advice, jump flag.
 
-    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screws_a.py
+    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screw_watch_a.py
 """
 import ast
 import re
@@ -52,7 +52,7 @@ class Lidar:
 class Env:
     def __init__(self, options=None, sections=None, variables=None,
                  sv=True, mesh=None):
-        self.bs = load("bed_screws")
+        self.bs = load("bed_screw_watch")
         self.gcode = ScriptedGCode()
         self.printer = FakePrinter(gcode=self.gcode)
         self.sv = None
@@ -73,7 +73,7 @@ class Env:
         self.printer.add_object("start_report", self.sr)
         opts = dict(SCREW_OPTS)
         opts.update(options or {})
-        self.config = FakeConfig(opts, self.printer, name="bed_screws",
+        self.config = FakeConfig(opts, self.printer, name="bed_screw_watch",
                                  sections=sections)
         self.obj = self.bs.load_config(self.config)
         self.clock = 1.8e9
@@ -405,26 +405,26 @@ class ConfigTest(unittest.TestCase):
                "screw2": "278, 23", "screw3": "248, 272",
                "screw3_name": "back right", "screw4": "48, 272"}
         printer = FakePrinter()
-        config = FakeConfig({}, printer, name="bed_screws",
+        config = FakeConfig({}, printer, name="bed_screw_watch",
                             sections={"screws_tilt_adjust": sta})
-        obj = load("bed_screws").load_config(config)
+        obj = load("bed_screw_watch").load_config(config)
         self.assertEqual(obj.screws, [(19.0, 23.0), (278.0, 23.0),
                                       (248.0, 272.0), (48.0, 272.0)])
         self.assertEqual(obj.names, ["front left", "front right",
                                      "back right", "rear left"])
         for bad in (dict(sta, use_probe_xy_offsets="False"), None):
             sections = {"screws_tilt_adjust": bad} if bad else {}
-            config = FakeConfig({}, FakePrinter(), name="bed_screws",
+            config = FakeConfig({}, FakePrinter(), name="bed_screw_watch",
                                 sections=sections)
             with self.assertRaises(error):
-                load("bed_screws").load_config(config)
+                load("bed_screw_watch").load_config(config)
 
     def test_bad_lead_screws(self):
         printer = FakePrinter()
         config = FakeConfig(dict(SCREW_OPTS, z_screw1="0, 0"), printer,
-                            name="bed_screws")
+                            name="bed_screw_watch")
         with self.assertRaises(error):
-            load("bed_screws").load_config(config)
+            load("bed_screw_watch").load_config(config)
 
 
 if __name__ == "__main__":

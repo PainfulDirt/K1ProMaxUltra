@@ -1,4 +1,4 @@
-"""W2 integration in tuning.cfg (Task 15): [bed_screws], [hotend_guard], the
+"""W2 integration in tuning.cfg (Task 15): [bed_screw_watch], [hotend_guard], the
 bed tilt record after the mesh, bed screws and nozzle hours in
 MAINTENANCE_STATUS, twist ON_FAIL=report, the keep_out comment and
 NOZZLE_HOURS_ADD at the end of a print. Run from the repo root:
@@ -39,8 +39,8 @@ def lines(sec, printer, params=None):
 
 
 class SectionTests(unittest.TestCase):
-    def test_bed_screws_values(self):
-        self.assertEqual(section("bed_screws"), {
+    def test_bed_screw_watch_values(self):
+        self.assertEqual(section("bed_screw_watch"), {
             "screw1": "19, 23", "screw1_name": "front left",
             "screw2": "278, 23", "screw2_name": "front right",
             "screw3": "248, 272", "screw3_name": "rear right",
@@ -51,15 +51,15 @@ class SectionTests(unittest.TestCase):
             "touch_passes": "2", "touch_samples": "3",
             "touch_max_diff": "0.02", "touch_z": "3.0", "touch_tol": "0.02"})
 
-    def test_bed_screws_follows_screws_tilt_adjust(self):
+    def test_bed_screw_watch_follows_screws_tilt_adjust(self):
         secs = tuning().sections()
-        self.assertEqual(secs.index("bed_screws"),
+        self.assertEqual(secs.index("bed_screw_watch"),
                          secs.index("screws_tilt_adjust") + 1)
-        self.assertEqual(secs[secs.index("bed_screws") + 1],
+        self.assertEqual(secs[secs.index("bed_screw_watch") + 1],
                          "gcode_macro PROBE_DOWN")
 
-    def test_bed_screws_same_screws_as_screws_tilt_adjust(self):
-        bs, sta = section("bed_screws"), section("screws_tilt_adjust")
+    def test_bed_screw_watch_same_screws_as_screws_tilt_adjust(self):
+        bs, sta = section("bed_screw_watch"), section("screws_tilt_adjust")
         for i in range(1, 5):
             self.assertEqual(bs["screw%d" % i], sta["screw%d" % i])
 
@@ -71,11 +71,13 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(secs[-1], "hotend_guard")
         self.assertEqual(secs[-2], "start_report")
 
-    def test_bed_screws_plugin_may_override_stock_module(self):
-        # Klipper ships klippy/extras/bed_screws.py; Kalico refuses a plugin
-        # of the same name unless allow_plugin_override is set
-        self.assertEqual(section("danger_options")["allow_plugin_override"],
-                         "True")
+    def test_no_plugin_override(self):
+        # the plugins have no stock module's name (bed_screw_watch, not
+        # bed_screws), so Kalico needs no allow_plugin_override
+        self.assertNotIn("allow_plugin_override", section("danger_options"))
+        self.assertNotIn("allow_plugin_override", TUNING)
+        self.assertNotIn("bed_screws]", TUNING)
+        self.assertNotIn('printer["bed_screws"]', TUNING)
 
     def test_keep_out_comment(self):
         self.assertNotIn("# Every G-code move into or through a zone is "
@@ -107,8 +109,8 @@ class PluginLoadTests(unittest.TestCase):
         self.assertEqual(config.get_unread_options(), set())
         return obj
 
-    def test_bed_screws_loads(self):
-        bs = self.load("bed_screws")
+    def test_bed_screw_watch_loads(self):
+        bs = self.load("bed_screw_watch")
         self.assertEqual(bs.names, ["front left", "front right",
                                     "rear right", "rear left"])
         self.assertEqual([tuple(s) for s in bs.screws],
@@ -137,24 +139,24 @@ class RecordNeverRaisesTest(unittest.TestCase):
         gcode = ScriptedGCode()
         printer = FakePrinter(gcode=gcode)
         printer.add_object("bed_mesh", BrokenMesh())
-        config = FakeConfig(section("bed_screws"), printer, name="bed_screws",
+        config = FakeConfig(section("bed_screw_watch"), printer, name="bed_screw_watch",
                             sections={})
-        load("bed_screws").load_config(config)
+        load("bed_screw_watch").load_config(config)
         printer.send_event("klippy:ready")
         gcode.commands["BED_SCREWS_RECORD"](FakeGCmd({}, gcode))
         self.assertTrue(any("not recorded" in r for r in gcode.responses),
                         gcode.responses)
 
 
-def mesh_printer(lidar=0.0, bed_screws=True):
+def mesh_printer(lidar=0.0, bed_screw_watch=True):
     over = {
         "output_pin LiDAR_Mesh": {"value": lidar},
         "gcode_macro _START_END_PARAMS": {
             "full_bed_mesh_above_percentage_full": 0},
         "gcode_macro LIDAR_MESH": {"print_level": 1},
         "start_report": {}}
-    if bed_screws:
-        over["bed_screws"] = {"advice": ""}
+    if bed_screw_watch:
+        over["bed_screw_watch"] = {"advice": ""}
     return make_printer(cfg, over)
 
 
@@ -174,7 +176,7 @@ class MeshRecordTests(unittest.TestCase):
         self.assertLess(i, index_of(L, "_SAF_START_PRINT_AFTER_BED_MESH"), L)
 
     def test_no_record_without_plugin(self):
-        L = lines(MESH, mesh_printer(bed_screws=False))
+        L = lines(MESH, mesh_printer(bed_screw_watch=False))
         self.assertEqual(index_of(L, "BED_SCREWS_RECORD"), -1, L)
         self.assertGreaterEqual(index_of(L, "BED_MESH_CALIBRATE"), 0, L)
 
@@ -192,7 +194,7 @@ def maint_printer(advice="", hours=None):
             "belts": 10.0, "rods": 10.0, "pei": 10.0},
         "cal_shaper_hours": 10.0, "cal_twist_hours": 10.0,
         "cal_heater_hours": 10.0}},
-        "bed_screws": {"advice": advice}}
+        "bed_screw_watch": {"advice": advice}}
     if hours is not None:
         over["filament_store"] = {"nozzle_hours": hours}
     return make_printer(cfg, over)
@@ -234,7 +236,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_without_plugins(self):
         p = maint_printer()
-        del p["bed_screws"]
+        del p["bed_screw_watch"]
         L = lines(MAINT, p)
         self.assertFalse(any("Bed screws" in l or "per nozzle" in l
                              for l in L), L)

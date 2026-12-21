@@ -1,11 +1,11 @@
-"""bed_screws feature B: SCREWS_TILT_TOUCH (screw heights by nozzle touch).
+"""bed_screw_watch feature B: SCREWS_TILT_TOUCH (screw heights by nozzle touch).
 
-    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screws_b.py
+    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screw_watch_b.py
 """
 import unittest
 
 from tests.klippy_stub import FakeConfig, command_error
-from tests.test_plugins_bed_screws_a import Env as EnvA
+from tests.test_plugins_bed_screw_watch_a import Env as EnvA
 from tests.test_plugins_fakes import (FakeExtruder, FakeFan, FakeHeater,
                                       FakeKeepOut, FakeLoadCellObj,
                                       FakePrintStats, FakeProbe,

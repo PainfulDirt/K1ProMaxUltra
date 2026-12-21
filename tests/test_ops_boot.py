@@ -17,7 +17,7 @@ OUR_CRON = ("0 4 * * * /usr/data/pellcorp-overrides/custom/check-updates.sh"
 CLEANUP_CRON = ("30 3 * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
                 " > /dev/null 2>&1")
 PLUGINS = ("twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor"
-           " probe_retry filament_store start_report bed_screws hotend_guard"
+           " probe_retry filament_store start_report bed_screw_watch hotend_guard"
            " lidar_checks").split()
 
 
@@ -98,16 +98,16 @@ class TestLinks(BootTest):
 
     def test_new_w2_plugins_linked(self):
         self.boot("links")
-        for p in ("bed_screws.py", "hotend_guard.py", "lidar_checks.py"):
+        for p in ("bed_screw_watch.py", "hotend_guard.py", "lidar_checks.py"):
             self.assertEqual(self.link(p), self.fr.custom(p))
 
     def test_missing_listed_plugin_warns(self):
-        os.remove(self.fr.custom("bed_screws.py"))
+        os.remove(self.fr.custom("bed_screw_watch.py"))
         res = self.boot("links")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("WARN plugin bed_screws.py missing", res.stdout)
-        self.assertIn("WARN plugin bed_screws.py missing", self.log())
-        self.assertIsNone(self.link("bed_screws.py"))
+        self.assertIn("WARN plugin bed_screw_watch.py missing", res.stdout)
+        self.assertIn("WARN plugin bed_screw_watch.py missing", self.log())
+        self.assertIsNone(self.link("bed_screw_watch.py"))
 
     def test_plugin_list_line(self):
         with open(os.path.join(CUSTOM_SRC, "k1max-boot.sh")) as f:

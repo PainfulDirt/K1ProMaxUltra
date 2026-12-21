@@ -1,11 +1,11 @@
-"""bed_screws: SCREWS_TILT_TOUCH iterate mode, LEARN, the bed session.
+"""bed_screw_watch: SCREWS_TILT_TOUCH iterate mode, LEARN, the bed session.
 
-    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screws_iterate.py
+    python3 -I -m unittest discover -s tests -t . -p test_plugins_bed_screw_watch_iterate.py
 """
 import unittest
 
 from tests.klippy_stub import command_error
-from tests.test_plugins_bed_screws_b import PLANE_H, Env
+from tests.test_plugins_bed_screw_watch_b import PLANE_H, Env
 
 BEGIN = "// action:prompt_begin Bed screws"
 SHOW = "// action:prompt_show"
