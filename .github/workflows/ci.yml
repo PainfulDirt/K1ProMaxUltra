@@ -1,0 +1,28 @@
+# CI (FG9): the same checks as a local `sh ci/check.sh`. No printer and no Pi
+# job: the real Kalico config parse needs Pellcorp's base config and the MCU
+# dictionaries, which are not in the repo.
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install shellcheck and busybox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y shellcheck busybox
+      - name: Install jinja2
+        run: pip install 'jinja2>=3.1,<3.2'
+      - name: Run ci/check.sh
+        run: sh ci/check.sh
