@@ -163,6 +163,14 @@ class TestFiles(LibTest):
             os.kill(pid, 9)
         self.assertFalse(alive, "the niced command outlived the timeout: %d" % pid)
 
+    def test_say_strips_klipper_specials(self):
+        # review finding 9: ; # * end the arguments in Klipper, " and '
+        # would break the quoting
+        with FakeMoonraker(self.fr) as mr:
+            self.sh("k1_say 'error | a;b#c*d \"e\"'")
+        self.assertEqual(mr.scripts,
+                         ["RESPOND TYPE=command MSG='error | a b c d e'"])
+
     def test_run_timeout_passes_status(self):
         res = self.sh("k1_run_timeout 5 sh -c 'exit 3'; echo rc=$?")
         self.assertIn("rc=3", res.stdout)

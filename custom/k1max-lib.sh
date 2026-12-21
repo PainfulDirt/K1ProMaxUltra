@@ -68,9 +68,10 @@ except Exception:
     return 0
 }
 
-# show MSG in the console (single quotes removed); never fails
+# show MSG in the console; never fails. Quotes are removed, and ; # * (which
+# end the arguments in Klipper) become spaces
 k1_say() {
-    k1_gcode "RESPOND TYPE=command MSG='$(printf '%s' "$1" | tr -d "'")'"
+    k1_gcode "RESPOND TYPE=command MSG='$(printf '%s' "$1" | tr -d "'\"" | tr ';#*' '   ')'"
 }
 
 # --- locks: mkdir $RUN/k1max-NAME.lock with a pid file inside -----------------
