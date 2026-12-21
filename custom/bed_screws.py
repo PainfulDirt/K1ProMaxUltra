@@ -53,6 +53,16 @@
 # bed_tilt touch, nozzle parked at Z50 X153 Y10. Any failure: lift to Z5,
 # mesh, heater targets (only when still what the run set), part fan and
 # G-code state restored, command_error.
+# ITERATE=1: a levelling session of short commands (state in memory, gone on
+# restart, SCREWS_ADJUSTED or after 30 min): each round reports what every
+# advised screw did ("rear left: +0.130 mm (advised +0.140)", inverted
+# direction, did not follow) and opens an action:prompt (Measure again with
+# the first round's BED=, Done = SCREWS_ADJUSTED, Cancel = CANCEL=1). With
+# BED= the bed target stays on between rounds; it goes back on Done, Cancel,
+# a failed or non-iterate run, level, or 10 min unanswered (never during a
+# print, never when someone changed it). Span below TOL: "level within",
+# new baseline, prompt closed. LEARN=<screw>: a quarter turn clockwise
+# between two rounds gives cw_raises and pitch; nothing is written.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import collections
@@ -496,6 +506,9 @@ def entry_class(e):
 PARK = (153.0, 10.0)        # nozzle parked at the front: the knobs are free
 SOAK_GIVE_UP = 1800.0       # s past SOAK: the bed never settled
 GCODE_STATE = "_bed_screws"
+ITER_AGE = 1800.0           # s: an iterate/LEARN round older than this is gone
+BED_HOLD = 600.0            # s an iterate session keeps the bed target unanswered
+LEARN_MIN = 0.02            # mm: a LEARN change smaller than this tells nothing
 TOUCH_Z_VARS = (("min_difference", -0.03), ("max_difference", 0.15),
                 ("touch_temp", 150.0))
 
@@ -545,6 +558,11 @@ class BedScrews:
         self._cache_src = None
         self._wall = time.time
         self.iter = None            # SCREWS_TILT_TOUCH ITERATE/LEARN state
+        # the bed target an iterate/LEARN session keeps between its rounds:
+        # {orig, set, until}; restored on Done, cancel or BED_HOLD s unanswered
+        self.bed_session = None
+        self._bed_timer = self.reactor.register_timer(self._bed_timeout,
+                                                      self.reactor.NEVER)
         self.printer.register_event_handler("klippy:ready", self._ready)
         for cmd in ("BED_SCREWS_RECORD", "BED_SCREWS_STATUS",
                     "SCREWS_ADJUSTED", "BED_SCREWS_SHAPE",
@@ -1024,10 +1042,14 @@ class BedScrews:
             base["note"] = clean_text(note)[:40]
         tilt["base"] = base
         tilt["flag"] = None
+        had = self.iter is not None or self.bed_session is not None
         self.iter = None
+        self._end_bed_session(gcmd, "levelling done")
         self._save(tilt)
         gcmd.respond_info("bed screws: new baseline from %s, warning"
                           " cleared" % (base["time"],))
+        if had:
+            gcmd.respond_raw("// action:prompt_end")
 
     cmd_BED_SCREWS_SHAPE_help = (
         "Take the plate's shape map from the active full-bed mesh now")
@@ -1058,7 +1080,8 @@ class BedScrews:
     # feature B ---------------------------------------------------------------
     cmd_SCREWS_TILT_TOUCH_help = (
         "Measure the bed at the screws with nozzle touches and say how far to"
-        " turn them [BED= SOAK= CLEAN= PASSES= SAMPLES= REF= DIRECTION=]")
+        " turn them [BED= SOAK= CLEAN= PASSES= SAMPLES= REF= DIRECTION="
+        " ITERATE=1 LEARN=<screw> TOL= CANCEL=1]")
 
     def cmd_SCREWS_TILT_TOUCH(self, gcmd):
         try:
@@ -1141,7 +1164,22 @@ class BedScrews:
                                     maxval=10),
             "ref": gcmd.get("REF", None),
             "direction": gcmd.get("DIRECTION", None),
+            "iterate": gcmd.get_int("ITERATE", 0, minval=0, maxval=1),
+            "learn": self._learn_param(gcmd),
+            "tol": gcmd.get_float("TOL", self.touch_tol, above=0.0),
+            "cancel": gcmd.get_int("CANCEL", 0, minval=0, maxval=1),
         }
+
+    def _learn_param(self, gcmd):
+        s = gcmd.get("LEARN", None)
+        if s is None or not s.strip():
+            return None
+        i = screw_index(s, self.names)
+        if i is None:
+            raise self._err(gcmd, "no screw %s" % (s,))
+        if gcmd.get_int("ITERATE", 0):
+            raise self._err(gcmd, "LEARN and ITERATE are separate sessions")
+        return i
 
     def _check_leg(self, gcmd, a, b):
         """keep_out check of the XY move from a to b ((label, (x, y)))."""
@@ -1394,14 +1432,38 @@ class BedScrews:
 
     def _touch(self, gcmd):
         p = self._touch_params(gcmd)
+        if p["cancel"]:
+            self._cancel(gcmd)
+            return
+        if (self.iter is not None and
+                self.reactor.monotonic() - self.iter["time"] > ITER_AGE):
+            self.iter = None
+        mode = ("learn" if p["learn"] is not None else
+                "iterate" if p["iterate"] else None)
+        prev = self.iter
+        if prev is not None and (prev["mode"] != mode or
+                                 prev["learn"] != p["learn"]):
+            prev = None
+        if (mode == "iterate" and prev is not None and p["ref"] is None
+                and p["direction"] is None):
+            p["ref"], p["direction"] = prev["ref"], prev["direction"]
         ref, pin = self._precheck(gcmd, p)
         toolhead = self.printer.lookup_object("toolhead")
+        # the bed target a session kept from its last round: this run owns
+        # it now (no timer meanwhile) and restores the session's original
+        sess, self.bed_session = self.bed_session, None
+        self.reactor.update_timer(self._bed_timer, self.reactor.NEVER)
         bed = _Bed(self)
         bed0 = bed.last
+        if sess is not None and bed.last == sess["set"]:
+            bed0 = sess["orig"]
+        carry = p["bed"] if p["bed"] is not None else \
+            (prev or {}).get("bed")
         ext0 = self._target("extruder")
         fan0 = self._fan_speed()
         touch_temp = self._touch_var("touch_temp", 150.0)
         self._touching = False
+        keep = False
         self._run("SAVE_GCODE_STATE NAME=%s\nG90" % (GCODE_STATE,))
         try:
             homed = toolhead.get_status(self.reactor.monotonic()).get(
@@ -1424,23 +1486,216 @@ class BedScrews:
                                    p["clean"], bed)
             bed_c = p["bed"] if p["bed"] is not None else \
                 self._temperature("heater_bed")
-            self._touch_report(gcmd, p, h, info, bed_c)
-            self._store_touch(gcmd, h, info, bed_c)
-            self._run("G0 Z50 F900\nG0 X%.2f Y%.2f F9000" % PARK)
+            adv = self._touch_report(gcmd, p, h, info, bed_c)
+            if mode == "iterate":
+                keep = self._iterate_round(gcmd, p, prev, h, info, bed_c,
+                                           adv, carry)
+            elif mode == "learn":
+                keep = self._learn_round(gcmd, p, prev, h, info, bed_c,
+                                         carry)
+            else:
+                self._store_touch(gcmd, h, info, bed_c)
+                self._park()
         except Exception:
             if self._touching:
                 self._lift()
             raise
         finally:
+            keep_bed = (keep and bed.ok and not bed.foreign()
+                        and bed.target() != bed0)
             self._touch_restore(gcmd, bed, bed0, ext0, fan0, touch_temp,
-                                p["clean"])
+                                p["clean"], keep_bed)
+            if keep_bed:
+                until = self.reactor.monotonic() + BED_HOLD
+                self.bed_session = {"orig": bed0, "set": bed.target(),
+                                    "until": until}
+                self.reactor.update_timer(self._bed_timer, until)
+
+    def _park(self):
+        self._run("G0 Z50 F900\nG0 X%.2f Y%.2f F9000" % PARK)
+
+    # iterate mode and LEARN --------------------------------------------------
+    def _advised(self, adv):
+        return [0.0 if i == adv["base"] or abs(m) < self.deadband else m
+                for i, m in enumerate(adv["moves"])]
+
+    def _followup(self, prev, h):
+        """What each advised screw did since the last round, the base's (or
+        the mean's) change taken out."""
+        old, ob, n = prev["heights"], prev["base"], len(h)
+        if ob is None:
+            dbase = (sum(h) - sum(old)) / n
+        else:
+            dbase = h[ob] - old[ob]
+        out = []
+        for i, a in enumerate(prev["moves"]):
+            if not a:
+                continue
+            c = (h[i] - old[i]) - dbase
+            line = "%s: %+.3f mm (advised %+.3f)" % (self.names[i], c, a)
+            if c * a < 0.0 and abs(c) > 0.03:
+                line += (", direction looks inverted: set cw_raises: %s"
+                         % (not self.cw_raises,))
+            elif c * a < 0.5 * a * a:
+                line += ", did not follow, check that screw"
+            out.append(line)
+        return out
+
+    def _prompt(self, gcmd, texts, buttons):
+        gcmd.respond_raw("// action:prompt_begin Bed screws")
+        for t in texts:
+            gcmd.respond_raw("// action:prompt_text %s" % (t,))
+        for label, cmd in buttons:
+            gcmd.respond_raw("// action:prompt_footer_button %s|%s"
+                             % (label, cmd))
+        gcmd.respond_raw("// action:prompt_show")
+
+    @staticmethod
+    def _bed_arg(carry):
+        return " BED=%s" % (temp_words(carry),) if carry else ""
+
+    def _iterate_round(self, gcmd, p, prev, h, info, bed_c, adv, carry):
+        """Returns whether the session goes on (the bed target is kept)."""
+        rnd = prev["round"] + 1 if prev is not None else 1
+        lines = []
+        if prev is not None:
+            lines.append("Bed screws round %d, changes since round %d:"
+                         % (rnd, prev["round"]))
+            lines += self._followup(prev, h)
+        if adv["span"] < p["tol"]:
+            moved = prev is not None
+            lines.append("level within %.2f mm" % (p["tol"],))
+            if moved:
+                lines.append("Z zero has moved with the screws: the next"
+                             " print's True Zero takes care of it; G28 Z"
+                             " before moving Z by hand")
+            self._store_touch(gcmd, h, info, bed_c, base=moved)
+            self.iter = None
+            self._park()
+            gcmd.respond_info("\n".join(lines))
+            gcmd.respond_raw("// action:prompt_end")
+            return False
+        self._store_touch(gcmd, h, info, bed_c)
+        moves = self._advised(adv)
+        self.iter = {"mode": "iterate", "round": rnd,
+                     "time": self.reactor.monotonic(), "heights": list(h),
+                     "moves": moves, "base": adv["base"], "learn": None,
+                     "ref": p["ref"], "direction": p["direction"],
+                     "bed": carry}
+        self._park()
+        again = "SCREWS_TILT_TOUCH ITERATE=1 CLEAN=0" + self._bed_arg(carry)
+        lines.append("Bed screws round %d: turn the screws as advised, then"
+                     " %s (Measure again), SCREWS_ADJUSTED (Done) or"
+                     " SCREWS_TILT_TOUCH CANCEL=1" % (rnd, again))
+        gcmd.respond_info("\n".join(lines))
+        texts = ["Round %d, span %.3f mm (level below %.2f mm):"
+                 % (rnd, adv["span"], p["tol"])]
+        texts += ["%s: %s" % (self.names[i],
+                              turn_words(m, self.pitch, self.cw_raises))
+                  for i, m in enumerate(moves) if m]
+        texts.append("Turn the screws, then Measure again")
+        self._prompt(gcmd, texts, [
+            ("Measure again", again), ("Done", "SCREWS_ADJUSTED"),
+            ("Cancel", "SCREWS_TILT_TOUCH CANCEL=1")])
+        return True
+
+    def _learn_round(self, gcmd, p, prev, h, info, bed_c, carry):
+        """LEARN=<screw>: round 1 asks for a quarter turn clockwise, round 2
+        says which way clockwise moves that corner and how far. Returns
+        whether the session goes on."""
+        i = p["learn"]
+        name = self.names[i]
+        self._store_touch(gcmd, h, info, bed_c)
+        self._park()
+        again = "SCREWS_TILT_TOUCH LEARN=%s CLEAN=0%s" % (
+            name.replace(" ", "_"), self._bed_arg(carry))
+        ask = ("Turn %s a quarter turn clockwise (seen from the side you"
+               " turn it), then Measure again" % (name,))
+        buttons = [("Measure again", again),
+                   ("Cancel", "SCREWS_TILT_TOUCH CANCEL=1")]
+        if prev is None:
+            self.iter = {"mode": "learn", "round": 1,
+                         "time": self.reactor.monotonic(),
+                         "heights": list(h), "moves": [0.0] * len(h),
+                         "base": None, "learn": i, "ref": None,
+                         "direction": None, "bed": carry}
+            gcmd.respond_info("bed screws: %s (%s)" % (ask, again))
+            self._prompt(gcmd, [ask], buttons)
+            return True
+        old = prev["heights"]
+        c = (h[i] - old[i]) - median([h[k] - old[k] for k in range(len(h))
+                                      if k != i])
+        if abs(c) < LEARN_MIN:
+            prev["time"] = self.reactor.monotonic()
+            msg = ("%s did not change (%+.3f mm): did the screw turn? %s"
+                   % (name, c, ask))
+            gcmd.respond_info("bed screws: %s (%s)" % (msg, again))
+            self._prompt(gcmd, [msg], buttons)
+            return True
+        self.iter = None
+        gcmd.respond_info(
+            "%s: %+.3f mm per quarter turn clockwise: cw_raises %s, pitch"
+            " %.2f\nNothing was written: set cw_raises and pitch in"
+            " [bed_screws] by hand. %s was turned: turn it back, or run"
+            " SCREWS_ADJUSTED" % (name, c, c > 0.0, 4.0 * abs(c), name))
+        gcmd.respond_raw("// action:prompt_end")
+        return False
+
+    def _printing(self):
+        ps = self.printer.lookup_object("print_stats", None)
+        if ps is None:
+            return False
+        state = ps.get_status(self.reactor.monotonic()).get("state")
+        return state in ("printing", "paused")
+
+    def _end_bed_session(self, gcmd, why, from_timer=False):
+        """The bed target back to what it was before the session, if it is
+        still what the session set and no print owns the bed."""
+        s, self.bed_session = self.bed_session, None
+        if not from_timer:
+            self.reactor.update_timer(self._bed_timer, self.reactor.NEVER)
+        if s is None:
+            return
+        try:
+            if self._printing() or self._target("heater_bed") != s["set"]:
+                return
+            script = "M140 S%s" % (temp_words(s["orig"]),)
+            msg = "bed screws: %s, bed heater back to %s C" % (
+                why, temp_words(s["orig"]))
+            if from_timer:
+                self.gcode.run_script(script)
+                self.gcode.respond_info(msg)
+            else:
+                self._run(script)
+                gcmd.respond_info(msg)
+        except Exception:
+            logging.exception("bed_screws: bed heater restore")
+
+    def _bed_timeout(self, eventtime):
+        s = self.bed_session
+        if s is None:
+            return self.reactor.NEVER
+        if eventtime < s["until"]:
+            return s["until"]
+        self._end_bed_session(None, "no answer for %d minutes"
+                              % (int(BED_HOLD / 60.0),), from_timer=True)
+        return self.reactor.NEVER
+
+    def _cancel(self, gcmd):
+        had = self.iter is not None or self.bed_session is not None
+        self.iter = None
+        self._end_bed_session(gcmd, "levelling cancelled")
+        gcmd.respond_info("bed screws: levelling session cancelled" if had
+                          else "bed screws: no levelling session open")
+        gcmd.respond_raw("// action:prompt_end")
 
     def _touch_restore(self, gcmd, bed, bed0, ext0, fan0, touch_temp,
-                       clean):
+                       clean, keep_bed=False):
         """Heaters and fan back to how they were (a heater only when its
-        target is still what this run set), then the G-code state."""
+        target is still what this run set; keep_bed: the bed's stays for the
+        session), then the G-code state."""
         try:
-            if bed.ok:
+            if bed.ok and not keep_bed:
                 if bed.foreign():
                     gcmd.respond_info(
                         "SCREWS_TILT_TOUCH: the bed target was changed during"
