@@ -111,15 +111,43 @@ class TestCleanup(CleanupTest):
         self.assertIn("printer.cfg", cfg)
         self.assertIn("printer-20261207_120000.cfg", cfg)
         self.assertNotIn("printer-20261202_120000.cfg", cfg)
+        # the oldest (pre-project) deploy backup always stays
         self.assertEqual([n for n in ls("/usr/data")
                           if n.startswith("deploy-backup-")],
-                         ["deploy-backup-20261202", "deploy-backup-20261203",
-                          "deploy-backup-20261204"])
+                         ["deploy-backup-20261200", "deploy-backup-20261202",
+                          "deploy-backup-20261203", "deploy-backup-20261204"])
         pc = ls("/usr/data/backups/printer-cfg")
         self.assertEqual(len([n for n in pc if n.startswith("printer-")]), 20)
         self.assertEqual(len([n for n in pc if n.startswith("variables-")]),
                          20)
         self.assertNotIn("printer-20261200-120000.cfg", pc)
+
+    def test_deploy_backups_keep_oldest_and_marked(self):
+        # review finding 1: the pre-project backup must survive any number
+        # of later deploys; a .keep marker (inside or next to it) protects
+        # one too; nothing outside the glob is touched
+        for i in range(8):
+            self.mkdir("/usr/data/deploy-backup-2026120%d" % i)
+        self.put("/usr/data/deploy-backup-20261202/.keep", "")
+        self.put("/usr/data/deploy-backup-20261203.keep", "")
+        self.mkdir("/usr/data/other-backup-20261201")
+        res = self.run_clean()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        left = sorted(n for n in os.listdir(self.fr.path("/usr/data"))
+                      if n.startswith(("deploy-backup-", "other-")))
+        self.assertEqual(left, [
+            "deploy-backup-20261200", "deploy-backup-20261202",
+            "deploy-backup-20261203", "deploy-backup-20261203.keep",
+            "deploy-backup-20261205", "deploy-backup-20261206",
+            "deploy-backup-20261207", "other-backup-20261201"])
+
+    def test_deploy_backups_few_untouched(self):
+        for i in range(4):
+            self.mkdir("/usr/data/deploy-backup-2026120%d" % i)
+        res = self.run_clean()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(len([n for n in os.listdir(self.fr.path("/usr/data"))
+                              if n.startswith("deploy-backup-")]), 4)
 
     def test_gcodes_untouched_when_space_ok(self):
         g = self.put(GC + "/old.gcode", days=100)
