@@ -77,6 +77,17 @@ tar_list() {
     tar -czf "$_tf" -C "$_td" "$@"
 }
 
+# config_tar TARBALL: pack the config folder: files under 5 MB (and links),
+# no images, no G-code
+config_tar() {
+    ( cd "$CONFIG" && find . -path ./images -prune -o \
+        \( -type f -size -5242880c ! -name '*.gcode' -o -type l \) -print ) > "$1.list" &&
+        tar_list "$CONFIG" "$1" "$1.list"
+    _ct_rc=$?
+    rm -f "$1.list"
+    return "$_ct_rc"
+}
+
 # snapshot_take WHAT: prints the snapshot DIR; 1 when refused or failed
 snapshot_take() {
     # snapshots are kept by name: one stamped 2020 would be pruned at once
@@ -111,11 +122,8 @@ snapshot_take() {
         if [ -f "$DATA/pellcorp.done" ]; then
             cp "$DATA/pellcorp.done" "$dir/" || exit 1
         fi
-        # the config folder: files under 5 MB (and links), no images, no G-code
         if [ -d "$CONFIG" ]; then
-            ( cd "$CONFIG" && find . -path ./images -prune -o \
-                \( -type f -size -5242880c ! -name '*.gcode' -o -type l \) -print ) > "$dir/.list" &&
-                tar_list "$CONFIG" "$dir/config.tar.gz" "$dir/.list" || exit 1
+            config_tar "$dir/config.tar.gz" || exit 1
         fi
         # klippy without *.pyc, so c_helper.so (built by the installer) is in it
         if [ -d "$KLIPPER/klippy" ]; then
@@ -183,6 +191,16 @@ rollback() {
         rb_why="printer $rb_st"
     else
         rb_why=
+    fi
+    # by hand, the snapshot may be days old: keep the current config folder
+    # (calibrations, filament data) in it before overwriting
+    rb_saved=
+    if [ -z "$rb_why" ] && [ "$mode" = "rollback" ] && [ -f "$d/config.tar.gz" ]; then
+        rb_saved=config-before-rollback-$(date +%Y%m%d-%H%M%S).tar.gz
+        if ! ( umask 077; config_tar "$d/$rb_saved" ); then
+            rm -f "$d/$rb_saved"
+            rb_why="the current config folder could not be saved to $d"
+        fi
     fi
     if [ -n "$rb_why" ]; then
         echo "--- not rolling back to $d: $rb_why, Klipper left running"
@@ -333,11 +351,13 @@ main() {
                 report "Rollback refused: $rb_why, Klipper left running"
                 exit 1
             fi
+            saved=
+            [ -n "$rb_saved" ] && saved=". Config before the rollback: $rb_saved"
             if [ "$ok" = "yes" ]; then
-                report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back"
+                report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back$saved"
                 exit 0
             fi
-            report "Rolled back to $rb_sha ($rbdir), but the rollback did not bring Klipper back: $s - see k1max_update.log"
+            report "Rolled back to $rb_sha ($rbdir), but the rollback did not bring Klipper back: $s - see k1max_update.log$saved"
             exit 1
             ;;
     esac

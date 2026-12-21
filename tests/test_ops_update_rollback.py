@@ -277,6 +277,32 @@ class TestManualRollback(RollbackTest):
         self.assertEqual(self.fr.read(CHELPER), "old-so")
         self.assertEqual(len(self.fr.calls("installer")), 1)
 
+    def test_manual_rollback_saves_current_config(self):
+        # review finding 6: the config folder of before the manual rollback
+        # is kept in the snapshot, so its calibrations can be recovered
+        self.assertEqual(self.u.run(["--snapshot-only"]).returncode, 0)
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.extra(PELLCORP_EXTRA)
+        self.assertEqual(self.u.run(["pellcorp"]).returncode, 0, self.out())
+        res = self.u.run(["--rollback", snap])
+        self.assertEqual(res.returncode, 0, self.out())
+        self.assertEqual(self.fr.read(CFG), "[printer]\n")
+        saved = [n for n in os.listdir(snap)
+                 if n.startswith("config-before-rollback-")]
+        self.assertEqual(len(saved), 1, os.listdir(snap))
+        with tarfile.open(os.path.join(snap, saved[0])) as t:
+            data = t.extractfile("./printer.cfg").read()
+        self.assertEqual(data, b"[broken]\n")
+        self.assertEqual(file_mode(os.path.join(snap, saved[0])) & 0o077, 0)
+        self.assertIn(saved[0], self.u.said())
+
+    def test_automatic_rollback_saves_no_config(self):
+        self.extra(PELLCORP_EXTRA)
+        self.u.run(["pellcorp"], FAKE_RC=2)
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.assertFalse([n for n in os.listdir(snap)
+                          if n.startswith("config-before-rollback-")])
+
     def test_manual_rollback_bad_dir(self):
         res = self.u.run(["--rollback", self.fr.path("/nowhere")])
         self.assertEqual(res.returncode, 1)
