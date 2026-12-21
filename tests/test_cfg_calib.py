@@ -227,5 +227,104 @@ class PendingTests(unittest.TestCase):
         self.assertFalse(any("waiting for the automatic save" in l for l in L))
 
 
+BACKUP = {"configfile": {"config": {
+    "gcode_shell_command backup_printer_cfg": {"command": "x"}}}}
+SAVES = ("delayed_gcode _CALIB_SAVE", "delayed_gcode _CALIB_SAVE_COMMIT")
+
+
+@unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
+class SaveTests(unittest.TestCase):
+    def idle_pending(self, pending=None, extra=None):
+        # idle, cold, no heater target, shaper results waiting in RAM
+        p = make_printer(cfg, {
+            "gcode_macro _CALIB_STATE": {"pending": (
+                {"shaper": 400.0} if pending is None else pending)},
+            "save_variables": {"variables": {"cal_pending_save": 1}}})
+        return merged(p, extra or {})
+
+    def test_save_order_backup_then_commit(self):
+        L = lines("delayed_gcode _CALIB_SAVE", self.idle_pending(extra=BACKUP))
+        arm = index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT DURATION=1")
+        self.assertGreaterEqual(arm, 0)
+        self.assertLess(arm, index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg"))
+        self.assertEqual(index_of(L, "SAVE_CONFIG"), -1)
+        self.assertLess(index_of(L, "RESPOND TYPE=command MSG='Forced calibration: "
+                                    "backing up printer.cfg, then saving "
+                                    "(Klipper restarts)'"), arm)
+
+    def test_save_without_backup_section(self):
+        L = lines("delayed_gcode _CALIB_SAVE", self.idle_pending())
+        self.assertGreaterEqual(
+            index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT DURATION=1"), 0)
+        self.assertFalse(any("backup_printer_cfg" in l for l in L))
+        self.assertEqual(index_of(L, "SAVE_CONFIG"), -1)
+
+    def test_flag_never_cleared_by_save_path(self):
+        p = self.idle_pending(extra=BACKUP)
+        for sec in SAVES:
+            with self.subTest(section=sec):
+                L = lines(sec, p)
+                self.assertFalse(any(
+                    l.startswith("SAVE_VARIABLE VARIABLE=cal_pending")
+                    for l in L))
+
+    def test_commit_rearms_retry_then_saves(self):
+        L = lines("delayed_gcode _CALIB_SAVE_COMMIT", self.idle_pending())
+        self.assertEqual(L[-1], "SAVE_CONFIG")
+        self.assertIn("UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=1800",
+                      L[:-1])
+
+    def test_commit_has_no_initial_duration(self):
+        self.assertFalse(cfg.has_option("delayed_gcode _CALIB_SAVE_COMMIT",
+                                        "initial_duration"))
+
+    def test_busy_defers(self):     # C10
+        for ov in ({"print_stats": {"state": "paused"}},
+                   {"print_stats": {"state": "printing"}},
+                   {"idle_timeout": {"state": "Printing"}},
+                   {"extruder": {"temperature": 61.0}},
+                   {"extruder": {"target": 200.0}},
+                   {"heater_bed": {"target": 60.0}}):
+            for sec in SAVES:
+                with self.subTest(override=ov, section=sec):
+                    p = merged(self.idle_pending(extra=BACKUP), ov)
+                    p = merged(p, {"save_variables": {"variables": {
+                        "cal_belts_pending": 1}}})
+                    self.assertEqual(
+                        lines(sec, p),
+                        ["UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=300"])
+
+    def test_ready_is_idle(self):
+        p = self.idle_pending(extra={"idle_timeout": {"state": "Ready"},
+                                     "extruder": {"temperature": 60.0}})
+        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p)[-1],
+                         "SAVE_CONFIG")
+
+    def test_no_ram_pending_no_save(self):
+        p = self.idle_pending(pending={}, extra=BACKUP)
+        L = lines("delayed_gcode _CALIB_SAVE", p)
+        self.assertEqual(index_of(L, "SAVE_CONFIG"), -1)
+        self.assertEqual(index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT"), -1)
+        self.assertEqual(index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg"), -1)
+        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p), [])
+
+    def test_belts_graph_kept(self):
+        p = self.idle_pending(pending={}, extra={"save_variables": {
+            "variables": {"cal_belts_pending": 1}}})
+        L = lines("delayed_gcode _CALIB_SAVE", p)
+        self.assertLess(index_of(L, "SAVE_VARIABLE VARIABLE=cal_belts_pending VALUE=0"),
+                        index_of(L, "RUN_SHELL_COMMAND CMD=k1_graph_belts"))
+
+    def test_end_of_print_arms_save(self):
+        for key in ("cal_pending_save", "cal_belts_pending"):
+            with self.subTest(key=key):
+                p = make_printer(cfg, {"save_variables": {"variables": {key: 1}}})
+                self.assertIn("UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=300",
+                              lines("gcode_macro _CALIB_END_OF_PRINT", p))
+        self.assertEqual(index_of(lines("gcode_macro _CALIB_END_OF_PRINT",
+                                        make_printer(cfg)),
+                                  "UPDATE_DELAYED_GCODE"), -1)
+
+
 if __name__ == "__main__":
     unittest.main()
