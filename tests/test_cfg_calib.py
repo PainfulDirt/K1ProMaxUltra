@@ -123,6 +123,12 @@ class PendingTests(unittest.TestCase):
             "print_hours": 600.0, "cal_heater_hours": 0.0,
             "cal_shaper_hours": 590.0}}})
         L = lines("gcode_macro _SAF_START_PRINT_AFTER_G28", p)
+        self.assertGreaterEqual(
+            index_of(L, "_CALIB_HEATER_RUN HOURS=600.0 "), 0, L)
+        # the calibration macro, after a cool-down that finished
+        p = merged(p, {"gcode_macro _CALIB_COOL_STEP": {"done": True}})
+        L += lines("gcode_macro _CALIB_HEATER_RUN", p,
+                   {"HOURS": "600.0", "PID_TARGET": "60.0"})
         self.assertGreater(
             index_of(L, "_CALIB_MARK_PENDING KIND=heater HOURS=600"),
             index_of(L, "PID_CALIBRATE"))
@@ -140,10 +146,10 @@ class PendingTests(unittest.TestCase):
                 "print_hours": 600.0, "cal_heater_hours": 0.0,
                 "cal_shaper_hours": 590.0}}})
         L = lines("gcode_macro _SAF_START_PRINT_AFTER_G28", p)
-        self.assertEqual(index_of(L, "MPC_CALIBRATE"), -1)
+        self.assertEqual(index_of(L, "_CALIB_HEATER_RUN"), -1)
         p = merged(p, {"gcode_macro _CALIB_STATE": {"pending": {"heater": 99.0}}})
         L = lines("gcode_macro _SAF_START_PRINT_AFTER_G28", p)
-        self.assertGreaterEqual(index_of(L, "MPC_CALIBRATE"), 0)
+        self.assertGreaterEqual(index_of(L, "_CALIB_HEATER_RUN"), 0)
 
     def test_twist_due_rule(self):
         p = self.due_printer(extra={"save_variables": {"variables": {
@@ -580,41 +586,131 @@ class HeaterCalTests(unittest.TestCase):
             "gcode_macro _LOAD_CELL_TOUCH_Z": {"touch_temp": 150}})
         return merged(p, extra or {})
 
+    STEP = "gcode_macro _CALIB_COOL_STEP"
+    RUN = "gcode_macro _CALIB_HEATER_RUN"
+
     def test_heater_cal_cold_order(self):
         L = lines(self.AFTER, self.due(), {"BED_TEMP": "60"})
         order = ["M140 S0", "M104 S0", "G90", "G0 Z50", "M106 S255",
-                 "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=40",
-                 "TEMPERATURE_WAIT SENSOR=heater_bed MAXIMUM=40", "M107",
-                 "MPC_CALIBRATE HEATER=extruder FAN_BREAKPOINTS=7",
-                 "PID_CALIBRATE HEATER=heater_bed TARGET=60",
-                 "_CALIB_MARK_PENDING KIND=heater", "M140 S60", "M104 S150"]
+                 "SET_GCODE_VARIABLE MACRO=_CALIB_COOL_STEP VARIABLE=floor VALUE=40",
+                 "SET_GCODE_VARIABLE MACRO=_CALIB_COOL_STEP VARIABLE=done VALUE=False",
+                 "_CALIB_COOL_STEP N=1", "_CALIB_COOL_STEP N=120", "M107",
+                 "_CALIB_HEATER_RUN HOURS=600.0 PID_TARGET=60",
+                 "M140 S60", "M104 S150"]
         idx = [index_of(L, s) for s in order]
         self.assertNotIn(-1, idx, L)
         self.assertEqual(idx, sorted(idx), L)
         self.assertIn("G0 Z50 F%s" % make_printer(cfg)[
             "gcode_macro _TRAVEL"]["z"], L)
+        # the calibration itself runs in its own macro, after the wait
+        for s in ("TEMPERATURE_WAIT", "MPC_CALIBRATE", "PID_CALIBRATE",
+                  "_CALIB_MARK_PENDING"):
+            self.assertEqual(index_of(L, s), -1, s)
         resp = L[index_of(L, "RESPOND")]
         self.assertIn("about 25 minutes plus the cool-down", resp)
+        self.assertIn("at most 20 min", resp)
         self.assertNotIn(";", resp)
+
+    def test_heater_cal_wait_limited_20_min(self):
+        L = lines(self.AFTER, self.due(), {"BED_TEMP": "60"})
+        steps = [l for l in L if l.startswith("_CALIB_COOL_STEP")]
+        st = make_printer(cfg)[self.STEP]
+        self.assertEqual(st["max_minutes"], 20)
+        self.assertEqual(len(steps) * st["step_seconds"], 20 * 60)
+        self.assertEqual(steps, ["_CALIB_COOL_STEP N=%d" % (i + 1)
+                                 for i in range(len(steps))])
+        # one step waits step_seconds at most
+        hot = self.due(extra={self.STEP: {"floor": 40, "done": False}})
+        self.assertIn("G4 P%d" % (st["step_seconds"] * 1000),
+                      lines(self.STEP, hot, {"N": "1"}))
 
     def test_heater_cal_waits_cold_floor_40(self):
         for chamber, floor in ((35.0, 45), (10.0, 40), (30.0, 40),
                                (30.6, 40), (31.5, 41)):
             with self.subTest(chamber=chamber):
                 L = lines(self.AFTER, self.due(chamber), {"BED_TEMP": "60"})
-                waits = [l for l in L if l.startswith("TEMPERATURE_WAIT")]
-                self.assertEqual(waits, [
-                    "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=%d" % floor,
-                    "TEMPERATURE_WAIT SENSOR=heater_bed MAXIMUM=%d" % floor])
-                for w in waits:
-                    self.assertGreaterEqual(int(w.rsplit("=", 1)[1]), 40)
+                sets = [l for l in L if l.startswith(
+                    "SET_GCODE_VARIABLE MACRO=_CALIB_COOL_STEP VARIABLE=floor")]
+                self.assertEqual(len(sets), 1, L)
+                self.assertEqual(literal_of(sets[0]), floor)
+                self.assertGreaterEqual(literal_of(sets[0]), 40)
+
+    def test_cool_step_hot_waits(self):
+        p = self.due(extra={self.STEP: {"floor": 40, "done": False}})
+        L = lines(self.STEP, p, {"N": "1"})
+        self.assertEqual(L, ["G4 P10000"])
+
+    def test_cool_step_cold_marks_done(self):
+        for e, b in ((40.0, 40.0), (25.0, 39.0)):
+            with self.subTest(e=e, b=b):
+                p = self.due(extra={
+                    self.STEP: {"floor": 40, "done": False},
+                    "extruder": {"temperature": e},
+                    "heater_bed": {"temperature": b}})
+                self.assertEqual(lines(self.STEP, p, {"N": "7"}), [
+                    "SET_GCODE_VARIABLE MACRO=_CALIB_COOL_STEP "
+                    "VARIABLE=done VALUE=True"])
+
+    def test_cool_step_one_still_hot_waits(self):
+        p = self.due(extra={self.STEP: {"floor": 40, "done": False},
+                            "extruder": {"temperature": 30.0},
+                            "heater_bed": {"temperature": 41.0}})
+        self.assertEqual(lines(self.STEP, p, {"N": "2"}), ["G4 P10000"])
+
+    def test_cool_step_done_is_noop(self):
+        p = self.due(extra={self.STEP: {"floor": 40, "done": True}})
+        self.assertEqual(lines(self.STEP, p, {"N": "5"}), [])
+
+    def test_cool_step_reports_every_5_min(self):
+        p = self.due(extra={self.STEP: {"floor": 40, "done": False}})
+        L = lines(self.STEP, p, {"N": "30"})
+        self.assertEqual(len(L), 2, L)
+        self.assertTrue(L[0].startswith("RESPOND"), L)
+        self.assertIn("5 min", L[0])
+        self.assertNotIn(";", L[0])
+        self.assertEqual(L[1], "G4 P10000")
+
+    def test_heater_run_after_cooling(self):
+        p = self.due(extra={self.STEP: {"floor": 40, "done": True}})
+        L = lines(self.RUN, p, {"HOURS": "600.0", "PID_TARGET": "60.0"})
+        self.assertEqual(L, [
+            "MPC_CALIBRATE HEATER=extruder FAN_BREAKPOINTS=7",
+            "PID_CALIBRATE HEATER=heater_bed TARGET=60.0",
+            "_CALIB_MARK_PENDING KIND=heater HOURS=600.0"])
+
+    def test_heater_run_cold_at_last_check(self):
+        # the last step's wait ran out, but the final reading is cold
+        p = self.due(extra={self.STEP: {"floor": 40, "done": False},
+                            "extruder": {"temperature": 39.0},
+                            "heater_bed": {"temperature": 40.0}})
+        L = lines(self.RUN, p, {"HOURS": "600.0", "PID_TARGET": "80"})
+        self.assertGreaterEqual(index_of(L, "MPC_CALIBRATE"), 0, L)
+        self.assertGreaterEqual(index_of(L, "_CALIB_MARK_PENDING"), 0, L)
+
+    def test_heater_run_timeout_skips_and_stays_due(self):
+        p = self.due(extra={self.STEP: {"floor": 45, "done": False},
+                            "extruder": {"temperature": 44.0},
+                            "heater_bed": {"temperature": 52.0}})
+        L = lines(self.RUN, p, {"HOURS": "600.0", "PID_TARGET": "60.0"})
+        self.assertEqual(len(L), 1, L)
+        self.assertTrue(L[0].startswith("RESPOND"), L)
+        for s in ("20 min", "45C", "skipped", "later print"):
+            self.assertIn(s, L[0])
+        self.assertNotIn(";", L[0])
+        for s in ("MPC_CALIBRATE", "PID_CALIBRATE", "_CALIB_MARK_PENDING",
+                  "SAVE_VARIABLE", "SET_GCODE_VARIABLE", "action_raise"):
+            self.assertEqual(index_of(L, s), -1, s)
+        # nothing was marked, so the next start finds it due again
+        L2 = lines(self.AFTER, self.due(), {"BED_TEMP": "60"})
+        self.assertGreaterEqual(index_of(L2, "_CALIB_HEATER_RUN"), 0)
 
     def test_heater_cal_bed_target_default_80(self):
         p = self.due(extra={"heater_bed": {"target": 0.0}})
         L = lines(self.AFTER, p)
-        self.assertGreaterEqual(
-            index_of(L, "PID_CALIBRATE HEATER=heater_bed TARGET=80"), 0)
-        self.assertIn("M140 S0.0", L[index_of(L, "_CALIB_MARK_PENDING"):])
+        i = index_of(L, "_CALIB_HEATER_RUN")
+        self.assertGreaterEqual(i, 0, L)
+        self.assertTrue(L[i].endswith("PID_TARGET=80"), L[i])
+        self.assertIn("M140 S0.0", L[i:])
 
     def test_heater_cal_dry_run(self):
         L = lines(self.AFTER, self.due(), {"BED_TEMP": "60", "DRY_RUN": "1"})
@@ -626,8 +722,8 @@ class HeaterCalTests(unittest.TestCase):
         p = self.due(extra={"save_variables": {"variables": {
             "cal_heater_hours": 590.0}}})
         L = lines(self.AFTER, p, {"BED_TEMP": "60"})
-        for s in ("M140", "M104", "G0 Z50", "M106", "TEMPERATURE_WAIT",
-                  "MPC_CALIBRATE"):
+        for s in ("M140", "M104", "G0 Z50", "M106", "_CALIB_COOL_STEP",
+                  "_CALIB_HEATER_RUN", "MPC_CALIBRATE"):
             self.assertEqual(index_of(L, s), -1, s)
 
 
