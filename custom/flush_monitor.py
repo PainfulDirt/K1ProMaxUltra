@@ -23,6 +23,15 @@
 #   gc_log: 0.05        # log a gc pause above this (s)
 #   stack_after: 0.15   # main loop blocked this long -> log its stack (s)
 #
+# It wraps Kalico's private motion_queuing._advance_flush_time. At connect it
+# checks the internals it reads (_advance_flush_time(want_flush_time,
+# want_step_gen_time), last_step_gen_time, need_step_gen_time,
+# drip_start_times, mcu.estimated_print_time); when one changed it logs a
+# warning and stays off (no wrapper, timer or thread). The wrapper always
+# calls the original exactly once and returns its result; a measuring error
+# is logged once and never touches the flush. A restart (klippy:disconnect)
+# removes the gc callback.
+#
 # FLUSH_MONITOR [RESET=1] reports the totals (RESET=1 starts over).
 # Status: printer["flush_monitor"] (totals since the last reset).
 #
@@ -30,6 +39,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import gc
+import inspect
 import logging
 import sys
 import threading
@@ -37,6 +47,8 @@ import time
 import traceback
 
 TICK = 0.025
+# motion_queuing._advance_flush_time's parameters this wrapper expects
+SIGNATURE = ("want_flush_time", "want_step_gen_time")
 # margin histogram: 5 ms bins from HIST_LO, everything below/above in the
 # first/last bin (fixed size: Fluidd may query the status several times/s)
 HIST_LO = -0.5
@@ -122,11 +134,13 @@ class FlushMonitor:
         self._dumped = False
         self._main_ident = threading.get_ident()
         self._stop = False
+        self._measure_logged = False
         self._status = None
         self._status_time = 0.0
         self.printer.register_event_handler("klippy:connect", self._connect)
         self.printer.register_event_handler("klippy:shutdown", self._halt)
-        self.printer.register_event_handler("klippy:disconnect", self._halt)
+        self.printer.register_event_handler("klippy:disconnect",
+                                            self._disconnect)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
             "FLUSH_MONITOR", self.cmd_FLUSH_MONITOR,
@@ -135,14 +149,23 @@ class FlushMonitor:
     # setup -----------------------------------------------------------------
     def _connect(self):
         self.mq = self.printer.lookup_object("motion_queuing", None)
-        self.mcu = self.printer.lookup_object("mcu")
-        if self.mq is None or not hasattr(self.mq, "_advance_flush_time"):
-            logging.warning("flush_monitor: no motion_queuing, not active")
+        self.mcu = self.printer.lookup_object("mcu", None)
+        problems = self._api_problems()
+        if problems:
+            logging.warning("flush_monitor: Kalico internals changed (%s), "
+                            "not active", "; ".join(problems))
             return
         orig = self.mq._advance_flush_time
-        self.mq._advance_flush_time = (
-            lambda want_flush_time, want_step_gen_time=0.0:
-            self._advance(orig, want_flush_time, want_step_gen_time))
+
+        def wrapper(*args, **kwargs):
+            # orig runs exactly once, outside any try: the monitor must
+            # never skip or repeat a flush, or swallow its error
+            before = self._measure_before(args, kwargs)
+            result = orig(*args, **kwargs)
+            if before is not None:
+                self._measure_after(before)
+            return result
+        self.mq._advance_flush_time = wrapper
         gc.callbacks.append(self._gc_cb)
         now = self.reactor.monotonic()
         self._next_tick = now + TICK
@@ -155,34 +178,85 @@ class FlushMonitor:
         t.start()
         logging.info("flush_monitor: active")
 
+    def _api_problems(self):
+        """What is missing of the Kalico internals this wraps ([] = ok)."""
+        mq, problems = self.mq, []
+        if mq is None:
+            return ["no motion_queuing"]
+        for attr in ("_advance_flush_time", "last_step_gen_time",
+                     "need_step_gen_time", "drip_start_times"):
+            if not hasattr(mq, attr):
+                problems.append("motion_queuing." + attr)
+        if self.mcu is None or not hasattr(self.mcu, "estimated_print_time"):
+            problems.append("mcu.estimated_print_time")
+        if hasattr(mq, "_advance_flush_time"):
+            try:
+                names = list(inspect.signature(
+                    mq._advance_flush_time).parameters)
+            except Exception:
+                names = None
+            if names != list(SIGNATURE):
+                problems.append("_advance_flush_time%s" % (
+                    "(?)" if names is None else "(%s)" % ", ".join(names)))
+        return problems
+
     def _halt(self):
         self._stop = True
 
+    def _disconnect(self):
+        # a restart (FIRMWARE_RESTART, RESTART) loads a new instance; the
+        # old callback must not keep running for every gc
+        self._stop = True
+        try:
+            while self._gc_cb in gc.callbacks:
+                gc.callbacks.remove(self._gc_cb)
+        except ValueError:
+            pass
+
     # measurements ----------------------------------------------------------
-    def _advance(self, orig, want_flush_time, want_step_gen_time):
-        mq = self.mq
-        now = self.reactor.monotonic()
-        est = self.mcu.estimated_print_time(now)
-        # stepping without a gap since the last flush: motion was pending
-        # that the last flush had not generated yet
-        # (homing/probing "drip" moves run with small margins on purpose)
-        stepping = (self.prev_need_sg > mq.last_step_gen_time + 0.001
-                    and not mq.drip_start_times)
-        margin = mq.last_step_gen_time - est
-        orig(want_flush_time, want_step_gen_time)
-        gen = self.reactor.monotonic() - now
-        self.prev_need_sg = mq.need_step_gen_time
-        for s in (self.total, self.window):
-            s.flushes += 1
-            s.gen_sum += gen
-            s.gen_max = max(s.gen_max, gen)
-            if stepping:
-                s.add_margin(margin)
-        if stepping and margin < self.margin_log:
-            logging.info(
-                "flush_monitor: flush with margin %.3f s (gen %.4f s, "
-                "want_sg %.3f, est %.3f, last gc %s)", margin, gen,
-                want_step_gen_time, est, self._gc_text())
+    def _measure_failed(self):
+        if not self._measure_logged:
+            self._measure_logged = True
+            logging.exception("flush_monitor: measuring failed (logged once)")
+
+    def _measure_before(self, args, kwargs):
+        """(start time, estimated print time, margin, stepping, want_sg),
+        or None when measuring failed."""
+        try:
+            mq = self.mq
+            want_sg = (args[1] if len(args) > 1
+                       else kwargs.get("want_step_gen_time", 0.0))
+            now = self.reactor.monotonic()
+            est = self.mcu.estimated_print_time(now)
+            # stepping without a gap since the last flush: motion was
+            # pending that the last flush had not generated yet
+            # (homing/probing "drip" moves run with small margins on purpose)
+            stepping = (self.prev_need_sg > mq.last_step_gen_time + 0.001
+                        and not mq.drip_start_times)
+            margin = mq.last_step_gen_time - est
+            return now, est, margin, stepping, want_sg
+        except Exception:
+            self._measure_failed()
+            return None
+
+    def _measure_after(self, before):
+        try:
+            now, est, margin, stepping, want_sg = before
+            gen = self.reactor.monotonic() - now
+            self.prev_need_sg = self.mq.need_step_gen_time
+            for s in (self.total, self.window):
+                s.flushes += 1
+                s.gen_sum += gen
+                s.gen_max = max(s.gen_max, gen)
+                if stepping:
+                    s.add_margin(margin)
+            if stepping and margin < self.margin_log:
+                logging.info(
+                    "flush_monitor: flush with margin %.3f s (gen %.4f s, "
+                    "want_sg %.3f, est %.3f, last gc %s)", margin, gen,
+                    want_sg, est, self._gc_text())
+        except Exception:
+            self._measure_failed()
 
     def _lag_timer(self, eventtime):
         try:
