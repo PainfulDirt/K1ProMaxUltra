@@ -1,17 +1,6 @@
 # Pre-existing shellcheck -s sh findings at baseline 7765ced, ignored by ci/check.sh.
 # Format: file: severity: message [SCxxxx] (no line numbers; one line per finding).
 # Remove lines when the scripts are fixed; never add lines for new code.
-custom/check-updates.sh: warning: This { is literal. Check expression (missing ;/\n?) or quote it. [SC1083]
-custom/check-updates.sh: warning: This } is literal. Check expression (missing ;/\n?) or quote it. [SC1083]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: warning: This { is literal. Check expression (missing ;/\n?) or quote it. [SC1083]
-custom/check-updates.sh: warning: This } is literal. Check expression (missing ;/\n?) or quote it. [SC1083]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/check-updates.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
 custom/k1max-boot.sh: note: Quote expansions in this for loop glob to prevent wordsplitting, e.g. "$dir"/*.txt . [SC2231]
 custom/k1max-boot.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
 custom/k1max-boot.sh: warning: Quote this to prevent word splitting. [SC2046]
