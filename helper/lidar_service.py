@@ -20,6 +20,7 @@
 import argparse
 import array
 import json
+import math
 import os
 import re
 import socket
@@ -30,7 +31,7 @@ import time
 
 import lidar   # the shared reduction / analysis code (lidar.py)
 # (lidar.py put its own directory, lidar_checks', on sys.path)
-from lidar_checks import safe_name, BadName  # noqa: E402
+from lidar_checks import safe_name, BadName, corrmap_migrate  # noqa: E402
 
 ETX = b"\x03"
 NAN = float("nan")
@@ -564,6 +565,16 @@ class Service:
                     time.strftime("%Y%m%d-%H%M%S"),)), "w") as f:
                 json.dump({"names": req["names"], "result": res}, f)
             return {"ok": True, "result": res}
+        if cmd == "corrmap_get":
+            # FL1: the learned first-layer map of one plate (raw cells; the
+            # K1 filters, clamps and applies it)
+            plate = req.get("plate")
+            if not isinstance(plate, str) or not plate:
+                plate = "unknown"
+            cm = corrmap_load(self.data_dir)
+            cells = cm["plates"].get(plate)
+            return {"ok": True, "cell": float(cm.get("cell", 10.0)),
+                    "cells": cells if isinstance(cells, dict) else {}}
         if cmd == "trend_log":
             return self.trend_log(req.get("kind"), req.get("rec"))
         if cmd == "benchmark_save":
@@ -998,10 +1009,37 @@ def _heat_svg(vals, x0, y0, step, lim, title, dots=()):
     return "".join(out)
 
 
+def corrmap_load(data_dir):
+    """firstlayer/corrmap.json as v2 (lidar_checks.corrmap_migrate), an
+    empty map when there is none."""
+    try:
+        with open(os.path.join(data_dir, "firstlayer", "corrmap.json")) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        doc = None
+    return corrmap_migrate(doc)
+
+
+def corrmap_fold(cm, coarse, plate):
+    """One print's coarse residuals ([cell centre x, y (mm), mm, points])
+    into plate's cells of the v2 map cm: per cell a running mean over the
+    prints, newest weighted 0.3, and the count of prints."""
+    cell = float(cm.get("cell") or 10.0)
+    cells = cm["plates"].setdefault(plate, {})
+    for x, y, v, n in coarse:
+        k = "%d,%d" % (int(math.floor(x / cell)), int(math.floor(y / cell)))
+        old = cells.get(k)
+        cells[k] = [round(v if old is None else
+                          0.7 * old[0] + 0.3 * v, 4),
+                    1 if old is None else old[1] + 1]
+    return cm
+
+
 def fl_report(data_dir, fid, plan, fl, meta):
     """Analyse a first-layer check, keep it (firstlayer/fl-<id>.json and
     .html, history.jsonl) and fold its residuals into the learned
-    correction map (corrmap.json; not applied yet)."""
+    correction map of its plate (corrmap.json, v2: per plate; applied to
+    LiDAR meshes by lidar.py when First_Layer_Learn is on)."""
     xs = sorted(set(fl["before"]) & set(fl["after"]))
     ys = sorted(set(y for x in xs for y in fl["before"][x])
                 & set(y for x in xs for y in fl["after"][x]))
@@ -1025,23 +1063,15 @@ def fl_report(data_dir, fid, plan, fl, meta):
     html = os.path.join(d, "fl-%s.html" % (fid,))
     with open(html, "w") as f:
         f.write(fl_html(meta, plan, res, tmap))
-    # learned correction map: per 10mm cell a running mean of
-    # (thickness - median) over the prints, newest weighted 0.3
-    cf = os.path.join(d, "corrmap.json")
-    try:
-        with open(cf) as f:
-            cm = json.load(f)
-    except (OSError, ValueError):
-        cm = {"cell": 10.0, "cells": {}}
-    for x, y, v, n in res["coarse"]:
-        k = "%d,%d" % (x, y)
-        old = cm["cells"].get(k)
-        cm["cells"][k] = [round(v if old is None else
-                                0.7 * old[0] + 0.3 * v, 4),
-                          1 if old is None else old[1] + 1]
+    # learned correction map, per plate (FL1): per 10mm cell a running
+    # mean of (thickness - median) over the prints, newest weighted 0.3
+    cm = corrmap_fold(corrmap_load(data_dir), res["coarse"],
+                      str(meta.get("plate") or "unknown"))
     cm["updated"] = meta.get("time")
-    with open(cf, "w") as f:
+    cf = os.path.join(d, "corrmap.json")
+    with open(cf + ".tmp", "w") as f:
         json.dump(cm, f)
+    os.replace(cf + ".tmp", cf)
     res["html"] = html
     return res
 
