@@ -25,17 +25,20 @@ TASMOTA = {
 class FakeClient:
     """Moonraker stand-in for printer_busy: a status dict or an exception."""
 
-    def __init__(self, state="standby", extruder=25.0, error=None):
+    def __init__(self, state="standby", extruder=25.0, error=None,
+                 klippy="ready"):
         self.state = state
         self.extruder = extruder
         self.error = error
+        self.klippy = klippy
         self.queries = []
 
     def query(self, objects):
         self.queries.append(objects)
         if self.error:
             raise self.error
-        return {"print_stats": {"state": self.state},
+        return {"webhooks": {"state": self.klippy},
+                "print_stats": {"state": self.state},
                 "extruder": {"temperature": self.extruder}}
 
 
@@ -118,6 +121,21 @@ class TestPrinterBusy(unittest.TestCase):
             FakeClient(error=MoonrakerError("/printer/objects/query: HTTP 503"))),
             "unreachable")
 
+    def test_klipper_down(self):
+        # after a shutdown the readings are stale: the last hotend reading
+        # decides, and print_stats no longer means a print runs
+        self.assertEqual(plug.printer_busy(
+            FakeClient("printing", 240.0, klippy="shutdown")), "klipper_down")
+        self.assertEqual(plug.printer_busy(
+            FakeClient("error", 51.0, klippy="error")), "klipper_down")
+        self.assertIsNone(plug.printer_busy(
+            FakeClient("printing", 40.0, klippy="shutdown")))
+        self.assertEqual(FakeClient().query(None).keys(),
+                         {"webhooks", "print_stats", "extruder"})
+        client = FakeClient()
+        plug.printer_busy(client)
+        self.assertEqual(client.queries[0]["webhooks"], ["state"])
+
     def test_missing_temperature_is_unreachable(self):
         class Partial(FakeClient):
             def query(self, objects):
@@ -155,6 +173,18 @@ class TestMain(unittest.TestCase):
         rc, _ = run_main(["off", "--force"], down, op)
         self.assertEqual(rc, 0)
         self.assertEqual([c[0] for c in op.calls], [TASMOTA["K1PI_PLUG_OFF_URL"]])
+
+    def test_force_after_klipper_shutdown(self):
+        op = FakeOpener()
+        down_hot = FakeClient("printing", 240.0, klippy="shutdown")
+        rc, out = run_main(["cycle"], down_hot, op)
+        self.assertEqual(rc, 2)
+        self.assertIn("Klipper is down", out)
+        self.assertIn("--force", out)
+        self.assertEqual(op.calls, [])
+        rc, _ = run_main(["cycle", "--force"], down_hot, op)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[0] for c in op.calls], [TASMOTA["K1PI_PLUG_CYCLE_URL"]])
 
     def test_fallback_client_answers(self):
         op = FakeOpener()

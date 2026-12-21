@@ -6,7 +6,12 @@ The plug is any HTTP plug driven by URL templates (Tasmota defaults, Shelly
 Gen2 example in pi/k1-pi.env.example). "off" and "cycle" ask the printer's
 Moonraker first and refuse (exit 2) while it prints, is paused, or the hotend
 is above 50 °C. --force overrides only "unreachable" (the printer does not
-answer), never "printing" or "hot".
+answer) and "Klipper is down" (shutdown or error: the last hotend reading was
+above 50 °C, but it is stale and the heaters are off), never "printing" or
+"hot".
+
+Moonraker's own [power] device (pi/moonraker/power.conf) has no temperature
+check: this command is the guarded way to switch the printer off by hand.
 
 Turning the plug off through the printer's own Moonraker stops that Moonraker
 too, so power on and power cycle come from here. The URLs can hold the plug's
@@ -113,11 +118,14 @@ class Plug:
 def printer_busy(client) -> Optional[str]:
     """Why the printer must not lose power now, or None.
 
-    "printing" (printing or paused), "hot" (extruder above 50 °C) or
-    "unreachable" (no answer, or an answer without the needed fields).
+    "printing" (printing or paused), "hot" (extruder above 50 °C),
+    "klipper_down" (Klipper shutdown or error, last extruder reading above
+    50 °C) or "unreachable" (no answer, or an answer without the needed
+    fields).
     """
     try:
-        status = client.query({"print_stats": ["state"],
+        status = client.query({"webhooks": ["state"],
+                               "print_stats": ["state"],
                                "extruder": ["temperature"]})
     except MoonrakerError:
         return "unreachable"
@@ -126,6 +134,12 @@ def printer_busy(client) -> Optional[str]:
         temp = float(status["extruder"]["temperature"])
     except (KeyError, TypeError, ValueError):
         return "unreachable"
+    webhooks = status.get("webhooks")
+    klippy = webhooks.get("state") if isinstance(webhooks, dict) else None
+    if klippy in ("shutdown", "error"):
+        # no print runs and the heaters are off; the reading is the last
+        # one before the shutdown
+        return "klipper_down" if temp > HOT_C else None
     if state in ("printing", "paused"):
         return "printing"
     if temp > HOT_C:
@@ -137,7 +151,11 @@ _REASON_TEXT = {
     "printing": "the printer is printing or paused",
     "hot": "the hotend is above %.0f °C" % HOT_C,
     "unreachable": "the printer's Moonraker does not answer (--force overrides)",
+    "klipper_down": "Klipper is down and its last hotend reading was above "
+                    "%.0f °C; that reading is stale. Let the hotend cool "
+                    "(its fan keeps running), then --force overrides" % HOT_C,
 }
+FORCEABLE = ("unreachable", "klipper_down")
 
 _URL_ENV = {"on": "K1PI_PLUG_ON_URL", "off": "K1PI_PLUG_OFF_URL",
             "cycle": "K1PI_PLUG_CYCLE_URL", "status": "K1PI_PLUG_STATUS_URL"}
@@ -150,7 +168,8 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None,
         prog="k1-plug", description="Smart plug of the K1 Max")
     parser.add_argument("command", choices=("status", "on", "off", "cycle"))
     parser.add_argument("--force", action="store_true",
-                        help="off/cycle even when the printer does not answer")
+                        help="off/cycle even when the printer does not answer "
+                             "or Klipper is down")
     args = parser.parse_args(argv)
 
     if environ is None:
@@ -184,12 +203,14 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None,
         reason = printer_busy(client)
         if reason == "unreachable" and fallback is not None:
             reason = printer_busy(fallback)
-        if reason is not None and not (reason == "unreachable" and args.force):
+        if reason is not None and not (reason in FORCEABLE and args.force):
             print("k1-plug: refusing %s: %s" % (args.command, _REASON_TEXT[reason]),
                   file=sys.stderr)
             return 2
         if reason == "unreachable":
             print("k1-plug: printer does not answer; --force given", file=sys.stderr)
+        elif reason == "klipper_down":
+            print("k1-plug: Klipper is down; --force given", file=sys.stderr)
 
     ok = getattr(p, args.command)()
     if not ok:

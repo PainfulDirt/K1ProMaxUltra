@@ -63,18 +63,35 @@ class TestNotifierConf(unittest.TestCase):
 
 
 class TestPowerConf(unittest.TestCase):
+    SECTION = "power _printer_plug"
+
     def test_power_conf(self):
         cp = load("power.conf")
-        self.assertEqual(cp.sections(), ["power printer_plug"])
-        sec = cp["power printer_plug"]
+        # the leading underscore hides the device from the UI's power menu:
+        # Moonraker can't check the hotend temperature before "off"
+        self.assertEqual(cp.sections(), [self.SECTION])
+        sec = cp[self.SECTION]
         self.assertEqual(sec.get("type"), "tasmota")
         self.assertEqual(sec.get("address"), "{secrets.k1max_plug.address}")
-        self.assertIs(cp.getboolean("power printer_plug", "locked_while_printing"),
-                      True)
-        self.assertIs(cp.getboolean("power printer_plug", "off_when_shutdown"),
-                      False)
-        self.assertIs(cp.getboolean("power printer_plug",
+        self.assertIs(cp.getboolean(self.SECTION, "locked_while_printing"), True)
+        self.assertIs(cp.getboolean(self.SECTION, "off_when_shutdown"), False)
+        self.assertIs(cp.getboolean(self.SECTION,
                                     "restart_klipper_when_powered"), False)
+
+    def test_power_conf_documents_the_hot_check(self):
+        with open(os.path.join(MOONRAKER_DIR, "power.conf"),
+                  encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("no temperature check", text)
+        self.assertIn("k1-plug off", text)
+        self.assertIn("50", text)
+
+    def test_watch_and_env_use_the_device(self):
+        from tests.pi_util import PI_DIR as pi
+        with open(os.path.join(pi, "k1-pi.env.example"), encoding="utf-8") as f:
+            self.assertIn("K1PI_PLUG_DEVICE=_printer_plug\n", f.read())
+        from k1pi import watch
+        self.assertEqual(watch.WatchConfig().plug_device, "_printer_plug")
 
 
 class TestSpoolmanConf(unittest.TestCase):

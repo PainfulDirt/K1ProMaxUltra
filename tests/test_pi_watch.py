@@ -75,7 +75,7 @@ class TestWatchConfig(unittest.TestCase):
                           c.part_ready_timeout_s, c.auto_off, c.auto_off_delay_s,
                           c.auto_off_extruder_c, c.auto_off_bed_c, c.plug_device),
                          (10, 60, 900, 35.0, 14400, False, 600, 50.0, 35.0,
-                          "printer_plug"))
+                          "_printer_plug"))
 
     def test_auto_off_bed_follows_part_ready(self):
         c = cfg(K1PI_PART_READY_C=30)
@@ -672,7 +672,7 @@ class TestExecute(unittest.TestCase):
         watch.execute([watch.Action("power_off")], self.clients(primary),
                       self.settings, self.wcfg, snap())
         self.assertEqual(primary.posts, [("/machine/device_power/device",
-                                          {"device": "printer_plug",
+                                          {"device": "_printer_plug",
                                            "action": "off"})])
         self.assertEqual(self.n.sent, [])
 

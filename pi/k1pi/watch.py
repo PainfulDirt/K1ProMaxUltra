@@ -104,7 +104,7 @@ class WatchConfig:
     auto_off_delay_s: float = 600
     auto_off_extruder_c: float = 50.0
     auto_off_bed_c: float = 35.0  # follows part_ready_c (from_env)
-    plug_device: str = "printer_plug"
+    plug_device: str = "_printer_plug"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "WatchConfig":
