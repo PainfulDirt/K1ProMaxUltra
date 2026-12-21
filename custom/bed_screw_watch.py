@@ -403,6 +403,16 @@ def clean_text(s, keep=""):
     return "".join(out)
 
 
+def gcode_safe(s):
+    """s for a G-code line (MAINTENANCE_STATUS: RESPOND MSG="..."): klippy
+    cuts a line at ';' and '#' starts a comment too, '*' a checksum; a '"'
+    ends the quoted MSG. Each of them becomes a space ('"' a "'")."""
+    s = str(s).replace('"', "'")
+    for ch in ";#*":
+        s = s.replace(ch, " ")
+    return s
+
+
 def to_literal(v):
     """A Python literal of v without spaces or double quotes, for
     SAVE_VARIABLE VALUE="...". Strings are cleaned (":" kept for times)."""
@@ -587,7 +597,7 @@ class BedScrews:
                        else "screw %d" % (i,))
             name = section.get("screw%d_name" % (i,), default)
             screws.append((float(p[0]), float(p[1])))
-            names.append(str(name).replace('"', "'").strip() or default)
+            names.append(" ".join(gcode_safe(name).split()) or default)
         return screws, names
 
     def _read_config(self, config):
@@ -768,13 +778,15 @@ class BedScrews:
                 continue
             parts.append("%s %s" % (self.names[i],
                                     turn_words(m, self.pitch, self.cw_raises)))
-        text = "; ".join(parts) or "nothing to turn"
+        # ", " not "; ": the text goes into RESPOND MSG="..." (gcode_safe)
+        text = ", ".join(parts) or "nothing to turn"
         if adv["capped"]:
             text += ", then measure again"
         return text
 
     def _compute(self, tilt):
-        flag = self._flag_text(tilt["flag"]) if tilt.get("flag") else ""
+        flag = gcode_safe(self._flag_text(tilt["flag"])) if tilt.get(
+            "flag") else ""
         st = {"advice": flag, "due": False, "text": "no prints recorded",
               "span": 0.0, "flag": flag, "screws": [], "prints": 0}
         est, used = self._estimate(tilt)
@@ -805,6 +817,7 @@ class BedScrews:
                 "turns": round(abs(m) / self.pitch, 2) if turn else 0.0,
                 "dir": ("CW" if (m > 0) == self.cw_raises else "CCW")
                 if turn else ""})
+        flag, text = gcode_safe(flag), gcode_safe(text)
         st.update({"advice": flag or (text if due else ""), "due": due,
                    "text": text, "span": round(span, 3), "screws": screws,
                    "prints": len(used)})

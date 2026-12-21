@@ -309,6 +309,42 @@ class AdviceTest(unittest.TestCase):
         self.assertTrue(moved)
         self.assertTrue(all(s["turns"] > 0 for s in moved))
 
+    def assert_gcode_safe(self, st):
+        # MAINTENANCE_STATUS puts these into RESPOND MSG="...": klippy cuts
+        # a line at ';' (and '#', '*' are no better), the open quote then
+        # fails with "Malformed command"
+        for key in ("advice", "text", "flag"):
+            for ch in ';#*"':
+                self.assertNotIn(ch, st[key], (key, st[key]))
+
+    def test_status_strings_gcode_safe(self):
+        a, b = 0.21 / 259, 0.3 / 249
+        env = Env()
+        for _ in range(3):
+            env.record(plane_mesh(a, b))
+        st = env.status()
+        self.assertTrue(st["due"])
+        turned = [s for s in st["screws"] if s["dir"]]
+        self.assertGreaterEqual(len(turned), 2)
+        self.assert_gcode_safe(st)
+        for s_ in turned:
+            self.assertIn(s_["name"], st["advice"])
+
+    def test_screw_names_gcode_safe(self):
+        a = 0.21 / 259
+        opts = {"screw1_name": "front;left", "screw2_name": "front#right",
+                "screw3_name": "rear*right", "screw4_name": 'rear "left"'}
+        env = Env(options=opts)
+        for _ in range(3):
+            env.record(plane_mesh(a, 0.0))
+        st = env.status()
+        self.assertTrue(st["due"])
+        self.assert_gcode_safe(st)
+        env.record(plane_mesh(a - 0.001, 0.0001))
+        st = env.status()
+        self.assertTrue(st["flag"])
+        self.assert_gcode_safe(st)
+
     def test_not_due_when_entries_disagree(self):
         a = 0.21 / 259
         env = Env()
