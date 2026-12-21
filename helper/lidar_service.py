@@ -20,6 +20,7 @@
 import argparse
 import array
 import json
+import math
 import os
 import re
 import socket
@@ -30,7 +31,7 @@ import time
 
 import lidar   # the shared reduction / analysis code (lidar.py)
 # (lidar.py put its own directory, lidar_checks', on sys.path)
-from lidar_checks import safe_name, BadName  # noqa: E402
+from lidar_checks import safe_name, BadName, corrmap_migrate  # noqa: E402
 
 ETX = b"\x03"
 NAN = float("nan")
@@ -193,6 +194,11 @@ class Service:
     # ~0.75 MB); one PA+flow calibration print makes 14, and the scans of
     # the running calibration job (pf_*) are never evicted
     KEEP_SCANS = 16
+    # SKEW_SCAN strips kept until skew_analyze (L3): rows as float32
+    # (580 bins: 2.3 kB a row, a list of floats was ~18 kB), at most
+    # SKEW_MAX_ROWS rows in one set and SKEW_MAX_SETS sets (oldest dropped)
+    SKEW_MAX_ROWS = 2000
+    SKEW_MAX_SETS = 4
 
     def __init__(self, mw, data_dir, profile="pi"):
         self.mw = mw
@@ -303,8 +309,12 @@ class Service:
             raw = open(os.path.join(self.data_dir, name + ".raw.jsonl"),
                        "w") if self.raw_files else _NullRaw()
             try:
-                raw.write(json.dumps({k: req[k] for k in (
-                    "x", "z", "x_dir", "x_offset", "y_offset")}) + "\n")
+                hdr = {k: req[k] for k in (
+                    "x", "z", "x_dir", "x_offset", "y_offset")}
+                # the calibration job the scan belongs to (L12: a band file
+                # left by another job is never analysed as this one's)
+                hdr["job"] = req.get("job")
+                raw.write(json.dumps(hdr) + "\n")
                 self.laser(True, req.get("level", 0))
             except BaseException:
                 raw.close()
@@ -506,10 +516,22 @@ class Service:
             if scan is None:
                 return {"ok": False, "error": "scan %s not here" % (
                     req["scan"],)}
+            sk = req["sk"]
             if req.get("first"):
-                self.skew[req["sk"]] = []
-            self.skew.setdefault(req["sk"], []).append(
-                (scan["x"], list(scan["ys"]), [list(r) for r in scan["rows"]]))
+                self.skew.pop(sk, None)
+            if sk not in self.skew:
+                # a new set: the oldest ones go (memory, L3)
+                while len(self.skew) >= self.SKEW_MAX_SETS:
+                    self.skew.pop(next(iter(self.skew)))
+                self.skew[sk] = []
+            strips = self.skew[sk]
+            n = sum(len(st[1]) for st in strips) + len(scan["ys"])
+            if n > self.SKEW_MAX_ROWS:
+                self.skew.pop(sk, None)
+                return {"ok": False, "error": "skew scan %s: too many rows"
+                        " (%d, at most %d)" % (sk, n, self.SKEW_MAX_ROWS)}
+            strips.append((scan["x"], list(scan["ys"]),
+                           [array.array("f", r) for r in scan["rows"]]))
             return {"ok": True}
         if cmd == "skew_analyze":
             strips = self.skew.pop(req["sk"], None)
@@ -543,6 +565,18 @@ class Service:
                     time.strftime("%Y%m%d-%H%M%S"),)), "w") as f:
                 json.dump({"names": req["names"], "result": res}, f)
             return {"ok": True, "result": res}
+        if cmd == "corrmap_get":
+            # FL1: the learned first-layer map of one plate (raw cells; the
+            # K1 filters, clamps and applies it)
+            plate = req.get("plate")
+            if not isinstance(plate, str) or not plate:
+                plate = "unknown"
+            cm = corrmap_load(self.data_dir)
+            cells = cm["plates"].get(plate)
+            return {"ok": True, "cell": float(cm.get("cell", 10.0)),
+                    "cells": cells if isinstance(cells, dict) else {}}
+        if cmd == "trend_log":
+            return self.trend_log(req.get("kind"), req.get("rec"))
         if cmd == "benchmark_save":
             # MESH_BENCHMARK: the run as JSON + an HTML page, kept per run
             d = os.path.join(self.data_dir, "benchmarks")
@@ -574,6 +608,41 @@ class Service:
         if cmd == "offset_cam":
             return self.offset_cam(req)
         return {"ok": False, "error": "unknown command %r" % (cmd,)}
+
+    # trend_log (FL6/FL7): one JSON line per record in trend/<kind>.jsonl
+    TREND_KINDS = ("preflight", "soak", "plate", "purge", "layer", "vars")
+    TREND_MAX_REC = 16 * 1024
+    TREND_MAX_FILE = 1024 * 1024
+
+    def trend_log(self, kind, rec):
+        """Append rec to trend/<kind>.jsonl (kinds: TREND_KINDS only); a
+        record over TREND_MAX_REC bytes is refused, a file over
+        TREND_MAX_FILE loses its oldest half (whole lines)."""
+        if not isinstance(kind, str) or kind not in self.TREND_KINDS:
+            return {"ok": False, "error": "trend_log: unknown kind %r"
+                    % (kind,)}
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": "trend_log: the record is not an"
+                    " object"}
+        line = json.dumps(rec, sort_keys=True) + "\n"
+        if len(line.encode()) > self.TREND_MAX_REC:
+            return {"ok": False, "error": "trend_log: record over %d bytes"
+                    % (self.TREND_MAX_REC,)}
+        d = os.path.join(self.data_dir, "trend")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, kind + ".jsonl")
+        # (the caller holds svc.lock: one request at a time)
+        with open(path, "a") as f:
+            f.write(line)
+        if os.path.getsize(path) > self.TREND_MAX_FILE:
+            with open(path, "rb") as f:
+                data = f.read()
+            cut = data.find(b"\n", len(data) // 2)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data[cut + 1:] if cut >= 0 else b"")
+            os.replace(tmp, path)
+        return {"ok": True}
 
     EXPOSURES = (1000, 2000, 4000, 8000)
     FULL_LINE = 1520          # level 0 points of a fully seen line
@@ -804,7 +873,21 @@ class Service:
                             flow=b["flow"]))
         return lb.pick_camera(out)
 
+    def _raw_job(self, name):
+        """The calibration job in a raw file's header (None: none written,
+        an old file), without reading the rows. OSError/ValueError when
+        the file is missing or unreadable."""
+        with open(os.path.join(self.data_dir, name + ".raw.jsonl")) as f:
+            hdr = json.loads(f.readline())
+        if not isinstance(hdr, dict):
+            raise ValueError("bad header")
+        return hdr.get("job")
+
     def _bands_lidar(self, test, job):
+        if not self.raw_files:
+            # --profile k1 keeps no raw captures (L12)
+            return {"ok": False, "reason": "flow check needs the Pi (raw"
+                    " captures)", "report": []}
         import lidar_bands as lb
         out = []
         for st, b in zip(test["strips"], test["flow"]["bands"]):
@@ -814,6 +897,13 @@ class Service:
                 return {"ok": False, "reason": "LiDAR scan %s is from another"
                         " job" % (stale[0],), "report": []}
             try:
+                # the files on disk too: tied to this job (L12; the scans
+                # in memory may be gone, e.g. after a service restart)
+                for n in (st["name"], st["name"] + "_after"):
+                    hj = self._raw_job(n)
+                    if hj is None or str(hj) != job:
+                        return {"ok": False, "reason": "LiDAR scan %s is from"
+                                " another job" % (n,), "report": []}
                 hdr, before = self._raw_rows(st["name"])
                 _, after = self._raw_rows(st["name"] + "_after")
             except (OSError, ValueError):
@@ -919,10 +1009,37 @@ def _heat_svg(vals, x0, y0, step, lim, title, dots=()):
     return "".join(out)
 
 
+def corrmap_load(data_dir):
+    """firstlayer/corrmap.json as v2 (lidar_checks.corrmap_migrate), an
+    empty map when there is none."""
+    try:
+        with open(os.path.join(data_dir, "firstlayer", "corrmap.json")) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        doc = None
+    return corrmap_migrate(doc)
+
+
+def corrmap_fold(cm, coarse, plate):
+    """One print's coarse residuals ([cell centre x, y (mm), mm, points])
+    into plate's cells of the v2 map cm: per cell a running mean over the
+    prints, newest weighted 0.3, and the count of prints."""
+    cell = float(cm.get("cell") or 10.0)
+    cells = cm["plates"].setdefault(plate, {})
+    for x, y, v, n in coarse:
+        k = "%d,%d" % (int(math.floor(x / cell)), int(math.floor(y / cell)))
+        old = cells.get(k)
+        cells[k] = [round(v if old is None else
+                          0.7 * old[0] + 0.3 * v, 4),
+                    1 if old is None else old[1] + 1]
+    return cm
+
+
 def fl_report(data_dir, fid, plan, fl, meta):
     """Analyse a first-layer check, keep it (firstlayer/fl-<id>.json and
     .html, history.jsonl) and fold its residuals into the learned
-    correction map (corrmap.json; not applied yet)."""
+    correction map of its plate (corrmap.json, v2: per plate; applied to
+    LiDAR meshes by lidar.py when First_Layer_Learn is on)."""
     xs = sorted(set(fl["before"]) & set(fl["after"]))
     ys = sorted(set(y for x in xs for y in fl["before"][x])
                 & set(y for x in xs for y in fl["after"][x]))
@@ -946,23 +1063,15 @@ def fl_report(data_dir, fid, plan, fl, meta):
     html = os.path.join(d, "fl-%s.html" % (fid,))
     with open(html, "w") as f:
         f.write(fl_html(meta, plan, res, tmap))
-    # learned correction map: per 10mm cell a running mean of
-    # (thickness - median) over the prints, newest weighted 0.3
-    cf = os.path.join(d, "corrmap.json")
-    try:
-        with open(cf) as f:
-            cm = json.load(f)
-    except (OSError, ValueError):
-        cm = {"cell": 10.0, "cells": {}}
-    for x, y, v, n in res["coarse"]:
-        k = "%d,%d" % (x, y)
-        old = cm["cells"].get(k)
-        cm["cells"][k] = [round(v if old is None else
-                                0.7 * old[0] + 0.3 * v, 4),
-                          1 if old is None else old[1] + 1]
+    # learned correction map, per plate (FL1): per 10mm cell a running
+    # mean of (thickness - median) over the prints, newest weighted 0.3
+    cm = corrmap_fold(corrmap_load(data_dir), res["coarse"],
+                      str(meta.get("plate") or "unknown"))
     cm["updated"] = meta.get("time")
-    with open(cf, "w") as f:
+    cf = os.path.join(d, "corrmap.json")
+    with open(cf + ".tmp", "w") as f:
         json.dump(cm, f)
+    os.replace(cf + ".tmp", cf)
     res["html"] = html
     return res
 
