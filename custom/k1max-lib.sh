@@ -141,10 +141,20 @@ k1_keep_last() {
 }
 
 # k1_run_timeout SECS CMD...: CMD's status; 143 when the watchdog killed it
-# (the K1 has no `timeout`). SIGKILL follows 5 s after SIGTERM.
+# (the K1 has no `timeout`). SIGKILL follows 5 s after SIGTERM. CMD may be
+# "k1_nice CMD...". The watchdog signals the background job's pid: a shell
+# function as CMD runs in a subshell there, so it must exec its last command
+# (see backup-printer-cfg.sh send), or that command outlives the timeout.
 k1_run_timeout() {
     _kt_secs=$1
     shift
+    # k1_nice is a function: run nice itself, so the watchdog hits the command
+    if [ "$1" = k1_nice ]; then
+        shift
+        if command -v nice > /dev/null 2>&1; then
+            set -- nice -n 19 "$@"
+        fi
+    fi
     "$@" &
     _kt_pid=$!
     (

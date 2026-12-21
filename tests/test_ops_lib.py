@@ -142,6 +142,27 @@ class TestFiles(LibTest):
         self.assertLess(time.time() - t0, 3)
         self.assertIn("rc=143", res.stdout)
 
+    def test_run_timeout_kills_niced_command(self):
+        # review finding 8: with k1_nice the watchdog must kill the command
+        # itself, not only a wrapper subshell, so no orphan outlives it
+        pidf = os.path.join(self.fr.tmp, "cmd.pid")
+        res = self.sh("k1_run_timeout 1 k1_nice sh -c 'echo $$ > \"%s\"; "
+                      "exec sleep 10' > /dev/null 2>&1; echo rc=$?" % pidf)
+        self.assertIn("rc=143", res.stdout)
+        with open(pidf) as f:
+            pid = int(f.read())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.1)
+        if alive:
+            os.kill(pid, 9)
+        self.assertFalse(alive, "the niced command outlived the timeout: %d" % pid)
+
     def test_run_timeout_passes_status(self):
         res = self.sh("k1_run_timeout 5 sh -c 'exit 3'; echo rc=$?")
         self.assertIn("rc=3", res.stdout)
