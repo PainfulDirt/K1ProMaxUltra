@@ -7,7 +7,10 @@ Polls the printer's Moonraker every K1PI_TL_POLL_S seconds. Each new layer
 (print_stats.info.current_layer, set by the slicer's layer-change G-code)
 gives one frame from K1PI_SNAPSHOT_URL; the end of the print gives one more.
 Once the printer has been idle for 60 s, the oldest finished job is rendered
-with ffmpeg (nice 19, idle I/O) and its frames are deleted.
+with ffmpeg (nice 19, idle I/O) and its frames are deleted. A print that
+starts during a render stops it (ffmpeg is killed, its frames are kept and
+it is rendered again once the printer is idle), so ffmpeg never shares the
+Pi's memory with a print's LiDAR checks or the detector.
 
 Layout under <K1PI_STATE_DIR>/timelapse (served read-only on
 K1PI_TL_HTTP_BIND:K1PI_TL_HTTP_PORT, with a directory listing):
@@ -169,6 +172,7 @@ class Planner:
         ("capture", job_dir, index)   fetch a frame into job_dir/%06d.jpg
         ("finish", job_dir)           the print ended: create job_dir/DONE
         ("render", job_dir, mp4)      run render_cmd, then after_render
+        ("abort_render", job_dir)     a print started: kill that render
     and touches only the job directories (create, job.json, delete small
     jobs, RENDER_FAILED). `now` is the wall-clock time.
     """
@@ -187,6 +191,7 @@ class Planner:
         self._last_failed = False
         self.idle_since: Optional[float] = None
         self.rendering: Optional[Path] = None
+        self._abort_sent = False
         self._start_failed = False
 
     # --- job directories ----------------------------------------------------
@@ -283,9 +288,12 @@ class Planner:
         if self.fails >= MAX_FETCH_FAILURES:
             self._stop("%d snapshot fetches failed in a row" % self.fails)
 
-    def render_finished(self, job: Path, ok: bool, now: float) -> None:
+    def render_finished(self, job: Path, ok: Optional[bool], now: float) -> None:
+        """ok: True rendered, False failed, None aborted (not a failure: it
+        is rendered again at the next idle time)."""
         self.rendering = None
-        if ok:
+        self._abort_sent = False
+        if ok or ok is None:
             return
         count = self._render_failures(job)[0] + 1
         try:
@@ -313,6 +321,9 @@ class Planner:
         self.last_state = print_state
 
         if print_state in PRINTING:
+            if self.rendering is not None and not self._abort_sent:
+                self._abort_sent = True
+                cmds.append(("abort_render", self.rendering))
             if self.job is not None and filename and \
                     filename != self.job_filename:
                 # a new print without a visible end of the last one
@@ -364,6 +375,7 @@ class Planner:
                 log.info("deleted %s: only %d frames", job.name, frames)
                 continue
             self.rendering = job
+            self._abort_sent = False
             cmds.append(("render", job, self.root / (job.name + ".mp4")))
             return
 
@@ -373,14 +385,17 @@ class Service:
 
     def __init__(self, cfg: TimelapseConfig, root: Path, client,
                  fetch: Callable[[], bytes], disk_free_mb: Callable[[], float],
-                 runner=subprocess.run, threaded: bool = True):
+                 popen=subprocess.Popen, threaded: bool = True):
         self.cfg = cfg
         self.root = Path(root)
         self.client = client
         self.fetch = fetch
         self.disk_free_mb = disk_free_mb
-        self.runner = runner
+        self.popen = popen
         self.threaded = threaded
+        self._lock = threading.Lock()
+        self._proc = None                  # the running ffmpeg
+        self._abort = threading.Event()
         self.planner = Planner(cfg, self.root)
         self.results: "queue.Queue" = queue.Queue()
         self._unreachable_logged = False
@@ -430,28 +445,65 @@ class Service:
                 (cmd[1] / "DONE").touch()
             except OSError as e:
                 log.warning("finish %s: %s", cmd[1].name, type(e).__name__)
+        elif cmd[0] == "abort_render":
+            self._abort_render(cmd[1])
         elif cmd[0] == "render":
             _, job, mp4 = cmd
+            self._abort.clear()
             if self.threaded:
                 threading.Thread(target=self._render, args=(job, mp4),
                                  name="render", daemon=True).start()
             else:
                 self._render(job, mp4)
 
+    def _abort_render(self, job: Path) -> None:
+        """A print started: kill ffmpeg now (SIGKILL: its partial mp4 is
+        thrown away, and SIGTERM would make it finish the file first)."""
+        with self._lock:
+            self._abort.set()
+            proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        log.info("render of %s stopped: a print started", job.name)
+
     def _render(self, job: Path, mp4: Path) -> None:
         rc = None
         try:
-            r = self.runner(render_cmd(job, mp4, self.cfg.fps),
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, timeout=RENDER_TIMEOUT_S)
-            rc = r.returncode
-            if rc != 0 and r.stderr:
-                tail = r.stderr.decode("utf-8", "replace").strip()[-300:]
-                log.warning("ffmpeg: %s", tail)
-        except subprocess.TimeoutExpired:
-            log.warning("render of %s timed out", job.name)
+            with self._lock:
+                if self._abort.is_set():
+                    raise InterruptedError
+                proc = self.popen(render_cmd(job, mp4, self.cfg.fps),
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE)
+                self._proc = proc
+            try:
+                _, err = proc.communicate(timeout=RENDER_TIMEOUT_S)
+                rc = proc.returncode
+                if rc != 0 and err and not self._abort.is_set():
+                    tail = err.decode("utf-8", "replace").strip()[-300:]
+                    log.warning("ffmpeg: %s", tail)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                log.warning("render of %s timed out", job.name)
+            finally:
+                with self._lock:
+                    self._proc = None
+        except InterruptedError:
+            pass
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("render of %s: %s", job.name, type(e).__name__)
+        if self._abort.is_set():
+            try:
+                mp4.unlink()
+            except OSError:
+                pass
+            self.results.put((job, None))
+            return
         ok = False
         try:
             ok = after_render(job, mp4, rc, self.cfg.keep)

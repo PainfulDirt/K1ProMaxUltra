@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -255,6 +256,31 @@ class TestPlanner(PlannerCase):
             layer += 1
         self.assertEqual(len(self.captures(self.step(layer, layer=layer))), 1)
 
+    def test_render_aborted_when_a_print_starts(self):
+        # I3: ffmpeg must not run on into the next print (LiDAR pre-flight,
+        # detector): the render stops and is redone later, not counted as
+        # a failure
+        self.print_layers(range(1, 13))
+        self.step(100, state="complete", layer=12, idle="Ready")
+        cmds = self.step(200, state="complete", idle="Ready")
+        job = cmds[0][1]
+        cmds = self.step(300, filename="next.gcode", layer=0)
+        self.assertIn(("abort_render", job), cmds)
+        self.assertNotIn("abort_render",
+                         [c[0] for c in self.step(302, filename="next.gcode")])
+        self.p.render_finished(job, None, T0 + 303)
+        self.assertFalse((job / "RENDER_FAILED").exists())
+        self.step(400, state="complete", filename="next.gcode", layer=1,
+                  idle="Ready")
+        cmds = self.step(500, state="complete", filename="next.gcode",
+                         idle="Ready")
+        self.assertEqual(cmds, [("render", job, self.root / (job.name + ".mp4"))])
+
+    def test_no_abort_without_a_render(self):
+        self.print_layers(range(1, 13))
+        self.assertNotIn("abort_render",
+                         [c[0] for c in self.print_layers(range(13, 20), t=20)])
+
     def test_failed_render_retried_once_after_an_hour(self):
         self.print_layers(range(1, 13))
         self.step(100, state="complete", layer=12, idle="Ready")
@@ -355,6 +381,37 @@ class FakeClient:
         return self.status
 
 
+class FakeProc:
+    """subprocess.Popen stand-in for ffmpeg: writes the mp4 and exits 0, or
+    (block=True) writes part of it and waits until killed."""
+
+    def __init__(self, cmd, kw, block=False):
+        self.cmd = cmd
+        self.kw = kw
+        self.block = block
+        self.returncode = None
+        self.timeout = None
+        self.started = threading.Event()
+        self.killed = threading.Event()
+
+    def communicate(self, timeout=None):
+        self.timeout = timeout
+        if self.block:
+            Path(self.cmd[-1]).write_bytes(b"vid")
+            self.started.set()
+            self.killed.wait(5)
+            self.returncode = -9
+            return b"", b""
+        Path(self.cmd[-1]).write_bytes(b"video")
+        self.returncode = 0
+        return b"", b""
+
+    def kill(self):
+        self.killed.set()
+
+    terminate = kill
+
+
 class TestService(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -368,13 +425,17 @@ class TestService(unittest.TestCase):
                 raise self.frames.pop(0)
             return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
 
-        def runner(cmd, **kw):
+        self.block = False
+        self.procs = []
+
+        def popen(cmd, **kw):
+            proc = FakeProc(cmd, kw, self.block)
+            self.procs.append(proc)
             self.runs.append((cmd, kw))
-            Path(cmd[-1]).write_bytes(b"video")
-            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return proc
 
         self.svc = timelapse.Service(cfg(), self.root, self.client, fetch,
-                                     disk_free_mb=lambda: 10000, runner=runner,
+                                     disk_free_mb=lambda: 10000, popen=popen,
                                      threaded=False)
         self.fetch = fetch
 
@@ -394,11 +455,38 @@ class TestService(unittest.TestCase):
         self.svc.tick(T0 + 90)
         self.assertEqual(len(self.runs), 1)
         cmd, kw = self.runs[0]
-        self.assertEqual(kw.get("timeout"), 3600)
+        self.assertEqual(self.procs[0].timeout, 3600)
         self.assertNotIn("shell", kw)
         self.assertFalse(job.exists())
         self.assertEqual([p.name for p in self.root.glob("*.mp4")],
                          [job.name + ".mp4"])
+
+    def test_render_killed_when_a_print_starts(self):
+        self.svc.threaded = True
+        self.block = True
+        self.frames = [JPEG]
+        for layer in range(1, 13):
+            self.client.set("printing", layer=layer)
+            self.svc.tick(T0 + layer)
+        self.client.set("complete", layer=12, idle="Ready")
+        self.svc.tick(T0 + 20)
+        job = self.root / "frames" / os.listdir(self.root / "frames")[0]
+        self.svc.tick(T0 + 90)          # the render starts, ffmpeg blocks
+        self.assertEqual(len(self.procs), 1)
+        self.assertTrue(self.procs[0].started.wait(5))
+        self.client.set("printing", filename="next.gcode", layer=0)
+        self.svc.tick(T0 + 100)
+        self.assertTrue(self.procs[0].killed.is_set())
+        for t in self.svc_threads():
+            t.join(5)
+        self.svc.tick(T0 + 102)         # collects the result
+        self.assertIsNone(self.svc.planner.rendering)
+        self.assertTrue(job.exists())   # frames kept
+        self.assertFalse((job / "RENDER_FAILED").exists())
+        self.assertEqual(list(self.root.glob("*.mp4")), [])
+
+    def svc_threads(self):
+        return [t for t in threading.enumerate() if t.name == "render"]
 
     def test_fetch_failure_reported_and_no_gap(self):
         self.frames = [OSError("x"), JPEG]
