@@ -36,7 +36,18 @@
 # commands, lidar.py directly): begin(**values), step(id, msg, **values),
 # end() -> block lines, add_event(kind, data), soak_set(target, points,
 # readings).
-# Status: printer["start_report"]: open, bed_stable_since, soak_memory.
+# Status: printer["start_report"]: open, bed_stable_since, soak_memory,
+# today (the local date, "YYYY-MM-DD").
+#
+# FG7, countdown: at klippy:ready the last 30 complete start records of the
+# log (and of path.1) are read once; for every step id the median time from
+# that step to the end of the start is kept (an id needs 3 records). On a
+# record opened by BEGIN, begin() shows "M117 Start: ~<n> min" and each known
+# step "M117 Start: ~<n> min left" (or "<1 min left"); end() clears the line
+# with a bare M117 and learns the new record. A step of a record nobody began
+# (a manual LIDAR_BED_MESH) shows nothing. Without an M117 command ([display_
+# status]) or when M117 fails once, the countdown is off for the session.
+# The log is appended synchronously (at most 1 MB, two writes per print).
 #
 # Lives in pellcorp-overrides/custom and is symlinked into klippy/plugins.
 #
@@ -45,9 +56,13 @@ import ast
 import datetime
 import json
 import logging
+import math
 import os
 import re
 
+HISTORY_MAX = 30    # start records the countdown learns from
+HISTORY_TAIL = 262144   # bytes read from the end of the log
+MIN_RECORDS = 3     # a step id needs this many records for a countdown
 ENTER_BAND = 0.5    # C from the target to count as stable
 STAY_BAND = 1.0     # C from the target before stable is lost again
 _NUM = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)$")
@@ -60,6 +75,93 @@ def rotate_if_big(path, limit):
             os.replace(path, path + ".1")
     except FileNotFoundError:
         pass
+
+
+def _read_tail(path, tail_bytes):
+    """The complete lines of the last tail_bytes of path ([] if missing)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - tail_bytes)
+            f.seek(start)
+            data = f.read()
+    except (IOError, OSError):
+        return []
+    lines = data.decode("utf-8", "replace").split("\n")
+    if start > 0:
+        lines = lines[1:]          # the first line was cut
+    return lines
+
+
+def _complete(rec):
+    return (isinstance(rec, dict) and rec.get("kind") == "start"
+            and not rec.get("aborted")
+            and isinstance(rec.get("steps"), list) and len(rec["steps"]) > 0)
+
+
+def load_history(path, max_records=HISTORY_MAX, tail_bytes=HISTORY_TAIL):
+    """The last max_records complete start records of the log (kind "start",
+    not aborted, with steps), oldest first. Bad lines are skipped; when the
+    log holds fewer, the rotated path.1 is read first. [] without a log."""
+    out = []
+    for p in (path, path + ".1"):
+        recs = []
+        for line in _read_tail(p, tail_bytes):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if _complete(rec):
+                recs.append(rec)
+        out = recs + out
+        if len(out) >= max_records:
+            break
+    return out[-max_records:] if max_records > 0 else []
+
+
+def _median(vals):
+    vals = sorted(vals)
+    n = len(vals)
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def remaining_table(records):
+    """{step id: median of (total - t) at the id's first step in each record,
+    "_total": median total}; total is a record's largest step t. Ids seen in
+    fewer than 3 records are left out (the whole table under 3 records)."""
+    rems, totals = {}, []
+    for rec in records:
+        if not _complete(rec):
+            continue
+        firsts, total = {}, None
+        for st in rec["steps"]:
+            if not isinstance(st, dict):
+                continue
+            try:
+                t = float(st.get("t"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(t):
+                continue
+            firsts.setdefault(str(st.get("id")), t)
+            total = t if total is None else max(total, t)
+        if total is None:
+            continue
+        totals.append(total)
+        for sid, t in firsts.items():
+            rems.setdefault(sid, []).append(total - t)
+    if len(totals) < MIN_RECORDS:
+        return {}
+    table = {"_total": _median(totals)}
+    for sid, v in rems.items():
+        if len(v) >= MIN_RECORDS:
+            table[sid] = _median(v)
+    return table
 
 
 def _truthy(v):
@@ -158,6 +260,12 @@ class StartReport:
         self._gap = None
         self._recover = None
         self.soak = None
+        # FG7 countdown
+        self.history = []
+        self.table = {}
+        self._begun = False        # the open record was opened by begin()
+        self._shown = False        # a countdown line is on the screen
+        self._countdown_on = True
         self.printer.register_event_handler("klippy:ready", self._ready)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
@@ -219,13 +327,18 @@ class StartReport:
                 rec["aborted"] = True
                 self._append(rec)
             self._open(self.reactor.monotonic(), values)
+            self._begun = True
         except Exception:
             logging.exception("start_report: begin failed")
+        total = self.table.get("_total")
+        if total is not None:
+            self._m117("Start: ~%d min" % max(1, math.ceil(total / 60.0)))
 
     def step(self, step_id, msg="", **values):
         try:
             now = self.reactor.monotonic()
             if self.record is None:
+                self._begun = False
                 self._open(now, {})
             self.record["steps"].append({
                 "id": str(step_id),
@@ -236,19 +349,61 @@ class StartReport:
             self.last_t = now
         except Exception:
             logging.exception("start_report: step failed")
+            return
+        if self._begun:
+            rem = self.table.get(str(step_id))
+            if rem is not None:
+                self._m117("Start: <1 min left" if rem < 60.0 else
+                           "Start: ~%d min left" % math.ceil(rem / 60.0))
 
     def end(self):
+        if self._shown:
+            self._m117("")
+        self._shown = self._begun = False
         try:
             rec, self.record = self.record, None
             if rec is None:
                 return []
             block = format_block(rec)
             self._append(rec)
-            return block
         except Exception:
             logging.exception("start_report: end failed")
             self.record = None
             return []
+        self._learn(rec)
+        return block
+
+    # FG7 countdown -----------------------------------------------------------
+    def _learn(self, rec):
+        try:
+            if _complete(rec):
+                self.history = (self.history + [rec])[-HISTORY_MAX:]
+                self.table = remaining_table(self.history)
+        except Exception:
+            logging.exception("start_report: countdown table failed")
+
+    def _m117(self, text):
+        """Show text on the screen (a bare M117 for ""); the first failure
+        switches the countdown off for the session."""
+        if not self._countdown_on:
+            return
+        try:
+            self.printer.lookup_object("gcode").run_script_from_command(
+                ("M117 " + text) if text else "M117")
+            self._shown = bool(text)
+        except Exception:
+            self._countdown_on = False
+            self._shown = False
+            logging.exception("start_report: M117 failed, countdown off")
+
+    def _has_m117(self):
+        try:
+            gcode = self.printer.lookup_object("gcode")
+            return "M117" in gcode.get_status(
+                self.reactor.monotonic())["commands"]
+        except Exception:
+            logging.exception("start_report: command list unavailable")
+            return True
 
     def add_event(self, kind, data):
         try:
@@ -263,6 +418,15 @@ class StartReport:
     def _ready(self):
         self.reactor.register_timer(
             self._bed_timer, self.reactor.monotonic() + self.interval)
+        try:
+            if not self._has_m117():
+                self._countdown_on = False
+                logging.info("start_report: no M117 ([display_status]), "
+                             "start countdown off")
+            self.history = load_history(self.path)
+            self.table = remaining_table(self.history)
+        except Exception:
+            logging.exception("start_report: start history not loaded")
 
     def _bed_timer(self, eventtime):
         try:
@@ -337,7 +501,8 @@ class StartReport:
                    "readings": s["readings"], "stable": stable}
         return {"open": self.record is not None,
                 "bed_stable_since": self.bed_stable_since,
-                "soak_memory": mem}
+                "soak_memory": mem,
+                "today": datetime.date.today().isoformat()}
 
     # commands --------------------------------------------------------------
     def cmd_START_REPORT(self, gcmd):
