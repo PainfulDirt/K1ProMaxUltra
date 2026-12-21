@@ -1,0 +1,39 @@
+# k1-detector: opt-in spaghetti detection on the camera frames
+# (pi/k1pi/detector.py). Installed DISABLED by:
+#   sudo sh pi/install.sh common detector
+# Enable it only after the gate (Task 11): sudo systemctl enable --now k1-detector
+# Settings: /etc/k1-pi/k1-pi.env (K1PI_DETECT_*). Report-only unless
+# K1PI_DETECT_PAUSE=1. Runs below the LiDAR service (k1-lidar) and is the
+# first service the kernel kills under memory pressure.
+[Unit]
+Description=K1 Max spaghetti detector (k1pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=k1pi
+Group=k1pi
+WorkingDirectory=/opt/k1-pi
+EnvironmentFile=/etc/k1-pi/k1-pi.env
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/opt/k1-pi/venv-detector/bin/python -m k1pi.detector
+Restart=on-failure
+RestartSec=60
+Nice=15
+CPUWeight=20
+CPUQuota=100%
+IOSchedulingClass=idle
+MemoryHigh=280M
+MemoryMax=320M
+OOMScoreAdjust=800
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=k1-pi
+RuntimeDirectory=k1-pi
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

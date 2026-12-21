@@ -74,5 +74,19 @@ class TestUnits(unittest.TestCase):
             self.assertEqual(svc.get(key), value, key)
 
 
+    def test_k1_detector(self):
+        cp = load(os.path.join(PI_DIR, "systemd", "k1-detector.service"))
+        svc = cp["Service"]
+        expected = {
+            "ExecStart": "/opt/k1-pi/venv-detector/bin/python -m k1pi.detector",
+            "Nice": "15", "CPUQuota": "100%", "MemoryHigh": "280M",
+            "MemoryMax": "320M", "OOMScoreAdjust": "800",
+            "WorkingDirectory": "/opt/k1-pi", "ProtectHome": "yes",
+            "PrivateTmp": "yes", "StateDirectory": "k1-pi",
+        }
+        for key, value in expected.items():
+            self.assertEqual(svc.get(key), value, key)
+
+
 if __name__ == "__main__":
     unittest.main()

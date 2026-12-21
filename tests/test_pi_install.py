@@ -148,6 +148,31 @@ class TestInstallStage(unittest.TestCase):
                 PI_DIR, "systemd", "spoolman-limits.conf")) as g:
             self.assertEqual(f.read(), g.read())
 
+    def test_stage_detector(self):
+        r = run_install(self.tmp, "--stage", "common", "detector")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.tmp, "etc/systemd/system/k1-detector.service")))
+        self.assertTrue(os.path.isdir(
+            os.path.join(self.tmp, "var/lib/k1-pi/detector")))
+        self.assertIn("K1PI_DETECT_MODEL_URL", r.stdout)
+
+    def test_detector_component_rules(self):
+        with open(INSTALL) as f:
+            text = f.read()
+        body = text[text.index("install_detector() {"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("dpkg --print-architecture", body)
+        self.assertIn("arm64", body)
+        self.assertIn("python3 -m venv --system-site-packages", body)
+        self.assertIn("pip\" install onnxruntime", body)
+        self.assertIn("sha256sum", body)
+        # installed disabled: "enable" only in a message to the user
+        for line in body.splitlines():
+            if "enable" in line:
+                self.assertTrue(line.strip().startswith(("log ", "echo ")), line)
+        self.assertNotIn("install_unit", body)
+
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
         self.assertNotEqual(r.returncode, 0)

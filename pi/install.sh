@@ -25,6 +25,10 @@
 #           through the Pi
 #   spoolman   limits for an existing Spoolman install (/opt/spoolman);
 #           without one, prints the manual install steps
+#   detector   the k1-detector service, installed DISABLED (needs common and
+#           a 64-bit OS): a venv with onnxruntime and the model. The model
+#           URL comes from the command's environment, never from the env
+#           file: sudo K1PI_DETECT_MODEL_URL=<url> sh pi/install.sh detector
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -43,7 +47,7 @@ COMPONENTS=""
 
 usage() {
     echo "usage: sh pi/install.sh [--stage] [--route] <component>..." >&2
-    echo "components: common plug watch timelapse tailscale spoolman" >&2
+    echo "components: common plug watch timelapse tailscale spoolman detector" >&2
     exit 2
 }
 
@@ -66,7 +70,7 @@ sys() {
 
 known_component() {
     case "$1" in
-        common|plug|watch|timelapse|tailscale|spoolman) return 0 ;;
+        common|plug|watch|timelapse|tailscale|spoolman|detector) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -249,6 +253,45 @@ install_spoolman() {
     sys systemctl restart "$unit"
 }
 
+DETECT_VENV=$OPT/venv-detector
+DETECT_DIR=$STATE/detector
+
+install_detector() {
+    need_common detector
+    if [ "$STAGE" -eq 0 ]; then
+        arch=$(dpkg --print-architecture)
+        [ "$arch" = arm64 ] ||
+            die "detector needs a 64-bit OS (arm64), not $arch: onnxruntime has no armhf wheels"
+        apt-get install -y python3-venv python3-numpy python3-pil
+        python3 -m venv --system-site-packages "$DETECT_VENV"
+        "$DETECT_VENV/bin/pip" install onnxruntime
+        log "installed $DETECT_VENV with onnxruntime"
+    fi
+    install -d -m 0750 "$D$DETECT_DIR"
+    sys chown "$USER_NAME:$USER_NAME" "$D$DETECT_DIR"
+    model=$D$DETECT_DIR/model.onnx
+    if [ -n "${K1PI_DETECT_MODEL_URL:-}" ] && [ "$STAGE" -eq 0 ]; then
+        curl -fL --retry 2 -o "$model.tmp" "$K1PI_DETECT_MODEL_URL"
+        mv "$model.tmp" "$model"
+        chown "$USER_NAME:$USER_NAME" "$model"
+        chmod 0640 "$model"
+        log "downloaded the model to $DETECT_DIR/model.onnx"
+    elif [ ! -f "$model" ]; then
+        log "no model yet: rerun with K1PI_DETECT_MODEL_URL=<model URL from the obico-server release assets>"
+    fi
+    if [ -f "$model" ]; then
+        log "put this sha256 into K1PI_DETECT_MODEL_SHA256 in $ENV_FILE:"
+        sha256sum "$model"
+    fi
+    install -d -m 0755 "$D/etc/systemd/system"
+    install -m 0644 "$HERE/systemd/k1-detector.service" "$D/etc/systemd/system/"
+    log "installed /etc/systemd/system/k1-detector.service (disabled)"
+    sys systemctl daemon-reload
+    # a reinstall brings new code to a detector the user already runs
+    sys systemctl try-restart k1-detector
+    log "after the gate: sudo systemctl enable --now k1-detector"
+}
+
 for c in $COMPONENTS; do
     case "$c" in
         common) install_common ;;
@@ -257,6 +300,7 @@ for c in $COMPONENTS; do
         timelapse) install_timelapse ;;
         tailscale) install_tailscale ;;
         spoolman) install_spoolman ;;
+        detector) install_detector ;;
     esac
 done
 log "done:$COMPONENTS"
