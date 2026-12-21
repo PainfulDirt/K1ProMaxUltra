@@ -104,4 +104,8 @@ Every Balanced process, the tiers on every nozzle, and the Fast tier on a large 
 
 ## Changing things
 
-`make_profiles.py` regenerates everything: `python3 make_profiles.py out`. All the per-nozzle values are in the `NOZZLES` table at the top, and the per-material values are in `MATERIALS`.
+`make_profiles.py` regenerates everything: run `python3 make_profiles.py` in this folder. It rewrites `machine/`, `process/`, `filament/` and `K1Max-Tuned-OrcaSlicer-profiles.zip` in place, and deletes preset JSON it no longer generates (other files are left alone). `python3 make_profiles.py OUT_DIR` writes the same into another folder instead. All the per-nozzle values are in the `NOZZLES` table at the top, and the per-material values are in `MATERIALS`.
+
+`base/creality_k1max.json` is a frozen snapshot of Creality's three *K1 Max* system printers (0.4, 0.6 and 0.8 nozzle, the whole inherits chain of Orca 2.3.2), minus the keys our printers set themselves (`MACHINE_OVERRIDE_KEYS`). The printers are built from it, and the generator never reads your local Orca install, so an Orca update can't change them silently. Update the snapshot only by hand, on purpose, and regenerate.
+
+Commit the regenerated JSON and zip together with any change to `make_profiles.py`: the test suite (`tests/test_orca_consistency.py`) regenerates everything in memory and fails if the committed files or the zip differ.
