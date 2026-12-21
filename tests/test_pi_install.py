@@ -55,6 +55,22 @@ class TestInstallStage(unittest.TestCase):
         with open(env) as f:
             self.assertEqual(f.read(), "X=1\n")
 
+    def test_stage_plug(self):
+        r = run_install(self.tmp, "--stage", "common", "plug")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        wrapper = os.path.join(self.tmp, "usr/local/bin/k1-plug")
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        with open(wrapper) as f:
+            text = f.read()
+        self.assertIn("cd /opt/k1-pi", text)
+        self.assertIn('exec python3 -m k1pi.plug "$@"', text)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/plug.py")))
+
+    def test_plug_needs_common(self):
+        r = run_install(self.tmp, "--stage", "plug")
+        self.assertNotEqual(r.returncode, 0)
+
     def test_unknown_component_fails(self):
         r = run_install(self.tmp, "--stage", "nosuchthing")
         self.assertNotEqual(r.returncode, 0)

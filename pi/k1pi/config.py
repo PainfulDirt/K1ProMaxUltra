@@ -5,6 +5,7 @@ pi/k1-pi.env.example documents every variable. An empty value means the
 default. Error messages name the variable but never contain its value.
 """
 import logging
+import os
 import sys
 from dataclasses import dataclass, fields
 from typing import Mapping
@@ -113,6 +114,42 @@ class Settings:
         return "Settings(" + ", ".join(parts) + ")"
 
     __str__ = __repr__
+
+
+ENV_FILE = "/etc/k1-pi/k1-pi.env"
+
+
+def load_env(path: str = ENV_FILE, environ: Mapping[str, str] = None) -> dict:
+    """The env file (systemd EnvironmentFile syntax: KEY=value, # comments,
+    optional quotes) overlaid by `environ` (os.environ by default).
+
+    For the CLIs (k1-plug, k1-silence), which systemd does not start. An
+    unreadable or missing file gives just `environ`; the file is never
+    printed, and a parse problem is skipped silently, without the line.
+    """
+    if environ is None:
+        environ = os.environ
+    result = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line[0] in "#;" or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            result[key] = value
+    result.update(environ)
+    return result
 
 
 def setup_logging(name: str) -> logging.Logger:

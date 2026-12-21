@@ -62,6 +62,21 @@ class TestNotifierConf(unittest.TestCase):
             self.assertIn("{event_message}", self.cp.get(section, "body"))
 
 
+class TestPowerConf(unittest.TestCase):
+    def test_power_conf(self):
+        cp = load("power.conf")
+        self.assertEqual(cp.sections(), ["power printer_plug"])
+        sec = cp["power printer_plug"]
+        self.assertEqual(sec.get("type"), "tasmota")
+        self.assertEqual(sec.get("address"), "{secrets.k1max_plug.address}")
+        self.assertIs(cp.getboolean("power printer_plug", "locked_while_printing"),
+                      True)
+        self.assertIs(cp.getboolean("power printer_plug", "off_when_shutdown"),
+                      False)
+        self.assertIs(cp.getboolean("power printer_plug",
+                                    "restart_klipper_when_powered"), False)
+
+
 class TestSecretScan(unittest.TestCase):
     def test_no_secret_literals_in_pi_tree(self):
         scanned = 0

@@ -11,6 +11,9 @@
 #   common  the k1pi package (/opt/k1-pi), the system user k1pi,
 #           /var/lib/k1-pi and /etc/k1-pi/k1-pi.env (created from
 #           pi/k1-pi.env.example only when missing; never printed)
+#   plug    /usr/local/bin/k1-plug (smart plug CLI; needs common). It reads
+#           /etc/k1-pi/k1-pi.env, so run it with sudo or as a member of the
+#           group k1pi
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -28,7 +31,7 @@ COMPONENTS=""
 
 usage() {
     echo "usage: sh pi/install.sh [--stage] <component>..." >&2
-    echo "components: common" >&2
+    echo "components: common plug" >&2
     exit 2
 }
 
@@ -51,7 +54,7 @@ sys() {
 
 known_component() {
     case "$1" in
-        common) return 0 ;;
+        common|plug) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -116,9 +119,34 @@ install_common() {
     sys chmod 0640 "$D$ENV_FILE"
 }
 
+# install_wrapper <name> <exec line>: /usr/local/bin/<name> runs a k1pi module
+install_wrapper() {
+    install -d -m 0755 "$D/usr/local/bin"
+    {
+        echo '#!/bin/sh'
+        echo "# $1: installed by pi/install.sh (K1 Max Pi services)"
+        echo "cd $OPT || exit 1"
+        echo "$2"
+    } > "$D/usr/local/bin/$1"
+    chmod 0755 "$D/usr/local/bin/$1"
+    log "installed /usr/local/bin/$1"
+}
+
+need_common() {
+    [ -f "$D$OPT/k1pi/__init__.py" ] ||
+        die "component $1 needs common: sh pi/install.sh common $1"
+}
+
+install_plug() {
+    need_common plug
+    # shellcheck disable=SC2016 # "$@" belongs to the wrapper
+    install_wrapper k1-plug 'exec python3 -m k1pi.plug "$@"'
+}
+
 for c in $COMPONENTS; do
     case "$c" in
         common) install_common ;;
+        plug) install_plug ;;
     esac
 done
 log "done:$COMPONENTS"
