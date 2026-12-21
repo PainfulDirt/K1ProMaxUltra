@@ -1,58 +1,275 @@
 #!/bin/sh
 # Recreate the K1 Max customisations that live outside printer_data.
 # Runs at boot from /etc/init.d/S54k1max (before Klipper) and after updates.
-#   k1max-boot.sh         links + cron
-#   k1max-boot.sh links   links only
-C=/usr/data/pellcorp-overrides/custom
+#   k1max-boot.sh [all]   links, pre-push hook, eth0, ssh, cron, background jobs
+#   k1max-boot.sh links   plugin links (and the pre-push hook) only
+#   k1max-boot.sh ssh     authorized_keys sync and the keys-only guard only
+#   k1max-boot.sh check   change nothing; print OK|FAIL lines, exit 1 on a FAIL
+# Logs to printer_data/logs/k1max_boot.log.
+# shellcheck source=custom/k1max-lib.sh
+. "$(dirname "$(readlink -f "$0")")/k1max-lib.sh"
 
-# Kalico loads the plugins (twist_touch, keep_out, lidar) from klippy/plugins;
-# a Kalico reinstall deletes the links, and Klipper will not start without them
-if [ -d /usr/data/klipper/klippy/plugins ]; then
-    for f in $C/*.py; do
-        ln -sf $f /usr/data/klipper/klippy/plugins/$(basename $f)
+# The Kalico plugins linked from $C into klippy/plugins. One line: ci/ parses
+# it. lidar_serial has no config section (lidar.py imports it) and
+# lidar_checks is imported by lidar.py. lidar-bridge.py and lidar-direct.py
+# are daemons started by lidar-start.sh and are never linked.
+PLUGINS="twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor probe_retry filament_store start_report bed_screws hotend_guard lidar_checks"
+
+log() {
+    echo "$1"
+    k1_log "$LOGS/k1max_boot.log" "$1"
+}
+
+listed() {
+    for _p in $PLUGINS; do
+        [ "$1" = "$_p.py" ] && return 0
     done
-    # klipper-phase-correction, where it is installed ([phase_correction] in tuning.cfg)
-    if [ -d /usr/data/phase-correction/phase_correction ]; then
-        ln -sfn /usr/data/phase-correction/phase_correction \
-            /usr/data/klipper/klippy/plugins/phase_correction
+    return 1
+}
+
+# 0 iff klipper-phase-correction is installed and Kalico has motion_queuing,
+# which it needs (O9); otherwise [phase_correction] would stop Klipper
+pc_on() {
+    [ -d "$DATA/phase-correction/phase_correction" ] &&
+        [ -f "$KLIPPER/klippy/extras/motion_queuing.py" ]
+}
+
+# the links in $PLUG that point into $C (their names, one per line)
+links_into_custom() {
+    for _l in "$PLUG"/*; do
+        [ -L "$_l" ] || continue
+        case "$(readlink "$_l")" in
+            "$C"/*) basename "$_l" ;;
+        esac
+    done
+}
+
+do_links() {
+    # Kalico loads the plugins from klippy/plugins; a Kalico reinstall deletes
+    # the links, and Klipper will not start without them
+    if [ -d "$PLUG" ]; then
+        for p in $PLUGINS; do
+            if [ -f "$C/$p.py" ]; then
+                ln -sf "$C/$p.py" "$PLUG/$p.py"
+            else
+                log "WARN plugin $p.py missing"
+            fi
+        done
+        # retired plugins and daemons (lidar-bridge.py, lidar-direct.py)
+        links_into_custom > "$RUN/k1max-boot.links.$$"
+        while IFS= read -r n; do
+            listed "$n" && continue
+            rm -f "$PLUG/$n" && log "removed stale plugin link $n"
+        done < "$RUN/k1max-boot.links.$$"
+        rm -f "$RUN/k1max-boot.links.$$"
+
+        # klipper-phase-correction: the plugin and the [phase_correction]
+        # include in /usr/data/k1max/, only where it can load (O9)
+        if pc_on; then
+            ln -sfn "$DATA/phase-correction/phase_correction" "$PLUG/phase_correction"
+            mkdir -p "$K1DIR"
+            ln -sfn "$C/phase_correction.cfg" "$K1DIR/phase_correction.cfg"
+            [ -f "$CONFIG/phase_correction/profile.json" ] ||
+                log "WARN phase correction has no profile: run PHASE_CORRECTION_CALIBRATE"
+        else
+            [ -L "$PLUG/phase_correction" ] && rm -f "$PLUG/phase_correction"
+            [ -L "$K1DIR/phase_correction.cfg" ] && rm -f "$K1DIR/phase_correction.cfg"
+            log "phase correction not installed: [phase_correction] left out"
+        fi
+    else
+        log "WARN no $PLUG: plugins not linked"
     fi
-fi
 
-# retire Pellcorp's time-based Bed_Warp_Stabilisation (Adaptive Glass Soak
-# measures instead): rename it so Fluidd hides it, and keep it off. Pellcorp
-# updates restore start_end.cfg, so this runs at every boot and after updates
-SE=/usr/data/printer_data/config/start_end.cfg
-if grep -q "output_pin Bed_Warp_Stabilisation" $SE 2> /dev/null; then
-    sed -i 's/output_pin Bed_Warp_Stabilisation/output_pin _Bed_Warp_Stabilisation/g' $SE
-fi
-sed -i '/^\[output_pin _Bed_Warp_Stabilisation\]/,/^\[/ s/^value: .*/value: 0/' $SE 2> /dev/null
+    # retire Pellcorp's time-based Bed_Warp_Stabilisation (Adaptive Glass Soak
+    # measures instead): rename it so Fluidd hides it, and keep it off.
+    # Pellcorp updates restore start_end.cfg, so this runs at every boot
+    SE=$CONFIG/start_end.cfg
+    if grep -q "output_pin Bed_Warp_Stabilisation" "$SE" 2> /dev/null; then
+        sed -i 's/output_pin Bed_Warp_Stabilisation/output_pin _Bed_Warp_Stabilisation/g' "$SE"
+    fi
+    [ -f "$SE" ] &&
+        sed -i '/^\[output_pin _Bed_Warp_Stabilisation\]/,/^\[/ s/^value: .*/value: 0/' "$SE"
 
-# the boot script itself, in case the root filesystem was reset
-if [ ! -f /etc/init.d/S54k1max ] || ! cmp -s $C/S54k1max /etc/init.d/S54k1max; then
-    cp $C/S54k1max /etc/init.d/S54k1max && chmod 755 /etc/init.d/S54k1max
-fi
+    # the boot script itself, in case the root filesystem was reset
+    if ! cmp -s "$C/S54k1max" "$R/etc/init.d/S54k1max"; then
+        mkdir -p "$R/etc/init.d"
+        cp "$C/S54k1max" "$R/etc/init.d/S54k1max" &&
+            chmod 755 "$R/etc/init.d/S54k1max" && log "installed /etc/init.d/S54k1max"
+    fi
+    return 0
+}
 
-[ "$1" = "links" ] && exit 0
+# the O4 secret scan before config-overrides.sh pushes to GitHub
+do_hook() {
+    [ -e "$REPO/.git" ] || return 0
+    sh "$C/prepush-scan.sh" --install-hook "$REPO" > /dev/null 2>&1 ||
+        log "WARN pre-push hook not installed in $REPO"
+    return 0
+}
 
-# update check 10 minutes after boot (check-updates.sh refuses while printing;
-# the K1 has no `timeout`); the 04:00 cron entry below stays
-( sleep 600; nice -n 19 $C/check-updates.sh ) > /dev/null 2>&1 &
+# PREFIX -> dotted netmask (24 -> 255.255.255.0)
+prefix_mask() {
+    _pm_n=$1 _pm_out=
+    for _pm_i in 1 2 3 4; do
+        if [ "$_pm_n" -ge 8 ]; then
+            _pm_o=255
+            _pm_n=$((_pm_n - 8))
+        else
+            _pm_o=$((256 - (1 << (8 - _pm_n))))   # 0 when _pm_n is 0
+            _pm_n=0
+        fi
+        _pm_out=$_pm_out${_pm_out:+.}$_pm_o
+    done
+    echo "$_pm_out"
+}
 
-# nightly update check: merge our job into root's crontab (other entries are
-# kept; an older version of our line is replaced); idempotent
-mkdir -p /etc/crontabs
-CT=/etc/crontabs/root
-touch $CT
-{ grep -v 'pellcorp-overrides/custom/check-updates.sh' $CT
-  grep -v '^#' $C/crontab | grep .; } > $CT.new
-if cmp -s $CT.new $CT; then
-    rm -f $CT.new
-else
-    mv $CT.new $CT
-    echo root >> /etc/crontabs/cron.update   # busybox crond: reload root's table
-fi
-pidof crond > /dev/null || crond -c /etc/crontabs
+# the printer side of the Ethernet link to the Pi (k1max-net.env). The
+# address is added to whatever eth0 already has; /etc/network/interfaces is
+# never edited.
+do_eth0() {
+    NET=$C/k1max-net.env
+    addr=$(k1_conf_get "$NET" ETH0_ADDR "")
+    prefix=$(k1_conf_get "$NET" ETH0_PREFIX "")
+    if [ -z "$addr" ] || [ -z "$prefix" ]; then
+        log "WARN eth0: no ETH0_ADDR/ETH0_PREFIX in $NET"
+        return 0
+    fi
+    if command -v ip > /dev/null 2>&1; then
+        if ! ip -4 addr show dev eth0 2> /dev/null | grep -qF "inet $addr/$prefix "; then
+            ip addr add "$addr/$prefix" dev eth0 && log "eth0: added $addr/$prefix"
+        fi
+        ip link set eth0 up
+    else
+        mask=$(prefix_mask "$prefix")
+        if ifconfig 2> /dev/null | grep -Eq "inet (addr:)?$addr "; then
+            return 0
+        fi
+        if ifconfig eth0 2> /dev/null | grep -q "inet "; then
+            ifconfig eth0:k1 "$addr" netmask "$mask" up && log "eth0:k1: added $addr"
+        else
+            ifconfig eth0 "$addr" netmask "$mask" up && log "eth0: added $addr"
+        fi
+    fi
+    return 0
+}
 
-# LiDAR: keep it powered and start the open driver (lidar-direct.py) for lidar.py
-$C/lidar-start.sh > /dev/null 2>&1 &
-exit 0
+# SSH key sync and keys-only (Task 7)
+do_ssh() {
+    return 0
+}
+
+# merge $C/crontab into root's crontab: every line of ours (any older version)
+# is dropped, foreign lines are kept; idempotent
+do_cron() {
+    mkdir -p "$R/etc/crontabs"
+    CT=$R/etc/crontabs/root
+    touch "$CT"
+    { grep -v '/usr/data/pellcorp-overrides/custom/' "$CT"
+      grep -v '^#' "$C/crontab" | grep .; } > "$CT.new"
+    if cmp -s "$CT.new" "$CT"; then
+        rm -f "$CT.new"
+    else
+        mv "$CT.new" "$CT"
+        echo root >> "$R/etc/crontabs/cron.update"   # busybox crond: reload root's table
+        log "crontab updated"
+    fi
+    pidof crond > /dev/null 2>&1 || crond -c "$R/etc/crontabs"
+    return 0
+}
+
+do_bg() {
+    # check-updates.sh --boot waits 10 minutes and for NTP itself
+    sh "$C/check-updates.sh" --boot > /dev/null 2>&1 &
+    # LiDAR: keep it powered and start the open driver for lidar.py
+    sh "$C/lidar-start.sh" > /dev/null 2>&1 &
+    return 0
+}
+
+# --- check: read only ---------------------------------------------------------
+
+do_check() {
+    FAILS=0
+    ok() { echo "OK $1"; }
+    bad() { echo "FAIL $1"; FAILS=1; }
+    if [ ! -d "$PLUG" ]; then
+        bad "no $PLUG"
+    else
+        missing=
+        n=0
+        for p in $PLUGINS; do
+            if [ ! -f "$C/$p.py" ]; then
+                echo "WARN plugin $p.py missing"
+                continue
+            fi
+            if [ -L "$PLUG/$p.py" ] && [ "$(readlink "$PLUG/$p.py")" = "$C/$p.py" ]; then
+                n=$((n + 1))
+            else
+                missing="$missing $p.py"
+            fi
+        done
+        if [ -n "$missing" ]; then
+            bad "plugin links missing:$missing"
+        else
+            ok "plugin links ($n)"
+        fi
+        stale=
+        for n in $(links_into_custom); do
+            listed "$n" || stale="$stale $n"
+        done
+        if [ -n "$stale" ]; then
+            bad "stale plugin links:$stale"
+        else
+            ok "no stale plugin links"
+        fi
+        if pc_on; then
+            if [ -L "$PLUG/phase_correction" ] && [ -L "$K1DIR/phase_correction.cfg" ]; then
+                ok "phase correction linked"
+            else
+                bad "phase correction installed but not linked"
+            fi
+        elif [ -L "$PLUG/phase_correction" ] || [ -L "$K1DIR/phase_correction.cfg" ]; then
+            bad "phase correction linked but not installed (or no motion_queuing)"
+        else
+            ok "phase correction not installed, not linked"
+        fi
+    fi
+    if cmp -s "$C/S54k1max" "$R/etc/init.d/S54k1max"; then
+        ok "/etc/init.d/S54k1max"
+    else
+        bad "/etc/init.d/S54k1max differs from $C/S54k1max"
+    fi
+    return "$FAILS"
+}
+
+main() {
+    k1_init
+    PLUG=$KLIPPER/klippy/plugins
+    mkdir -p "$RUN" 2> /dev/null
+    case "${1:-all}" in
+        all)
+            log "boot: all"
+            do_links
+            do_hook
+            do_eth0     # before lidar-start.sh (do_bg)
+            do_ssh
+            do_cron
+            do_bg
+            ;;
+        links)
+            do_links
+            do_hook
+            ;;
+        ssh) do_ssh ;;
+        check)
+            do_check
+            exit $?
+            ;;
+        *)
+            echo "usage: k1max-boot.sh [all|links|check|ssh]" >&2
+            exit 2
+            ;;
+    esac
+    exit 0
+}
+
+[ -n "${K1MAX_SOURCE_ONLY:-}" ] || main "$@"
