@@ -8,7 +8,9 @@
 # trsync "Communication timeout during homing" (a probe move whose trigger
 # message got lost), it stows the pin, lifts, waits, goes back to where the
 # probe started and tries again. Every other error stops as before. Retries
-# are counted in variables.cfg (probe_glitches / probe_comm_timeouts).
+# are counted in variables.cfg (probe_glitches / probe_comm_timeouts); a
+# counter that is not a number starts over, and a failing save is only logged
+# (the retry goes on).
 # Before every attempt (first try and retries) the move queue is drained
 # (M400) and the printer waits 100 ms (G4 P100) so the probe starts settled.
 #
@@ -20,6 +22,7 @@
 # Lives in pellcorp-overrides/custom and is symlinked into klippy/plugins.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
 
 RETRIED = {"triggered prior to movement": "probe_glitches",
            "Communication timeout during homing": "probe_comm_timeouts"}
@@ -45,13 +48,23 @@ class ProbeRetry:
                  " during homing' (RETRIES=)")
 
     def _count(self, var):
+        """Add one to the counter ``var`` in variables.cfg; returns the new
+        count (None without [save_variables]). Never raises: a counter that
+        is not a number starts over at 0, a failing save is logged."""
         sv = self.printer.lookup_object("save_variables", None)
         if sv is None:
             return None
-        n = int((getattr(sv, "allVariables", None) or {}).get(
-            var, 0)) + 1
-        self.gcode.run_script_from_command(
-            "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (var, n))
+        try:
+            n = int(float((getattr(sv, "allVariables", None) or {}).get(
+                var, 0)))
+        except (TypeError, ValueError, OverflowError):
+            n = 0
+        n += 1
+        try:
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (var, n))
+        except Exception:
+            logging.exception("probe_retry: saving %s failed", var)
         return n
 
     def cmd_PROBE_RETRY(self, gcmd):
