@@ -7,7 +7,9 @@
 #   5. restore the Kalico plugin link, check the setup, then restart Klipper
 #      (not when a print started meanwhile) and check it comes back
 #   6. installer failed, setup check failed, or Klipper was ready before and
-#      is not now (and no MCU power cycle is pending): roll back to the snapshot
+#      is not now (and no MCU power cycle is pending): roll back to the snapshot.
+#      Never while a print runs, is paused or may run (state unknown): then
+#      Klipper is left running and the report names the --rollback to run
 # Usage: update.sh [--bg] [--dry-run] pellcorp|kalico
 #        update.sh --snapshot-only         take a snapshot only
 #        update.sh --rollback DIR          roll back to the snapshot DIR by hand
@@ -141,10 +143,30 @@ rollback_needed() {
     fi
 }
 
+# 0 when Klipper may be stopped: no print is running or paused. An unknown
+# print state counts as a print, unless Klipper itself is in error, shutdown
+# or startup (it cannot print then). Sets rb_st to the print state.
+stop_safe() {
+    rb_st=$(k1_print_state)
+    case "$rb_st" in
+        standby|complete|cancelled|error) return 0 ;;
+        printing|paused) return 1 ;;
+    esac
+    case "$(k1_klippy_state)" in
+        error*|shutdown*|startup*) return 0 ;;
+    esac
+    return 1
+}
+
 # rollback DIR: back to the snapshot DIR without re-running the installer.
 # Sets ok and s (wait_ready) and rb_sha (short sha of what was updated).
+# Returns 1 and changes nothing when a print may be running (stop_safe).
 rollback() {
     d=$1
+    if ! stop_safe; then
+        echo "--- not rolling back to $d: printer $rb_st, Klipper left running"
+        return 1
+    fi
     rb_what=$(k1_conf_get "$d/info" what "")
     pc_head=$(k1_conf_get "$d/info" pellcorp_head "")
     kl_head=$(k1_conf_get "$d/info" klipper_head "")
@@ -187,9 +209,14 @@ rollback() {
     fi
 }
 
-# the update failed: roll back to the snapshot, report, exit 1
+# the update failed: roll back to the snapshot (not while a print may run:
+# then only report the pending rollback), report, exit 1
 failed() {
-    rollback "$snap"
+    if ! rollback "$snap"; then
+        report "Update of $what FAILED ($1): printer $rb_st, Klipper left running and NOT rolled back. After the print run: update.sh --rollback $snap"
+        k1_unlock ops
+        exit 1
+    fi
     if [ "$ok" = "yes" ]; then
         report "Update of $what FAILED ($1): rolled back to $rb_sha, Klipper ready. System services changed by the installer were not rolled back"
     else
@@ -285,7 +312,10 @@ main() {
                 exit 1
             fi
             [ "$dry" = "yes" ] && { echo "dry-run: would roll back to $rbdir"; exit 0; }
-            rollback "$rbdir"
+            if ! rollback "$rbdir"; then
+                report "Rollback refused: printer $rb_st, Klipper left running"
+                exit 1
+            fi
             if [ "$ok" = "yes" ]; then
                 report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back"
                 exit 0

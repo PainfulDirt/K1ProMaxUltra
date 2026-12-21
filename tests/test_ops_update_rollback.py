@@ -194,6 +194,49 @@ class TestAutomaticRollback(RollbackTest):
         self.assertIn("rolled back to %s" % old[:7], self.u.said())
 
 
+class TestRollbackDuringPrint(RollbackTest):
+    """Review finding 4: no rollback path stops Klipper while a print may be
+    running; the rollback is left for a manual --rollback."""
+
+    def assert_pending(self, res, state, why):
+        self.assertEqual(res.returncode, 1, self.out())
+        self.assertEqual(self.fr.calls("S55"), [])
+        said = self.u.said()
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.assertIn("Update of pellcorp FAILED (%s): printer %s, Klipper "
+                      "left running and NOT rolled back" % (why, state), said)
+        self.assertIn("update.sh --rollback %s" % snap, said)
+        self.assertFalse(self.fr.exists("/tmp/k1max-ops.lock"))
+
+    def test_failed_installer_while_printing(self):
+        self.extra(PELLCORP_EXTRA)
+        res = self.u.run(["pellcorp"], FAKE_RC=2, FAKE_PRINT_STATE="printing")
+        self.assert_pending(res, "printing", "installer exit code 2")
+        # nothing was rolled back: the installer's change is still there
+        self.assertEqual(self.fr.read(CFG), "[broken]\n")
+
+    def test_failed_check_while_paused(self):
+        res = self.u.run(["pellcorp"], FAKE_CHECK_RC=1,
+                         FAKE_PRINT_STATE="paused")
+        self.assert_pending(res, "paused", "pre-restart check failed")
+
+    def test_failed_installer_state_unknown(self):
+        # Moonraker gives no print state but Klipper is ready: it may print
+        res = self.u.run(["pellcorp"], FAKE_RC=2, FAKE_PRINT_STATE="down")
+        self.assert_pending(res, "unknown", "installer exit code 2")
+
+    def test_rollback_when_klipper_down_after_restart(self):
+        # print state unreadable because our restart left Klipper in error:
+        # it cannot print, so the rollback goes ahead
+        old = self.head("pellcorp")
+        self.fr.write("/fake/klippy_state_after_1", "error | x")
+        self.fr.write("/fake/klippy_state_after_2", "ready")
+        res = self.u.run(["pellcorp"], FAKE_PRINT_STATE="down")
+        self.assertEqual(res.returncode, 1, self.out())
+        self.assertEqual(self.fr.calls("S55"), ["restart", "stop", "start"])
+        self.assertEqual(self.head("pellcorp"), old)
+
+
 class TestManualRollback(RollbackTest):
     def test_manual_rollback(self):
         pc_old, kl_old = self.head("pellcorp"), self.head("klipper")
