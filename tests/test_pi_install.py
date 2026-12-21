@@ -67,6 +67,20 @@ class TestInstallStage(unittest.TestCase):
         self.assertTrue(os.path.isfile(
             os.path.join(self.tmp, "opt/k1-pi/k1pi/plug.py")))
 
+    def test_stage_watch(self):
+        r = run_install(self.tmp, "--stage", "common", "watch")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.tmp, "etc/systemd/system/k1-watch.service")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/watch.py")))
+        wrapper = os.path.join(self.tmp, "usr/local/bin/k1-silence")
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        with open(wrapper) as f:
+            text = f.read()
+        self.assertIn("cd /opt/k1-pi", text)
+        self.assertIn('exec python3 -m k1pi.watch --silence "$1"', text)
+
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
         self.assertNotEqual(r.returncode, 0)

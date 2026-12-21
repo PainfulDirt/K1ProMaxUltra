@@ -14,6 +14,8 @@
 #   plug    /usr/local/bin/k1-plug (smart plug CLI; needs common). It reads
 #           /etc/k1-pi/k1-pi.env, so run it with sudo or as a member of the
 #           group k1pi
+#   watch   the k1-watch service (watchdog, part ready, auto-off; needs
+#           common) and /usr/local/bin/k1-silence (sudo k1-silence 2h|30m|0)
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -31,7 +33,7 @@ COMPONENTS=""
 
 usage() {
     echo "usage: sh pi/install.sh [--stage] <component>..." >&2
-    echo "components: common plug" >&2
+    echo "components: common plug watch" >&2
     exit 2
 }
 
@@ -54,7 +56,7 @@ sys() {
 
 known_component() {
     case "$1" in
-        common|plug) return 0 ;;
+        common|plug|watch) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -143,10 +145,29 @@ install_plug() {
     install_wrapper k1-plug 'exec python3 -m k1pi.plug "$@"'
 }
 
+# install_unit <name>: pi/systemd/<name>.service, enabled and (re)started
+install_unit() {
+    install -d -m 0755 "$D/etc/systemd/system"
+    install -m 0644 "$HERE/systemd/$1.service" "$D/etc/systemd/system/"
+    log "installed /etc/systemd/system/$1.service"
+    sys systemctl daemon-reload
+    sys systemctl enable --now "$1"
+    # a reinstall brings new code: restart when it was already running
+    sys systemctl restart "$1"
+}
+
+install_watch() {
+    need_common watch
+    # shellcheck disable=SC2016 # "$1" belongs to the wrapper
+    install_wrapper k1-silence 'exec python3 -m k1pi.watch --silence "$1"'
+    install_unit k1-watch
+}
+
 for c in $COMPONENTS; do
     case "$c" in
         common) install_common ;;
         plug) install_plug ;;
+        watch) install_watch ;;
     esac
 done
 log "done:$COMPONENTS"
