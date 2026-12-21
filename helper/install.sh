@@ -7,8 +7,10 @@ set -e
 R=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p /opt/k1-lidar /var/lib/k1-lidar
 # the service, the camera/PA/flow modules it imports and the shared analysis
-cp "$R/custom/lidar.py" "$R"/helper/lidar_*.py /opt/k1-lidar/
-for m in lidar.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py; do
+# (lidar.py imports lidar_checks.py)
+cp "$R/custom/lidar.py" "$R/custom/lidar_checks.py" "$R"/helper/lidar_*.py \
+    /opt/k1-lidar/
+for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py; do
     [ -f "/opt/k1-lidar/$m" ] || { echo "missing /opt/k1-lidar/$m"; exit 1; }
 done
 ls /opt/k1-lidar
