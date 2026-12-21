@@ -1,0 +1,111 @@
+"""Tests of pi/install.sh in --stage mode (copies under $DESTDIR only) and of
+pi/k1-pi.env.example.
+
+Run from the repo root:
+    python3 -I -m unittest discover -s tests -t . -p 'test_pi_install.py' -v
+"""
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+
+from tests.pi_util import PI_DIR, REPO
+
+INSTALL = os.path.join(PI_DIR, "install.sh")
+ENV_EXAMPLE = os.path.join(PI_DIR, "k1-pi.env.example")
+
+
+def run_install(destdir, *args):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    if destdir is not None:
+        env["DESTDIR"] = destdir
+    return subprocess.run(["sh", INSTALL] + list(args), cwd=REPO, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True, timeout=60)
+
+
+class TestInstallStage(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_stage_common(self):
+        r = run_install(self.tmp, "--stage", "common")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/notify.py")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/__init__.py")))
+        env = os.path.join(self.tmp, "etc/k1-pi/k1-pi.env")
+        self.assertTrue(os.path.isfile(env))
+        self.assertEqual(os.stat(env).st_mode & 0o777, 0o640)
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "var/lib/k1-pi")))
+
+    def test_stage_keeps_existing_env(self):
+        self.assertEqual(run_install(self.tmp, "--stage", "common").returncode, 0)
+        env = os.path.join(self.tmp, "etc/k1-pi/k1-pi.env")
+        with open(env, "w") as f:
+            f.write("X=1\n")
+        r = run_install(self.tmp, "--stage", "common")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        with open(env) as f:
+            self.assertEqual(f.read(), "X=1\n")
+
+    def test_unknown_component_fails(self):
+        r = run_install(self.tmp, "--stage", "nosuchthing")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_no_component_fails(self):
+        self.assertNotEqual(run_install(self.tmp, "--stage").returncode, 0)
+
+    def test_stage_needs_destdir(self):
+        self.assertNotEqual(run_install(None, "--stage", "common").returncode, 0)
+
+
+class TestEnvExample(unittest.TestCase):
+    def lines(self):
+        with open(ENV_EXAMPLE) as f:
+            return f.read().splitlines()
+
+    def test_env_example_has_no_values_for_secrets(self):
+        checked = 0
+        for line in self.lines():
+            m = re.match(r"^\s*(K1PI_[A-Z0-9_]+)=(.*)$", line)
+            if not m:
+                continue
+            name, value = m.group(1), m.group(2).strip()
+            secret = ("TOKEN" in name or "API_KEY" in name
+                      or (name.endswith("_URL")
+                          and ("NTFY" in name or "TELEGRAM" in name)))
+            if secret:
+                checked += 1
+                self.assertEqual(value, "", name)
+        self.assertGreaterEqual(checked, 4)
+
+    def test_env_example_lists_settings(self):
+        text = "\n".join(self.lines())
+        for name in ("K1PI_PRINTER_URL", "K1PI_PRINTER_FALLBACK_URL",
+                     "K1PI_MOONRAKER_API_KEY", "K1PI_SNAPSHOT_URL",
+                     "K1PI_STATE_DIR", "K1PI_NOTIFY", "K1PI_NTFY_URL",
+                     "K1PI_NTFY_TOKEN", "K1PI_TELEGRAM_TOKEN",
+                     "K1PI_TELEGRAM_CHAT"):
+            self.assertRegex(text, r"(?m)^#?\s*%s=" % name)
+
+    def test_env_example_parses_as_settings(self):
+        from k1pi import config
+        env = {}
+        for line in self.lines():
+            m = re.match(r"^(K1PI_[A-Z0-9_]+)=(.*)$", line)
+            if m:
+                env[m.group(1)] = m.group(2)
+        s = config.Settings.from_env(env)
+        self.assertEqual(s.notify, "none")
+
+
+if __name__ == "__main__":
+    unittest.main()
