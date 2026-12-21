@@ -172,6 +172,20 @@ class TestRules(PrepushTest):
         self.assertEqual(res.returncode, 1)
         self.assertIn("forbidden-file pi/.env", res.stdout)
 
+    def test_dropbear_key_file_blocked(self):
+        # review finding 7: dropbearkey output is binary, no PEM header
+        self.commit("custom/k1max_github_ecdsa", "\x00\x00\x00\x13ecdsa\x01",
+                    force=True)
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("forbidden-file custom/k1max_github_ecdsa", res.stdout)
+
+    def test_dropbear_pub_key_file_allowed(self):
+        self.commit("custom/k1max_pi_ecdsa.pub",
+                    "ecdsa-sha2-nistp256 AAAAE2VjZHNh x@y\n")
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 0, res.stdout)
+
     def test_pub_key_file_allowed(self):
         self.commit("id_ecdsa.pub", "ecdsa-sha2-nistp256 AAAAE2VjZHNh x@y\n")
         res = self.scan_new()

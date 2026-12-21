@@ -43,6 +43,8 @@ forbidden_name() {
         id_rsa*.pub|id_ecdsa*.pub|id_ed25519*.pub) return 1 ;;
         moonraker.secrets|*.secrets|*.pem|*.key|*.p12) return 0 ;;
         id_rsa*|id_ecdsa*|id_ed25519*|wpa_supplicant*) return 0 ;;
+        # dropbearkey output (binary, no PEM header): k1max_github_ecdsa ...
+        *_ecdsa|*_rsa|*_ed25519|*_dss) return 0 ;;
         .env|.env.*|*.token) return 0 ;;
     esac
     return 1
