@@ -2,15 +2,21 @@
 # Update Pellcorp or Kalico, keeping this printer's customisations:
 #   1. refuse while printing, or while another update or check runs
 #   2. CONFIG_OVERRIDES: save your changes (and push them to GitHub)
-#   3. update
-#   4. restore the Kalico plugin link, check the setup, then restart Klipper
+#   3. snapshot: Pellcorp/Kalico heads, the config folder, klippy (with c_helper.so)
+#   4. update
+#   5. restore the Kalico plugin link, check the setup, then restart Klipper
 #      (not when a print started meanwhile) and check it comes back
+#   6. installer failed, setup check failed, or Klipper was ready before and
+#      is not now (and no MCU power cycle is pending): roll back to the snapshot
 # Usage: update.sh [--bg] [--dry-run] pellcorp|kalico
+#        update.sh --snapshot-only         take a snapshot only
+#        update.sh --rollback DIR          roll back to the snapshot DIR by hand
+# Snapshots: /usr/data/backups/k1max-update-*, the last 2 are kept.
 # shellcheck source=custom/k1max-lib.sh
 . "$(dirname "$(readlink -f "$0")")/k1max-lib.sh"
 
 usage() {
-    echo "usage: update.sh [--bg] [--dry-run] pellcorp|kalico"
+    echo "usage: update.sh [--bg] [--dry-run] pellcorp|kalico | --snapshot-only | --rollback DIR"
     exit 1
 }
 
@@ -57,10 +63,138 @@ wait_ready() {
     echo "klipper: $s"
 }
 
-# the update failed before Klipper was restarted: it is not restarted on top
-# of a half-done install
+# tar_list DIR TARBALL LIST: pack the paths in LIST (relative to DIR). The
+# names are passed as arguments: BusyBox tar may lack -T.
+tar_list() {
+    _td=$1 _tf=$2 _tl=$3
+    set --
+    while IFS= read -r _f; do
+        set -- "$@" "$_f"
+    done < "$_tl"
+    [ $# -gt 0 ] || return 0
+    tar -czf "$_tf" -C "$_td" "$@"
+}
+
+# snapshot_take WHAT: prints the snapshot DIR; 1 when refused or failed
+snapshot_take() {
+    min=${K1MAX_MIN_FREE_MB_UPDATE:-300}
+    free=$(k1_free_mb "$DATA")
+    if ! [ "${free:-0}" -ge "$min" ] 2> /dev/null; then
+        report "Update refused: less than $min MB free on /usr/data" >&2
+        return 1
+    fi
+    mkdir -p "$BACKUPS" || return 1
+    stamp=$(date +%Y%m%d-%H%M%S)
+    dir=$BACKUPS/k1max-update-$stamp
+    n=1
+    while [ -e "$dir" ]; do
+        n=$((n + 1))
+        dir=$BACKUPS/k1max-update-$stamp-$n
+    done
+    if ! (
+        umask 077
+        mkdir "$dir" && chmod 700 "$dir" || exit 1
+        {
+            echo "what=$1"
+            echo "pellcorp_head=$(git -C "$PELLCORP" rev-parse HEAD 2> /dev/null)"
+            echo "klipper_head=$(git -C "$KLIPPER" rev-parse HEAD 2> /dev/null)"
+            echo "klipper_branch=$(git -C "$KLIPPER" rev-parse --abbrev-ref HEAD 2> /dev/null)"
+            echo "pre_ready=$pre_ready"
+        } > "$dir/info" || exit 1
+        if [ -f "$DATA/pellcorp.done" ]; then
+            cp "$DATA/pellcorp.done" "$dir/" || exit 1
+        fi
+        # the config folder: files under 5 MB (and links), no images, no G-code
+        if [ -d "$CONFIG" ]; then
+            ( cd "$CONFIG" && find . -path ./images -prune -o \
+                \( -type f -size -5242880c ! -name '*.gcode' -o -type l \) -print ) > "$dir/.list" &&
+                tar_list "$CONFIG" "$dir/config.tar.gz" "$dir/.list" || exit 1
+        fi
+        # klippy without *.pyc, so c_helper.so (built by the installer) is in it
+        if [ -d "$KLIPPER/klippy" ]; then
+            ( cd "$KLIPPER" && find klippy -name __pycache__ -prune -o \
+                \( ! -type d ! -name '*.pyc' \) -print ) > "$dir/.list" &&
+                tar_list "$KLIPPER" "$dir/klippy.tar.gz" "$dir/.list" || exit 1
+        fi
+        rm -f "$dir/.list"
+    ); then
+        rm -rf "$dir"
+        report "Update refused: the snapshot failed, see k1max_update.log" >&2
+        return 1
+    fi
+    k1_keep_last 2 0 "$BACKUPS/k1max-update-" >&2
+    echo "$dir"
+}
+
+# rollback_needed RC READY PRE_READY FW_HINT: yes or no
+rollback_needed() {
+    if [ "$1" != "0" ]; then
+        echo yes
+    elif [ "$2" = "yes" ]; then
+        echo no        # Klipper is ready
+    elif [ "$4" = "yes" ]; then
+        echo no        # not ready only because the MCUs wait for a power cycle
+    elif [ "$3" = "no" ]; then
+        echo no        # it was not ready before the update either
+    else
+        echo yes
+    fi
+}
+
+# rollback DIR: back to the snapshot DIR without re-running the installer.
+# Sets ok and s (wait_ready) and rb_sha (short sha of what was updated).
+rollback() {
+    d=$1
+    rb_what=$(k1_conf_get "$d/info" what "")
+    pc_head=$(k1_conf_get "$d/info" pellcorp_head "")
+    kl_head=$(k1_conf_get "$d/info" klipper_head "")
+    kl_br=$(k1_conf_get "$d/info" klipper_branch "")
+    echo "--- rolling back to $d"
+    "$S55" stop
+    if [ -n "$pc_head" ]; then
+        git -C "$PELLCORP" reset -q --hard "$pc_head" || echo "rollback: Pellcorp reset failed"
+    fi
+    if [ -f "$d/pellcorp.done" ]; then
+        cp "$d/pellcorp.done" "$DATA/pellcorp.done" || echo "rollback: pellcorp.done not restored"
+    fi
+    # Kalico only when it moved: a reset would drop local changes outside klippy/
+    if [ -n "$kl_head" ]; then
+        cur=$(git -C "$KLIPPER" rev-parse HEAD 2> /dev/null)
+        cur_br=$(git -C "$KLIPPER" rev-parse --abbrev-ref HEAD 2> /dev/null)
+        if [ "$cur" != "$kl_head" ] || [ "$cur_br" != "$kl_br" ]; then
+            if [ -n "$kl_br" ] && [ "$kl_br" != "HEAD" ]; then
+                { git -C "$KLIPPER" checkout -q -f "$kl_br" &&
+                    git -C "$KLIPPER" reset -q --hard "$kl_head"; } || echo "rollback: Kalico reset failed"
+            else
+                git -C "$KLIPPER" checkout -q -f --detach "$kl_head" || echo "rollback: Kalico checkout failed"
+            fi
+        fi
+    fi
+    if [ -f "$d/config.tar.gz" ]; then
+        tar -xzf "$d/config.tar.gz" -C "$CONFIG" || echo "rollback: config folder not fully restored"
+    fi
+    if [ -f "$d/klippy.tar.gz" ]; then
+        tar -xzf "$d/klippy.tar.gz" -C "$KLIPPER" || echo "rollback: klippy not fully restored"
+    fi
+    sh "$C/k1max-boot.sh" links
+    "$S55" start
+    wait_ready
+    echo "rolled_back=$(date '+%Y-%m-%d %H:%M:%S') klipper=$s" >> "$d/info"
+    if [ "$rb_what" = "kalico" ]; then
+        rb_sha=$(echo "$kl_head" | cut -c1-7)
+    else
+        rb_sha=$(echo "$pc_head" | cut -c1-7)
+    fi
+}
+
+# the update failed: roll back to the snapshot, report, exit 1
 failed() {
-    report "Update of $what FAILED: $1, Klipper not restarted - see k1max_update.log"
+    rollback "$snap"
+    if [ "$ok" = "yes" ]; then
+        report "Update of $what FAILED ($1): rolled back to $rb_sha, Klipper ready. System services changed by the installer were not rolled back"
+    else
+        report "Update of $what FAILED ($1): rollback did not bring Klipper back: $s - see k1max_update.log"
+    fi
     k1_unlock ops
     exit 1
 }
@@ -72,17 +206,21 @@ main() {
     CHECK_UPDATES=${K1MAX_CHECK_UPDATES:-$C/check-updates.sh}
     bg=no
     dry=no
+    mode=update
     what=
+    rbdir=
     while [ $# -gt 0 ]; do
         case "$1" in
             --bg) bg=yes ;;
             --dry-run) dry=yes ;;
+            --snapshot-only) mode=snapshot; what=manual ;;
+            --rollback) mode=rollback; rbdir=${2:-}; [ -n "$rbdir" ] || usage; shift ;;
             pellcorp|kalico) what=$1 ;;
             *) usage ;;
         esac
         shift
     done
-    [ -n "$what" ] || usage
+    [ -n "$what" ] || [ "$mode" = "rollback" ] || usage
 
     if [ "$bg" = "yes" ]; then
         # detach: Klipper restarts during the update and would kill us
@@ -91,19 +229,25 @@ main() {
             k1_say "Update refused: another update or check is running"
             exit 1
         fi
+        case "$mode" in
+            update) set -- "$what" ;;
+            snapshot) set -- --snapshot-only ;;
+            rollback) set -- --rollback "$rbdir" ;;
+        esac
         if [ "$dry" = "yes" ]; then
-            setsid sh "$0" --dry-run "$what" < /dev/null >> "$LOG" 2>&1 &
+            mkdir -p "$LOGS"
+            setsid sh "$0" --dry-run "$@" < /dev/null >> "$LOG" 2>&1 &
         else
-            setsid sh "$0" "$what" < /dev/null > /dev/null 2>&1 &
+            setsid sh "$0" "$@" < /dev/null > /dev/null 2>&1 &
         fi
-        echo "Update of $what started, log: logs/k1max_update.log"
+        echo "Update of ${what:-rollback} started, log: logs/k1max_update.log"
         exit 0
     fi
 
     mkdir -p "$LOGS"
     [ "$dry" = "yes" ] || exec >> "$LOG" 2>&1
     echo
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S') update $what"
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S') $mode ${what:-$rbdir}"
 
     # 1. one update or check at a time
     if ! k1_lock ops; then
@@ -127,7 +271,29 @@ main() {
         ready*) pre_ready=yes ;;
         *) pre_ready=no ;;
     esac
-    echo "klipper ready before the update: $pre_ready"
+    echo "klipper ready before: $pre_ready"
+
+    case "$mode" in
+        snapshot)
+            snap=$(snapshot_take manual) || exit 1
+            report "Snapshot saved: $snap"
+            exit 0
+            ;;
+        rollback)
+            if [ ! -f "$rbdir/info" ]; then
+                report "Rollback refused: no snapshot in $rbdir"
+                exit 1
+            fi
+            [ "$dry" = "yes" ] && { echo "dry-run: would roll back to $rbdir"; exit 0; }
+            rollback "$rbdir"
+            if [ "$ok" = "yes" ]; then
+                report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back"
+                exit 0
+            fi
+            report "Rolled back to $rb_sha ($rbdir), but the rollback did not bring Klipper back: $s - see k1max_update.log"
+            exit 1
+            ;;
+    esac
 
     # 4. Kalico: the installer needs the branch, "HEAD" is not one (O5)
     kl_branch=
@@ -141,6 +307,7 @@ main() {
 
     if [ "$dry" = "yes" ]; then
         echo "dry-run: would run $PELLCORP/tools/config-overrides.sh"
+        echo "dry-run: would run snapshot into $BACKUPS/k1max-update-<date>"
         if [ "$what" = "pellcorp" ]; then
             echo "dry-run: would run git -C $PELLCORP pull --ff-only"
             echo "dry-run: would run cd $PELLCORP && sh ./installer.sh --update"
@@ -158,6 +325,11 @@ main() {
     echo "--- saving overrides"
     "$PELLCORP/tools/config-overrides.sh" || { echo "config overrides failed, not updating"; k1_say "Update aborted: saving your changes failed, see k1max_update.log"; exit 1; }
 
+    # 6. snapshot for the rollback (FG16)
+    echo "--- snapshot"
+    snap=$(snapshot_take "$what") || exit 1
+    echo "snapshot: $snap"
+
     # 7. update
     if [ "$what" = "pellcorp" ]; then
         git -C "$PELLCORP" pull --ff-only || { k1_say "Update aborted: git pull failed"; exit 1; }
@@ -168,7 +340,7 @@ main() {
     # 8. the plugin links (a Kalico reinstall deletes them)
     sh "$C/k1max-boot.sh" links
 
-    # 9. installer failed
+    # 9. installer failed: roll back
     [ "$rc" = "0" ] || failed "installer exit code $rc"
 
     # 10. would Klipper start at all?
@@ -187,6 +359,11 @@ main() {
     echo "--- restarting Klipper"
     "$S55" restart
     wait_ready
+
+    # 13. Klipper was ready before and is not now
+    if [ "$(rollback_needed 0 "$ok" "$pre_ready" "$fw_hint")" = "yes" ]; then
+        failed "Klipper not ready after the update: $s"
+    fi
 
     # 14. release the lock: check-updates takes it itself
     k1_unlock ops

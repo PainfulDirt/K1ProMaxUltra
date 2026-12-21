@@ -307,10 +307,12 @@ def run_sh(script, args=(), env=None, stdin=None, timeout=60, cwd=None):
                           timeout=timeout, cwd=cwd)
 
 
-def sh_snippet(fr, code, env=None, timeout=60, stdin=None):
+def sh_snippet(fr, code, env=None, timeout=60, stdin=None, in_custom=False):
     """Source the fake custom dir's k1max-lib.sh with K1MAX_SOURCE_ONLY=1,
-    call k1_init, then run code."""
-    fd, path = tempfile.mkstemp(prefix="snippet-", suffix=".sh", dir=fr.tmp)
+    call k1_init, then run code. in_custom: put the snippet into the custom
+    dir, so a script sourced by it finds k1max-lib.sh next to $0."""
+    fd, path = tempfile.mkstemp(prefix="snippet-", suffix=".sh",
+                                dir=fr.custom_dir if in_custom else fr.tmp)
     with os.fdopen(fd, "w") as f:
         f.write('K1MAX_SOURCE_ONLY=1\n. "%s"\nk1_init\n%s\n'
                 % (fr.custom("k1max-lib.sh"), code))
