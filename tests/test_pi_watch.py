@@ -21,7 +21,9 @@ DEFAULTS = dict(reachable=True, via_fallback=False, klippy_state="ready",
                 state_message="", print_state="standby", filename="",
                 current_layer=0, filament_used=0.0, bed_temp=25.0,
                 extruder_temp=25.0, idle_state="Idle", filament_key="",
-                plug_on=None)
+                plug_on=None, extruder_target=0.0, bed_target=0.0,
+                other_target=0.0, save_config_pending=False,
+                calib_pending=False)
 
 
 def snap(**kw):
@@ -32,7 +34,8 @@ def snap(**kw):
 
 def printing(**kw):
     d = dict(print_state="printing", filename="cube.gcode", current_layer=3,
-             bed_temp=60.0, extruder_temp=220.0, idle_state="Printing")
+             bed_temp=60.0, extruder_temp=220.0, idle_state="Printing",
+             extruder_target=220.0, bed_target=60.0)
     d.update(kw)
     return snap(**d)
 
@@ -328,9 +331,16 @@ class TestAutoOff(WatchCase):
         return self.step(100, snap(print_state=state, extruder_temp=200,
                                    bed_temp=60, idle_state="Ready"))
 
-    def cool(self, t, extruder=45.0, bed=35.0, idle="Ready", state="complete"):
+    def cool(self, t, extruder=45.0, bed=35.0, idle="Idle", state="complete",
+             **kw):
         return self.step(100 + t, snap(print_state=state, extruder_temp=extruder,
-                                       bed_temp=bed, idle_state=idle))
+                                       bed_temp=bed, idle_state=idle, **kw))
+
+    def fire(self, t, **kw):
+        """Two consecutive safe snapshots: the second one powers off."""
+        first = self.cool(t, **kw)
+        self.assertNotIn("power_off", kinds(first))
+        return self.cool(t + 10, **kw)
 
     def test_auto_off_disabled_by_default(self):
         self.make()
@@ -345,7 +355,7 @@ class TestAutoOff(WatchCase):
         self.assertEqual(kinds(self.cool(600, extruder=55, bed=36)), [])
         self.assertEqual(kinds(self.cool(600, bed=36)), [])
         self.assertEqual(kinds(self.cool(600, idle="Printing", bed=36)), [])
-        acts = self.cool(600)
+        acts = self.fire(600)
         self.assertEqual(kinds(acts), ["power_off", "notify"])
         self.assertEqual(acts[1].level, "info")
         # one message: the power-off carries the part-ready text
@@ -354,12 +364,90 @@ class TestAutoOff(WatchCase):
                          "Part ready to remove: cube.gcode (bed 35 °C)")
         self.assertEqual(kinds(self.cool(700)), [])
 
+    def test_auto_off_needs_two_safe_snapshots_in_a_row(self):
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        self.assertNotIn("power_off", kinds(self.cool(600)))
+        self.assertNotIn("power_off", kinds(self.cool(610, idle="Ready")))
+        self.assertNotIn("power_off", kinds(self.cool(620)))
+        self.assertEqual(kinds(self.cool(630)), ["power_off", "notify"])
+
+    def test_auto_off_needs_idle_timeout_idle(self):
+        # Ready: Klipper is not idle yet (a G-code command may be running)
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for t in range(600, 3000, 10):
+            self.assertNotIn("power_off", kinds(self.cool(t, idle="Ready")), t)
+        self.assertEqual(kinds(self.fire(3000)), ["power_off", "notify"])
+
+    def test_auto_off_hotend_must_be_below_50(self):
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for t in (600, 610, 620):
+            self.assertNotIn("power_off", kinds(self.cool(t, extruder=50.0)), t)
+        self.assertEqual(kinds(self.fire(700, extruder=49.9)),
+                         ["power_off", "notify"])
+
+    def test_auto_off_held_while_save_config_pending(self):
+        # I1: the post-print calibration save (backup, SAVE_CONFIG) must
+        # never lose power
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for t in range(600, 2000, 10):
+            self.assertNotIn("power_off", kinds(self.cool(t, save_config_pending=True)), t)
+        self.assertEqual(kinds(self.fire(2000)), ["power_off", "notify"])
+
+    def test_auto_off_held_while_calibration_save_waits(self):
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for t in range(600, 2000, 10):
+            self.assertNotIn("power_off", kinds(self.cool(t, calib_pending=True)), t)
+        self.assertEqual(kinds(self.fire(2000)), ["power_off", "notify"])
+
+    def test_auto_off_held_when_state_unknown(self):
+        # an answer without the fields the gate needs never powers off
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for field in ("save_config_pending", "extruder_target", "bed_target",
+                      "other_target"):
+            for t in (600, 610, 620):
+                self.assertNotIn("power_off", kinds(self.cool(t, **{field: None})),
+                                 (field, t))
+
+    def test_heater_target_disarms_until_next_complete_print(self):
+        # I2: the user preheats (or loads filament) after a finished print
+        for field in ("extruder_target", "bed_target", "other_target"):
+            self.make(K1PI_AUTO_OFF=1)
+            self.finish()
+            self.assertNotIn("power_off", kinds(self.cool(300, **{field: 70.0})), field)
+            # the heater is switched off again, all cold: still disarmed
+            for t in range(600, 5000, 10):
+                self.assertNotIn("power_off", kinds(self.cool(t)), (field, t))
+            # the next complete print arms it again
+            self.step(6000, printing())
+            self.step(6100, snap(print_state="complete", extruder_temp=200,
+                                 bed_temp=60, idle_state="Ready"))
+            self.assertEqual(kinds(self.step(6800, snap(print_state="complete",
+                                                        extruder_temp=30,
+                                                        bed_temp=30))), [])
+            self.assertIn("power_off", kinds(self.step(
+                6810, snap(print_state="complete", extruder_temp=30,
+                           bed_temp=30))), field)
+
+    def test_heater_target_while_cold_blocks(self):
+        # a heater that was just switched on is still cold: never powered off
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        self.assertNotIn("power_off", kinds(self.cool(600)))
+        self.assertNotIn("power_off", kinds(self.cool(610, extruder=28, bed_target=70.0)))
+        self.assertNotIn("power_off", kinds(self.cool(620, extruder=28, bed=30)))
+
     def test_auto_off_waits_for_part_ready_temperature(self):
         self.make(K1PI_AUTO_OFF=1)
         self.finish()
-        for t in (600, 1200, 3000):
+        for t in (600, 1200, 3000, 3010):
             self.assertEqual(kinds(self.cool(t, extruder=30, bed=35.5)), [], t)
-        self.assertEqual(kinds(self.cool(3100, extruder=30, bed=35.0)),
+        self.assertEqual(kinds(self.fire(3100, extruder=30, bed=35.0)),
                          ["power_off", "notify"])
 
     def test_auto_off_after_part_ready_sent(self):
@@ -369,7 +457,7 @@ class TestAutoOff(WatchCase):
         acts = self.cool(300, bed=35.0)
         self.assertEqual(kinds(acts), ["notify"])
         self.assertTrue(acts[0].message.startswith("Part ready to remove"))
-        acts = self.cool(600, bed=33.0)
+        acts = self.fire(600, bed=33.0)
         self.assertEqual(kinds(acts), ["power_off", "notify"])
         self.assertEqual(acts[1].message,
                          "Powering the printer off after cooldown (bed 33 °C)")
@@ -377,16 +465,15 @@ class TestAutoOff(WatchCase):
     def test_auto_off_not_silenced(self):
         self.make(K1PI_AUTO_OFF=1)
         self.finish()
-        self.assertEqual(kinds(self.w.step(700.0, snap(print_state="complete",
-                                                       extruder_temp=30,
-                                                       bed_temp=30),
-                                           True)), ["power_off"])
+        cold = snap(print_state="complete", extruder_temp=30, bed_temp=30)
+        self.assertEqual(kinds(self.w.step(700.0, cold, True)), [])
+        self.assertEqual(kinds(self.w.step(710.0, cold, True)), ["power_off"])
 
     def test_auto_off_never_after_error(self):
         for state in ("error", "cancelled"):
             self.make(K1PI_AUTO_OFF=1)
             self.finish(state)
-            for t in (600, 2000, 9000):
+            for t in (600, 610, 2000, 2010, 9000, 9010):
                 self.assertEqual(kinds(self.cool(t, extruder=20, bed=20,
                                                  state=state)), [], state)
 
@@ -395,16 +482,17 @@ class TestAutoOff(WatchCase):
         self.finish()
         self.step(300, printing())
         # the new print still runs (cold, as far as the rule can tell)
-        for t in (600, 2000):
+        for t in (600, 610, 2000, 2010):
             self.assertNotIn("power_off", kinds(self.step(
                 100 + t, printing(extruder_temp=20, bed_temp=20,
-                                  idle_state="Ready"))))
+                                  extruder_target=0.0, bed_target=0.0,
+                                  idle_state="Idle"))))
 
     def test_no_down_alarm_after_auto_off(self):
         self.make(K1PI_AUTO_OFF=1)
         self.finish()
-        self.assertIn("power_off", kinds(self.cool(600)))
-        for t in range(710, 2000, 10):
+        self.assertIn("power_off", kinds(self.fire(600)))
+        for t in range(720, 2000, 10):
             self.assertEqual(self.step(t, down()), [], t)
         # back on (the user switched the plug on): no "back" message, and a
         # later outage alarms again
@@ -444,9 +532,12 @@ STATUS = {
     "print_stats": {"state": "printing", "filename": "cube.gcode",
                     "filament_used": 123.4,
                     "info": {"current_layer": 7, "total_layer": 90}},
-    "heater_bed": {"temperature": 60.1},
-    "extruder": {"temperature": 219.8},
+    "heater_bed": {"temperature": 60.1, "target": 60.0},
+    "extruder": {"temperature": 219.8, "target": 220.0},
+    "heaters": {"available_heaters": ["heater_bed", "extruder"]},
     "idle_timeout": {"state": "Printing"},
+    "configfile": {"save_config_pending": False},
+    "gcode_macro _CALIB_STATE": {"pending": {}},
     "filament_store": {"key": "PLA_@K1_Max_Tuned|0.4"},
 }
 ERR = MoonrakerError("/printer/objects/query: OSError")
@@ -461,10 +552,64 @@ class TestFetchSnapshot(unittest.TestCase):
             state_message="Printer is ready", print_state="printing",
             filename="cube.gcode", current_layer=7, filament_used=123.4,
             bed_temp=60.1, extruder_temp=219.8, idle_state="Printing",
-            filament_key="PLA_@K1_Max_Tuned|0.4", plug_on=None))
+            filament_key="PLA_@K1_Max_Tuned|0.4", plug_on=None,
+            extruder_target=220.0, bed_target=60.0, other_target=0.0,
+            save_config_pending=False, calib_pending=False))
         objects = primary.queries[0]
         self.assertEqual(set(objects), {"webhooks", "print_stats", "heater_bed",
-                                        "extruder", "idle_timeout", "filament_store"})
+                                        "extruder", "heaters", "idle_timeout",
+                                        "configfile", "gcode_macro _CALIB_STATE",
+                                        "filament_store"})
+        self.assertEqual(objects["configfile"], ["save_config_pending"])
+        self.assertEqual(objects["gcode_macro _CALIB_STATE"], ["pending"])
+        self.assertIn("target", objects["extruder"])
+        self.assertIn("target", objects["heater_bed"])
+        self.assertEqual(len(primary.queries), 1)  # no other heaters
+
+    def test_fetch_snapshot_calibration_pending(self):
+        status = dict(STATUS, configfile={"save_config_pending": True})
+        status["gcode_macro _CALIB_STATE"] = {"pending": {"heater": 12.5}}
+        s = watch.fetch_snapshot(FakeClient(status), None, None)
+        self.assertEqual((s.save_config_pending, s.calib_pending), (True, True))
+
+    def test_fetch_snapshot_missing_fields_are_unknown(self):
+        status = {k: v for k, v in STATUS.items()
+                  if k not in ("configfile", "gcode_macro _CALIB_STATE")}
+        status["extruder"] = {"temperature": 30.0}
+        status["heater_bed"] = {"temperature": 30.0}
+        s = watch.fetch_snapshot(FakeClient(status), None, None)
+        self.assertIsNone(s.save_config_pending)
+        self.assertIsNone(s.extruder_target)
+        self.assertIsNone(s.bed_target)
+        self.assertFalse(s.calib_pending)  # a config without the macro
+        # the /server/info fallback knows no targets either
+        s = watch.fetch_snapshot(FakeClient(query_error=MoonrakerError("x: HTTP 503"),
+                                            info={"klippy_state": "ready"}),
+                                 None, None)
+        self.assertEqual((s.extruder_target, s.bed_target, s.other_target,
+                          s.save_config_pending), (None, None, None, None))
+
+    def test_fetch_snapshot_other_heaters(self):
+        class TwoQueries(FakeClient):
+            def query(self, objects):
+                self.queries.append(objects)
+                if "webhooks" in objects:
+                    return dict(STATUS, heaters={"available_heaters": [
+                        "heater_bed", "extruder", "heater_generic chamber"]})
+                return {"heater_generic chamber": {"target": 45.0}}
+        client = TwoQueries()
+        s = watch.fetch_snapshot(client, None, None)
+        self.assertEqual(client.queries[1], {"heater_generic chamber": ["target"]})
+        self.assertEqual(s.other_target, 45.0)
+
+        class SecondFails(TwoQueries):
+            def query(self, objects):
+                if "webhooks" not in objects:
+                    raise MoonrakerError("x: OSError")
+                return super().query(objects)
+        s = watch.fetch_snapshot(SecondFails(), None, None)
+        self.assertTrue(s.reachable)
+        self.assertIsNone(s.other_target)
 
     def test_fetch_snapshot_old_config(self):
         status = {k: v for k, v in STATUS.items() if k != "filament_store"}
