@@ -1,12 +1,39 @@
 #!/bin/sh
 # Install the k1-lidar service on a helper computer (Debian / DietPi /
-# Raspberry Pi OS). Run from a checkout of this repo:  sh helper/install.sh
-# Edit the printer address in k1-lidar.service first if it isn't 10.0.1.28.
-# The service runs as root (camera photos and scans in /var/lib/k1-lidar).
+# Raspberry Pi OS). Run as root from a checkout of this repo:
+#   sh helper/install.sh
+# The addresses come from custom/k1max-net.env (ETH0_ADDR, HELPER_ADDR,
+# LIDAR_BRIDGE_PORT, LIDAR_SERVICE_PORT), copied to /etc/default/k1-lidar
+# for the unit. The service runs as the unprivileged user k1lidar (group
+# k1lidar) and writes only /var/lib/k1-lidar (camera photos and scans).
 set -e
 R=$(cd "$(dirname "$0")/.." && pwd)
+NET="$R/custom/k1max-net.env"
+if [ ! -f "$NET" ]; then
+    echo "install.sh: $NET is missing (the printer <-> Pi addresses)" >&2
+    exit 1
+fi
+# KEY=value lines only (comments and blank lines dropped)
+ENV=$(sed -n 's/^\([A-Z][A-Z0-9_]*=[^[:space:]]*\)[[:space:]]*$/\1/p' "$NET")
+for k in ETH0_ADDR HELPER_ADDR LIDAR_BRIDGE_PORT LIDAR_SERVICE_PORT; do
+    if ! printf '%s\n' "$ENV" | grep -q "^$k=."; then
+        echo "install.sh: $k is missing in $NET" >&2
+        exit 1
+    fi
+done
+# the service user and its group (W6's k1pi joins the group to read the
+# trend page)
+getent group k1lidar > /dev/null 2>&1 || groupadd --system k1lidar
+id k1lidar > /dev/null 2>&1 ||
+    useradd --system --gid k1lidar --home-dir /var/lib/k1-lidar \
+        --no-create-home --shell /usr/sbin/nologin k1lidar
 mkdir -p /opt/k1-lidar /var/lib/k1-lidar
-# the service, the camera/PA/flow modules it imports and the shared analysis
+chown -R k1lidar:k1lidar /var/lib/k1-lidar
+printf '# written by helper/install.sh from custom/k1max-net.env\n%s\n' \
+    "$ENV" > /etc/default/k1-lidar
+chmod 0644 /etc/default/k1-lidar
+# the service, the camera/PA/flow modules it imports (and the trend page
+# renderer, helper/lidar_trend.py, once it exists) and the shared analysis
 # (lidar.py imports lidar_checks.py)
 cp "$R/custom/lidar.py" "$R/custom/lidar_checks.py" "$R"/helper/lidar_*.py \
     /opt/k1-lidar/

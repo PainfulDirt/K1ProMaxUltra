@@ -243,5 +243,74 @@ class TestScanDwellJob(unittest.TestCase):
                 self.assertEqual(begin["job"], job)
 
 
+class TestHardening(unittest.TestCase):
+    """L5: request line limit, deny by default."""
+
+    def test_iter_lines_limit(self):
+        import io
+        import lidar_service
+        with self.assertRaises(lidar_service.LineTooLong):
+            list(lidar_service.iter_lines(io.BytesIO(b"x" * 20), limit=10))
+        self.assertTrue(issubclass(lidar_service.LineTooLong, ValueError))
+        self.assertEqual(lidar_service.LINE_LIMIT, 4 * 1024 * 1024)
+
+    def test_iter_lines_within_limit(self):
+        import io
+        import lidar_service
+        lines = list(lidar_service.iter_lines(
+            io.BytesIO(b"123456789\nab\ncd"), limit=10))
+        self.assertEqual(lines, [b"123456789\n", b"ab\n", b"cd"])
+
+    def test_handler_answers_line_too_long(self):
+        import io
+        import lidar_service
+        h = object.__new__(lidar_service.Handler)
+        h.server = type("S", (), {"allow": set(["1.2.3.4"]), "svc": None})()
+        h.client_address = ("1.2.3.4", 5)
+        h.connection = type("C", (), {"setsockopt": lambda *a: None})()
+        h.rfile = io.BytesIO(b"{" + b"x" * 64)
+        h.wfile = io.BytesIO()
+        old = lidar_service.LINE_LIMIT
+        lidar_service.LINE_LIMIT = 16
+        try:
+            h.handle()
+        finally:
+            lidar_service.LINE_LIMIT = old
+        rep = json.loads(h.wfile.getvalue().decode())
+        self.assertEqual(rep, {"ok": False,
+                               "error": "request line over 4 MB"})
+
+    def test_handler_refuses_unlisted_client(self):
+        import io
+        import lidar_service
+        h = object.__new__(lidar_service.Handler)
+        h.server = type("S", (), {"allow": set(["1.2.3.4"]), "svc": None})()
+        h.client_address = ("5.6.7.8", 5)
+        h.rfile = io.BytesIO(b'{"cmd": "ping"}\n')
+        h.wfile = io.BytesIO()
+        h.handle()
+        self.assertEqual(h.wfile.getvalue(), b"")
+
+    def test_cli_requires_allow(self):
+        import contextlib
+        import io
+        import lidar_service
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                lidar_service.parse_args(["--printer", "x:1", "--listen",
+                                          "127.0.0.1:0"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_cli_allow_any(self):
+        import lidar_service
+        a = lidar_service.parse_args(["--printer", "x:1", "--listen",
+                                      "127.0.0.1:0", "--allow-any"])
+        self.assertTrue(a.allow_any)
+        a = lidar_service.parse_args(["--printer", "x:1", "--allow",
+                                      "192.168.50.2"])
+        self.assertEqual(a.allow, ["192.168.50.2"])
+        self.assertFalse(a.allow_any)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,15 +20,19 @@
 # 1}): the module captures continuously, ~10.7 instead of ~5 frames/s, each
 # frame ~1 frame older (LIDAR_TIMING per mode). Applied after every init.
 #
-# IR camera (--camera-port N): http://printer:N/ shows it, /snapshot returns
-# one JPEG (?res=0..3, default 0 = 512x288 16:9 on firmware >= 1.0.17;
-# light=0 without the fill light). Only while the LiDAR_Camera switch (Fluidd)
+# IR camera (--camera-port N [--camera-bind ADDR], default all addresses):
+# http://printer:N/ shows it, /snapshot returns one JPEG (?res=0..1, higher
+# is served as 1 (CAMERA_MAX_RES); default 0 = 512x288 16:9 on firmware
+# >= 1.0.17; light=0 without the fill light). A capture gives up after
+# CAMERA_CAPTURE_TIMEOUT s, so the page never holds the port for long; the
+# calibrations' ir_photo keeps res 3 and 15 s. No CORS header: only pages
+# of the printer's own origin may read the pictures from scripts. Only while the LiDAR_Camera switch (Fluidd)
 # is on. A picture is only taken when no client has used the LiDAR for 10 s;
 # otherwise the last one comes back (header X-LiDAR-Camera says which). The
 # fill light stays on while the camera is watched, off for LiDAR requests.
 #
 #   lidar-direct.py [--socket PATH] [--port DEV] [--stream-mode 0|1]
-#                   [--camera-port N]
+#                   [--camera-port N] [--camera-bind ADDR]
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import array
@@ -53,6 +57,10 @@ import lidar_serial as ls  # noqa: E402
 ETX = b"\x03"
 LOG = "/tmp/lidar-direct.log"
 BAD_PARAM = 103
+# the camera page (L7): at most res 1 (800x600) per picture, and a capture
+# may take at most this long (s) while it holds the serial port
+CAMERA_MAX_RES = 1
+CAMERA_CAPTURE_TIMEOUT = 4.0
 # termios.error is not an OSError: EIO while the USB serial device
 # re-enumerates must not escape as an unexpected exception
 PORT_ERRORS = (OSError, termios.error)
@@ -152,8 +160,10 @@ class Stream:
 
 
 class Server:
-    def __init__(self, sock_path, port, stream_mode=0, camera_port=None):
+    def __init__(self, sock_path, port, stream_mode=0, camera_port=None,
+                 camera_bind=""):
         self.sock_path = sock_path
+        self.camera_bind = camera_bind
         # IR camera over HTTP (camera_port): a picture is only taken while the
         # LiDAR is idle (no client request for CAMERA_IDLE s, no stream);
         # otherwise the last one is served
@@ -592,7 +602,9 @@ class Server:
         state = "live"
         try:
             self.light(light)
-            self.cam_jpeg, self.cam_time = d.capture_jpeg(res), time.monotonic()
+            self.cam_jpeg, self.cam_time = d.capture_jpeg(
+                min(res, CAMERA_MAX_RES),
+                timeout=CAMERA_CAPTURE_TIMEOUT), time.monotonic()
         except ls.LidarError as e:
             state = "cached (%s)" % (e,)
             log("camera: %s" % (e,))
@@ -652,7 +664,7 @@ class Server:
             else:
                 body, ctype, status, extra = b"not found", "text/plain", "404 Not Found", ""
             conn.sendall(("HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-                          "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
+                          "Cache-Control: no-store\r\n"
                           "%s\r\n" % (status, ctype, len(body), extra)).encode() + body)
         except OSError:
             pass
@@ -750,7 +762,7 @@ class Server:
         if self.camera_port:
             web = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             web.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            web.bind(("", self.camera_port))
+            web.bind((self.camera_bind, self.camera_port))
             web.listen(4)
         with self.lock:
             self.ensure_ready()
@@ -759,7 +771,8 @@ class Server:
         if web is not None:
             for fn, args in ((self.camera_server, (web,)), (self.camera_monitor, ())):
                 threading.Thread(target=fn, args=args, daemon=True).start()
-            log("IR camera on http port %d" % (self.camera_port,))
+            log("IR camera on http %s:%d" % (self.camera_bind or "*",
+                                             self.camera_port))
         clients = {}   # socket -> receive buffer
         try:
             while True:
@@ -812,25 +825,38 @@ class Server:
                 clients[s] = buf[-65536:]
 
 
-def main():
-    args = sys.argv[1:]
-    sock_path, port, mode, cam = "/tmp/ai_server_uds", ls.PORT, 0, None
+def parse_args(argv):
+    """{"socket", "port", "mode", "camera_port", "camera_bind"} of the
+    command line (unknown options are ignored, as before)."""
+    args = list(argv)
+    a = {"socket": "/tmp/ai_server_uds", "port": ls.PORT, "mode": 0,
+         "camera_port": None, "camera_bind": ""}
     while args:
-        a = args.pop(0)
-        if a == "--socket":
-            sock_path = args.pop(0)
-        elif a == "--port":
-            port = args.pop(0)
-        elif a == "--stream-mode":
-            mode = 1 if args.pop(0) == "1" else 0
-        elif a == "--camera-port":
-            cam = int(args.pop(0))
+        k = args.pop(0)
+        if not args:
+            break
+        if k == "--socket":
+            a["socket"] = args.pop(0)
+        elif k == "--port":
+            a["port"] = args.pop(0)
+        elif k == "--stream-mode":
+            a["mode"] = 1 if args.pop(0) == "1" else 0
+        elif k == "--camera-port":
+            a["camera_port"] = int(args.pop(0))
+        elif k == "--camera-bind":
+            a["camera_bind"] = args.pop(0)
+    return a
+
+
+def main():
+    a = parse_args(sys.argv[1:])
 
     def stop(signum, frame):
         raise SystemExit(0)    # serve() removes its socket on the way out
     signal.signal(signal.SIGTERM, stop)
     try:
-        Server(sock_path, port, mode, cam).serve()
+        Server(a["socket"], a["port"], a["mode"], a["camera_port"],
+               a["camera_bind"]).serve()
     except SystemExit:
         log("stopped")
     except Exception as e:

@@ -14,6 +14,13 @@
 # lidar.py. Creality's cx_ai_middleware (same JSON API) is retired since
 # 2026-11-01: never started here, stopped if something did; it still ships on
 # the printer for a manual last resort (custom/LIDAR-NOTES.md).
+#
+# Addresses: custom/k1max-net.env (W4), read with k1_conf_get, never
+# sourced. lidar-bridge.py listens on ETH0_ADDR:LIDAR_BRIDGE_PORT for
+# HELPER_ADDR only, kept running by a supervisor loop while
+# /tmp/lidar-bridge.run exists. A tuning.cfg [lidar] service: other than
+# HELPER_ADDR:LIDAR_SERVICE_PORT (or 127.0.0.1 / localhost) logs a WARNING.
+# With LIDAR_START_LIB set only the functions are defined (tests).
 
 # PIDs of the python processes running script $1. pgrep -f also matches a
 # shell whose command line merely contains the name (an SSH command, this
@@ -39,8 +46,51 @@ stop() {
     [ -n "$P" ] && kill -9 $P 2> /dev/null
     echo "lidar-start: stopped $1"
 }
+# PIDs of the bridge's supervisor loop (its command line names the flag file)
+supervisor_pids() {
+    for p in $(pgrep -f lidar-bridge.run); do
+        [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
+        echo "$p"
+    done
+}
+# load_net_env FILE: ETH0_ADDR, HELPER_ADDR, LIDAR_BRIDGE_PORT,
+# LIDAR_SERVICE_PORT of k1max-net.env (empty when missing)
+load_net_env() {
+    ETH0_ADDR=$(k1_conf_get "$1" ETH0_ADDR "")
+    HELPER_ADDR=$(k1_conf_get "$1" HELPER_ADDR "")
+    LIDAR_BRIDGE_PORT=$(k1_conf_get "$1" LIDAR_BRIDGE_PORT "")
+    LIDAR_SERVICE_PORT=$(k1_conf_get "$1" LIDAR_SERVICE_PORT "")
+}
+# service_addr TUNING_CFG: [lidar] service: of tuning.cfg (empty if none)
+service_addr() {
+    awk '/^\[lidar\]/ { s = 1; next } /^\[/ { s = 0 }
+        s && /^service[ \t]*[:=]/ { sub(/^service[ \t]*[:=][ \t]*/, "");
+            sub(/[ \t#;].*/, ""); print; exit }' "$1" 2> /dev/null
+}
+# check_service_addr TUNING_CFG: a WARNING line when [lidar] service: is
+# neither local nor HELPER_ADDR:LIDAR_SERVICE_PORT; nothing otherwise
+check_service_addr() {
+    _svc=$(service_addr "$1")
+    _want="$HELPER_ADDR:$LIDAR_SERVICE_PORT"
+    case $_svc in
+        ''|127.0.0.1:*|localhost:*) return 0 ;;
+    esac
+    [ "$_svc" = "$_want" ] && return 0
+    echo "lidar-start: WARNING tuning.cfg [lidar] service $_svc != HELPER_ADDR:LIDAR_SERVICE_PORT $_want (custom/k1max-net.env)"
+}
+[ -n "${LIDAR_START_LIB:-}" ] && return 0
+
+C=$(dirname "$(readlink -f "$0")")
+# shellcheck source=custom/k1max-lib.sh
+. "$C/k1max-lib.sh"
+TUNING=/usr/data/printer_data/config/tuning.cfg
 if [ "$1" = "restart" ]; then
     stop lidar-direct.py
+    # the supervisor first, so it doesn't start the bridge again
+    rm -f /tmp/lidar-bridge.run
+    for p in $(supervisor_pids); do
+        kill "$p" 2> /dev/null
+    done
     stop lidar-bridge.py
     stop lidar_service.py
 fi
@@ -58,7 +108,6 @@ if [ ! -e /dev/serial/by-id/creality-laser ]; then
     exit 0
 fi
 sleep 2
-C=$(dirname "$(readlink -f "$0")")
 killall cx_ai_middleware > /dev/null 2>&1 && sleep 1
 # module stream mode (variables.cfg lidar_stream_mode, LIDAR_STREAM_MODE):
 # 1 = ~10.7 instead of ~5 frames/s
@@ -69,16 +118,24 @@ if [ -z "$(pids_of lidar-direct.py)" ]; then
         --camera-port 8081 < /dev/null > /dev/null 2>&1 &
 fi
 # forward the driver's socket to the helper computer that runs lidar_service.py
-# (helper/): only that address may connect
-LIDAR_HELPER=192.168.50.1
-if [ -z "$(pids_of lidar-bridge.py)" ]; then
-    setsid python3 $C/lidar-bridge.py 7130 $LIDAR_HELPER < /dev/null > /dev/null 2>&1 &
+# (helper/): only HELPER_ADDR may connect, on ETH0_ADDR:LIDAR_BRIDGE_PORT;
+# the supervisor loop starts it again 5 s after it exits
+load_net_env "$C/k1max-net.env"
+if [ -z "$ETH0_ADDR" ] || [ -z "$HELPER_ADDR" ] || [ -z "$LIDAR_BRIDGE_PORT" ]; then
+    echo "lidar-start: WARNING no ETH0_ADDR, HELPER_ADDR or LIDAR_BRIDGE_PORT in $C/k1max-net.env: no bridge"
+else
+    touch /tmp/lidar-bridge.run
+    if [ -z "$(supervisor_pids)" ]; then
+        # shellcheck disable=SC2016  # expanded by the inner sh
+        setsid sh -c 'while [ -f /tmp/lidar-bridge.run ]; do
+                python3 "$1/lidar-bridge.py" --bind "$2" "$3" "$4"; sleep 5
+            done' lidar-bridge.run "$C" "$ETH0_ADDR" "$LIDAR_BRIDGE_PORT" \
+            "$HELPER_ADDR" < /dev/null > /dev/null 2>&1 &
+    fi
 fi
+check_service_addr "$TUNING"
 # the analysis service on this printer: [lidar] service: 127.0.0.1:<port>
-SVC=$(awk '/^\[lidar\]/ { s = 1; next } /^\[/ { s = 0 }
-    s && /^service[ \t]*[:=]/ { sub(/^service[ \t]*[:=][ \t]*/, "");
-        sub(/[ \t#;].*/, ""); print; exit }' \
-    /usr/data/printer_data/config/tuning.cfg 2> /dev/null)
+SVC=$(service_addr "$TUNING")
 case $SVC in
     127.0.0.1:*|localhost:*)
         H=$(readlink -f "$C/../helper")
