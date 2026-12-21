@@ -1121,7 +1121,8 @@ def group_row(row, spike=0.1, reach=4):
     of the `reach` groups on each side is dropped, and so is one with fewer
     than 3 seen groups among them: the line throws a few spurious readings
     (0.4 % of a fine scan on 2026-10-29, -1 to -4.5 mm, mostly at the
-    line's +X end and at the front of the bed)."""
+    line's +X end and at the front of the bed). spike=None skips only the
+    spike comparison (the plate check: a bump is what it looks for)."""
     _tick()
     out = []
     for g in range(NGROUPS):
@@ -1135,7 +1136,8 @@ def group_row(row, spike=0.1, reach=4):
         # spurious one (the line's +X end at the front-right: -1..-4 mm
         # readings between empty groups on 2026-10-29), so it goes too
         clean.append(NAN if d != d or len(nb) < 3 or
-                     abs(d - median(nb)) > spike else d)
+                     (spike is not None and abs(d - median(nb)) > spike)
+                     else d)
     return clean
 
 
@@ -2347,8 +2349,10 @@ class Lidar:
         self.preflight = None
         self.job_ctx = {}
         self.job_ctx_time = None
-        # LIDAR_PLATE_CHECK (FL2): None until it runs
+        # LIDAR_PLATE_CHECK (FL2): None until it runs; the scans begun in
+        # this job ({"key": job key, "names": [...]}, _note_scan)
         self.plate_clear = None
+        self.plate_scans = None
         for cmd in ("LIDAR_STATUS", "LIDAR_SCAN", "LIDAR_PA_CREALITY",
                     "LIDAR_OFFSET_CALIBRATE", "LIDAR_TIMING",
                     "LIDAR_BED_MESH", "LIDAR_TWIST_CALIBRATE",
@@ -2356,12 +2360,18 @@ class Lidar:
                     "FIRST_LAYER_SCAN", "SKEW_SCAN", "SKEW_CALIBRATE",
                     "LIDAR_STREAM_MODE", "LIDAR_PA_FLOW_CALIBRATE",
                     "LIDAR_PA_FLOW_STEP", "LIDAR_FLOW_SAVE", "LIDAR_PA_SAVE",
-                    "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT"):
+                    "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT",
+                    "LIDAR_SOAK"):
             fn = self._keyed(cmd, getattr(self, "cmd_" + cmd))
             if cmd in self.TEMP_LOGGED:
                 fn = self._temp_logged(cmd, fn)
             self.gcode.register_command(
                 cmd, fn, desc=getattr(self, "desc_" + cmd))
+        # not a job of its own (_keyed): it looks at the job before it, the
+        # print's or the last command's scans and exposure
+        self.gcode.register_command(
+            "LIDAR_PLATE_CHECK", self.cmd_LIDAR_PLATE_CHECK,
+            desc=self.desc_LIDAR_PLATE_CHECK)
 
     def get_status(self, eventtime):
         pf = self._preflight_current(eventtime)
@@ -3139,6 +3149,433 @@ class Lidar:
             self.gcode.run_script_from_command(
                 "RESTORE_GCODE_STATE NAME=_lidar_preflight")
 
+    # ------------------------------------------------- plate check (FL2)
+    PLATE_THRESHOLD = 0.10            # mm above the plate's line
+    PLATE_THRESHOLD_RANGE = (0.03, 1.0)
+    PLATE_REFL_KEEP = 0.7             # weight of the learned exposure (log)
+    PLATE_MAX_NAMES = 64
+    PLATE_SPEC = (("rows", lidar_checks.NUMBER), ("debris", list))
+
+    def _note_scan(self, name):
+        """Remember a scan the service began in this job (the plate check
+        asks for this job's own scans). Never raises."""
+        try:
+            key = self._job_key()
+            ps = getattr(self, "plate_scans", None)
+            if not ps or ps.get("key") != key:
+                ps = self.plate_scans = {"key": key, "names": []}
+            if name not in ps["names"]:
+                ps["names"].append(name)
+                del ps["names"][:-self.PLATE_MAX_NAMES]
+        except Exception:
+            logging.exception("lidar: noting scan %s", name)
+
+    def _in_print(self):
+        st = self.printer.lookup_object("print_stats").get_status(
+            self.reactor.monotonic())
+        return st.get("state") in ("printing", "paused")
+
+    def _plate_scan_names(self):
+        """The scans noted for this job: in a print only the print's own
+        (an earlier print's would be another plate's state); outside one,
+        the last command's."""
+        ps = getattr(self, "plate_scans", None)
+        if not ps or not ps.get("names"):
+            return []
+        if self._in_print() and ps.get("key") != self._job_key():
+            return []
+        return list(ps["names"])
+
+    @staticmethod
+    def _safe_job(key):
+        """A job key as a service file-name value (lidar_checks.safe_name)."""
+        s = re.sub(r"[^A-Za-z0-9_-]", "_", str(key))[:100]
+        return s or "none"
+
+    @staticmethod
+    def _compact_repr(table):
+        """A dict for SAVE_VARIABLE VALUE="...": repr without the spaces
+        between items (keys keep theirs; shlex keeps the quoted value)."""
+        return "{%s}" % (",".join("%r:%r" % (k, v) for k, v in
+                                  sorted(table.items())),)
+
+    def _plate_exposure(self):
+        """The laser exposure measured for this job, or None."""
+        job = getattr(self, "exposure_job", None)
+        if not job or job.get("key") != self._job_key():
+            return None
+        e = job.get("exposure")
+        return float(e) if lidar_checks._num(e) and e > 0 else None
+
+    desc_LIDAR_PLATE_CHECK = (
+        "Debris on the plate from this job's LiDAR mesh and bare-plate scans"
+        " (THRESHOLD=0.10 mm): pauses a print when something lies there,"
+        " says when the plate looks different (PLATE=); never fails, sets"
+        " lidar.plate_clear")
+
+    def cmd_LIDAR_PLATE_CHECK(self, gcmd):
+        # never raises (START_PRINT goes on; the status says what happened)
+        self.plate_clear = None
+        try:
+            self._plate_check(gcmd)
+        except Exception as e:
+            logging.exception("LIDAR_PLATE_CHECK")
+            self.plate_clear = None
+            try:
+                gcmd.respond_info("Plate check: failed (%s), skipped" % (e,))
+            except Exception:
+                logging.exception("LIDAR_PLATE_CHECK: console")
+
+    def _plate_check(self, gcmd):
+        thr = self._job_param(gcmd, "THRESHOLD", float)
+        if thr is None:
+            thr = self.PLATE_THRESHOLD
+        lo, hi = self.PLATE_THRESHOLD_RANGE
+        thr = round(min(hi, max(lo, thr)), 3)
+        plate = (self._job_param(gcmd, "PLATE") or self._job_plate()).replace(
+            '"', "")
+        if not self.service:
+            gcmd.respond_info("Plate check: no LiDAR service, skipped")
+            return
+        if self._preflight_blocked():
+            msg = "Plate check: skipped, the LiDAR pre-flight failed (%s)" % (
+                (self.preflight or {}).get("reason") or "?",)
+            gcmd.respond_info(msg)
+            self._report("plate", msg)
+            return
+        names = self._plate_scan_names()
+        nodata = "Plate check: no LiDAR scans in this job"
+        if not names:
+            gcmd.respond_info(nodata)
+            self._report("plate", nodata)
+            return
+        try:
+            rep = self._svc_checked(
+                {"cmd": "plate_check", "job": self._safe_job(self._job_key()),
+                 "scans": names, "threshold": thr}, self.PLATE_SPEC, 60.0)
+        except self.printer.command_error as e:
+            msg = "Plate check: %s, skipped" % (e,)
+            gcmd.respond_info(msg)
+            self._report("plate", msg)
+            return
+        rows = rep["rows"]
+        if rows <= 0:
+            gcmd.respond_info(nodata)
+            self._report("plate", nodata)
+            return
+        debris = [(float(d[0]), float(d[1]), float(d[2]))
+                  for d in rep["debris"]
+                  if isinstance(d, (list, tuple)) and len(d) >= 3
+                  and all(lidar_checks._num(v) for v in d[:3])]
+        worst = max(debris, key=lambda d: d[2]) if debris else None
+        exposure = self._plate_exposure()
+        table = self._saved().get("lidar_plate_refl")
+        table = dict(table) if isinstance(table, dict) else {}
+        learned = table.get(plate)
+        if not (lidar_checks._num(learned) and learned > 0):
+            learned = None
+        mismatch = lidar_checks.plate_mismatch(exposure, learned)
+        if worst is not None:
+            self.plate_clear = False
+            msg = ("Plate check: something on the plate at X%.0f Y%.0f"
+                   " (+%.2fmm) - clear it and resume" % worst)
+            self._notify(msg, "warn")
+            self._fl_pause(gcmd, msg)
+        else:
+            self.plate_clear = True
+            msg = "Plate check: clear (%d rows, threshold %.2fmm)" % (
+                rows, thr)
+            gcmd.respond_info(msg)
+        if mismatch:
+            gcmd.respond_info(
+                "Plate check: the laser needed exposure %.0f here, plate"
+                " '%s' usually needs %.0f - a different plate on the bed?"
+                " (the slicer's plate type / LIDAR_PLATE)" % (
+                    exposure, plate, learned))
+        elif self.plate_clear and exposure is not None:
+            if learned is None:
+                new = exposure
+            else:
+                k = self.PLATE_REFL_KEEP
+                new = math.exp(k * math.log(learned)
+                               + (1.0 - k) * math.log(exposure))
+            table[plate] = round(new, 1)
+            self.gcode.run_script_from_command(
+                'SAVE_VARIABLE VARIABLE=lidar_plate_refl VALUE="%s"' % (
+                    self._compact_repr(table),))
+        rec = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "plate": plate,
+               "clear": self.plate_clear, "rows": rows, "threshold": thr,
+               "debris": len(debris),
+               "worst": None if worst is None
+               else [round(v, 3) for v in worst],
+               "exposure": exposure, "learned": learned,
+               "mismatch": mismatch}
+        self._trend_log("plate", rec)
+        self._report("plate", msg, clear=self.plate_clear,
+                     debris=len(debris), mismatch=mismatch)
+
+    # ---------------------------------------------------- LiDAR soak (FL3)
+    # _GLASS_SOAK's variables (tuning.cfg) and their defaults
+    SOAK_VARS = (("interval", 40.0), ("threshold", 0.012),
+                 ("settled_needed", 2), ("max_checks", 18))
+    SOAK_FRAMES = 5                  # frames per spot and check
+    SOAK_INSET = (15.0, 10.0)        # mesh-area corners, inset X / Y (mm)
+    SOAK_FALLBACK = "_GLASS_SOAK FORCE=1 METHOD=probe"
+
+    def _macro_vars(self, name):
+        obj = self.printer.lookup_object("gcode_macro " + name, None)
+        v = getattr(obj, "variables", None)
+        return v if isinstance(v, dict) else {}
+
+    def _soak_settings(self):
+        sv = self._macro_vars("_GLASS_SOAK")
+        out = {}
+        for k, default in self.SOAK_VARS:
+            try:
+                v = type(default)(sv.get(k, default))
+            except (TypeError, ValueError):
+                v = default
+            out[k] = v if v > 0 else default
+        out["max_checks"] = min(out["max_checks"], 60)
+        out["interval"] = min(out["interval"], 600.0)
+        return out
+
+    def _soak_spots(self, gcmd):
+        """The laser spots (bed X, Y): SPOTS="x,y;x,y;..." (the first one
+        the Z home spot), else the home spot of _HOMING_PARAMS and the
+        corners of the mesh area inset SOAK_INSET (front-left, front-right,
+        back-right, back-left). ValueError when there are none."""
+        raw = self._job_param(gcmd, "SPOTS")
+        if raw is not None:
+            spots = []
+            for part in raw.split(";"):
+                if not part.strip():
+                    continue
+                xy = [float(v) for v in part.split(",")]
+                if len(xy) != 2 or not all(math.isfinite(v) for v in xy):
+                    raise ValueError("bad SPOTS entry %r" % (part,))
+                spots.append((xy[0], xy[1]))
+            if not spots:
+                raise ValueError("SPOTS is empty")
+            return spots
+        hp = self._macro_vars("_HOMING_PARAMS")
+        try:
+            home = (float(hp["home_x"]), float(hp["home_y"]))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("no Z home spot (_HOMING_PARAMS home_x/home_y)")
+        bm = self.printer.lookup_object("bed_mesh", None)
+        cfg = getattr(getattr(bm, "bmc", None), "orig_config", None) or {}
+        try:
+            (x0, y0), (x1, y1) = [[float(v) for v in cfg[k]][:2]
+                                  for k in ("mesh_min", "mesh_max")]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("no mesh area (bed_mesh mesh_min/mesh_max)")
+        ix, iy = self.SOAK_INSET
+        x0, x1, y0, y1 = x0 + ix, x1 - ix, y0 + iy, y1 - iy
+        return [home, (x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+    def _soak_route(self, gcmd, spots, z):
+        """The spots the laser can visit at nozzle height z, every move
+        (from where the toolhead is, between the spots and back to the
+        home spot for the next check) passed by _check_reach; a refused
+        corner is left out. ValueError when the home spot is refused or no
+        corner is left."""
+        err = self.printer.command_error
+        xo, yo = self._xo(z), self._yo(z)
+        pos = self.printer.lookup_object("toolhead").get_position()
+        home = spots[0]
+        try:
+            self._check_reach(gcmd, [(pos[0] + xo, pos[1] + yo,
+                                      home[0], home[1])], z)
+        except err as e:
+            raise ValueError("home spot refused: %s" % (e,))
+        route = [home]
+        for s in spots[1:]:
+            try:
+                self._check_reach(gcmd, [(route[-1][0], route[-1][1],
+                                          s[0], s[1])], z)
+            except err as e:
+                gcmd.respond_info("LiDAR soak: spot X%.0f Y%.0f skipped (%s)"
+                                  % (s[0], s[1], e))
+                continue
+            route.append(s)
+        # back to the home spot for the next check
+        while len(route) > 1:
+            try:
+                self._check_reach(gcmd, [(route[-1][0], route[-1][1],
+                                          home[0], home[1])], z)
+                break
+            except err as e:
+                s = route.pop()
+                gcmd.respond_info("LiDAR soak: spot X%.0f Y%.0f skipped (%s)"
+                                  % (s[0], s[1], e))
+        if len(route) < 2:
+            raise ValueError("no corner the laser can reach")
+        return route
+
+    def _soak_frame(self):
+        """Median distance (um) of one frame, or None (no points)."""
+        return self._median_dist(
+            self._call_raw({"control": "get_point_cloud"})[0])
+
+    def _soak_check(self, route, z):
+        """One check: the laser on, SOAK_FRAMES frames at each spot (only
+        their medians are kept), the laser off. -> [mm or None]."""
+        toolhead = self.printer.lookup_object("toolhead")
+        xo, yo = self._xo(z), self._yo(z)
+        f = max(self.speed, 150.0) * 60.0
+        out = []
+        try:
+            self._laser(True)
+            for x, y in route:
+                self.gcode.run_script_from_command(
+                    "G0 X%.3f Y%.3f F%.0f" % (x - xo, y - yo, f))
+                toolhead.wait_moves()
+                self.reactor.pause(self.reactor.monotonic() + self.settle)
+                d = [self._soak_frame() for i in range(self.SOAK_FRAMES)]
+                d = [v for v in d if v is not None]
+                out.append(round(median(d) * 0.001, 5) if d else None)
+        finally:
+            self._laser(False)
+        if out[0] is None:
+            raise self.printer.command_error(
+                "LiDAR: no points at the home spot")
+        return out
+
+    desc_LIDAR_SOAK = (
+        "Glass soak with the LiDAR: the home spot and the print-area corners"
+        " every 40 s until the bed stops moving (BED_TEMP= heats first,"
+        " SPOTS=\"x,y;...\", FORCE=1 with the switch off); on a LiDAR"
+        " failure the probe soak runs; never fails")
+
+    def cmd_LIDAR_SOAK(self, gcmd):
+        # never raises: a LiDAR failure becomes the probe soak
+        try:
+            reason = self._soak(gcmd)
+        except Exception as e:
+            logging.exception("LIDAR_SOAK")
+            reason = "error: %s" % (e,)
+        if reason is None:
+            return
+        if self.printer.is_shutdown():
+            logging.info("LIDAR_SOAK: %s (printer shut down)", reason)
+            return
+        try:
+            gcmd.respond_info("LiDAR soak: %s - the probe soak runs instead"
+                              % (reason,))
+            self._notify("LiDAR soak: %s - probe soak" % (reason,), "warn")
+            self._trend_log("soak", {
+                "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "method": "probe", "reason": reason})
+            self.gcode.run_script_from_command(self.SOAK_FALLBACK)
+        except Exception as e:
+            logging.exception("LIDAR_SOAK: probe soak")
+            try:
+                gcmd.respond_info("LiDAR soak: the probe soak failed too"
+                                  " (%s)" % (e,))
+            except Exception:
+                logging.exception("LIDAR_SOAK: console")
+
+    def _soak(self, gcmd):
+        """The soak; None when done (settled, not settled, switched off),
+        else why the probe soak has to run."""
+        force = self._job_param(gcmd, "FORCE", int) == 1
+        pin = self.printer.lookup_object("output_pin Adaptive_Glass_Soak",
+                                         None)
+        on = pin is not None and pin.get_status(
+            self.reactor.monotonic()).get("value", 0) > 0
+        enabled = self._macro_vars("_GLASS_SOAK").get("enabled", True)
+        if not enabled or not (on or force):
+            gcmd.respond_info("LiDAR soak: switched off")
+            self._report("soak", "switched off", result="off")
+            return None
+        bed = self._job_param(gcmd, "BED_TEMP", float)
+        if bed is not None and bed > 0:
+            self.gcode.run_script_from_command("M190 S%.0f" % (bed,))
+        if self._preflight_blocked():
+            return "the LiDAR pre-flight failed (%s)" % (
+                (self.preflight or {}).get("reason") or "?",)
+        cfg = self._soak_settings()
+        try:
+            spots = self._soak_spots(gcmd)
+        except ValueError as e:
+            return str(e)
+        z = self.scan_z
+        try:
+            route = self._soak_route(gcmd, spots, z)
+        except ValueError as e:
+            return str(e)
+        self._soak_last_spots = list(route)
+        gcmd.respond_info(
+            "LiDAR soak: watching %d spots (the Z home spot and %d corners),"
+            " a check every %.0f s until it moved less than %.3f mm %d"
+            " times in a row (at most %d checks)" % (
+                len(route), len(route) - 1, cfg["interval"],
+                cfg["threshold"], cfg["settled_needed"], cfg["max_checks"]))
+        toolhead = self.printer.lookup_object("toolhead")
+        xo, yo = self._xo(z), self._yo(z)
+        home = route[0]
+        zm = "G0 Z%.3f F600" % (z,)
+        xy = "G0 X%.3f Y%.3f F%.0f" % (home[0] - xo, home[1] - yo,
+                                        max(self.speed, 150.0) * 60.0)
+        pos = toolhead.get_position()
+        history, prev, n, settled, change = [], None, 0, False, None
+        self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_lidar_soak")
+        try:
+            # up first, down last: never low across the plate
+            self.gcode.run_script_from_command(
+                "G90\n%s\n%s" % ((zm, xy) if pos[2] < z else (xy, zm)))
+            for n in range(1, cfg["max_checks"] + 1):
+                if n > 1:
+                    self.reactor.pause(self.reactor.monotonic()
+                                       + cfg["interval"])
+                    if self.printer.is_shutdown():
+                        logging.info("LIDAR_SOAK: printer shut down")
+                        return None
+                cur = self._soak_check(route, z)
+                temp = self._module_temp()
+                change = lidar_checks.soak_change(prev, cur)
+                if prev is not None:
+                    history.append(change)
+                prev = cur
+                self._trend_log("soak", {
+                    "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "method": "lidar", "check": n, "change": change,
+                    "readings": cur, "module_c": temp,
+                    "spots": [list(s) for s in route]})
+                gcmd.respond_info(
+                    "LiDAR soak: check %d: %s (module %s)" % (
+                        n, "first readings" if change is None and n == 1
+                        else "no spot to compare" if change is None
+                        else "largest change %.4f mm" % (change,),
+                        "n/a" if temp is None else "%.1fC" % (temp,)))
+                if lidar_checks.soak_settled(history, cfg["threshold"],
+                                             cfg["settled_needed"]):
+                    settled = True
+                    break
+        finally:
+            # (each check switches the laser off in its own finally; after
+            # a shutdown no command runs)
+            if not self.printer.is_shutdown():
+                self.gcode.run_script_from_command(
+                    "RESTORE_GCODE_STATE NAME=_lidar_soak")
+        # a soak ran: the Z home from before it is no longer good enough
+        try:
+            self.gcode.run_script_from_command(
+                "SET_GCODE_VARIABLE MACRO=_START_STATE VARIABLE=soaked"
+                " VALUE=True")
+        except self.printer.command_error as e:
+            logging.info("LIDAR_SOAK: _START_STATE: %s", e)
+        if settled:
+            msg = "LiDAR soak: settled after %d checks (largest change" \
+                " %.4f mm)" % (n, change)
+        else:
+            msg = "LiDAR soak: not settled after %d checks" % (n,)
+            self._notify(msg, "warn")
+        gcmd.respond_info(msg)
+        self._report("soak", msg, method="lidar", checks=n, settled=settled)
+        return None
+
     desc_LIDAR_STATUS = ("Check that the LiDAR answers (firmware, module"
                          " temperature); SELFTEST=1 laser/light brightness"
                          " test, AMBIENT=1 points found with the laser off")
@@ -3229,6 +3666,7 @@ class Lidar:
                 self._svc({"cmd": "begin", "name": name, "x": x, "z": z,
                            "x_dir": self.x_dir, "x_offset": xo,
                            "y_offset": yo, "captures": captures})
+                self._note_scan(name)
             else:
                 self._laser(True)
             for y in ys:
@@ -3366,6 +3804,7 @@ class Lidar:
             else:
                 req["path"] = pts
             self._svc(req)
+            self._note_scan(name)
             frame_msg = self._frame_msg()
             try:
                 self._send(frame_msg)
@@ -4563,6 +5002,7 @@ class Lidar:
             self._svc({"cmd": "begin", "name": name, "x": xs[0], "z": z,
                        "x_dir": self.x_dir, "x_offset": xo, "y_offset": yo,
                        "captures": 1, "level": self.scan_level, "path": []})
+            self._note_scan(name)
             frame_msg = self._frame_msg()
             try:
                 sweep()
