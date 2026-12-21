@@ -155,14 +155,28 @@ do_eth0() {
 
 DROPBEAR_HEADER="# managed by k1max-boot.sh (keys-only: delete config/k1max_ssh_keys_only and reboot to undo)"
 
-# 0 iff FILE holds at least one public key line
-has_key() {
-    grep -Eq '^(ssh-|ecdsa-|sk-)|[[:space:]](ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+AAAA' "$1" 2> /dev/null
+# key types the running dropbear accepts (an extended regex): K1's dropbear
+# 2019.78 takes ecdsa-sha2-nistp* and ssh-rsa; ssh-ed25519 only when
+# `dropbear -h` names ed25519 among its host key types. sk-* never.
+usable_key_types() {
+    _ut='ecdsa-sha2-nistp[0-9]+|ssh-rsa'
+    if command -v dropbear > /dev/null 2>&1 &&
+        dropbear -h 2>&1 | grep -qi ed25519; then
+        _ut="$_ut|ssh-ed25519"
+    fi
+    echo "$_ut"
+}
+
+# 0 iff FILE holds a key line (as the merge copies it: type first) of a
+# type matching the regex TYPES
+has_usable_key() {
+    grep -Eq "^($2)[[:space:]]+[A-Za-z0-9+/]" "$1" 2> /dev/null
 }
 
 # O1/O2: root's authorized_keys gets every key of $K1DIR/authorized_keys (a
 # union: no key is ever removed). Keys-only (dropbear -s) applies only with
-# the marker, at least one key, and an S50dropbear that reads DROPBEAR_ARGS;
+# the marker, at least one key in $K1DIR/authorized_keys of a type this
+# dropbear accepts (usable_key_types), and an S50dropbear that reads DROPBEAR_ARGS;
 # deleting the marker undoes it at the next boot.
 do_ssh() {
     if [ -z "$R" ] && [ ! -d /usr/data/printer_data ]; then
@@ -199,10 +213,11 @@ do_ssh() {
     INIT=$R/etc/init.d/S50dropbear
     want=no
     if [ -f "$CONFIG/k1max_ssh_keys_only" ]; then
-        if ! has_key "$AK"; then
-            log "refusing keys-only: no authorized key"
+        types=$(usable_key_types)
+        if ! has_usable_key "$SRC" "$types"; then
+            log "refusing keys-only: no key in $SRC of a type this dropbear accepts ($(echo "$types" | sed 's/-nistp\[0-9\]+/-*/; s/|/, /g')); password login stays on"
         elif ! grep -q DROPBEAR_ARGS "$INIT" 2> /dev/null; then
-            log "refusing keys-only: S50dropbear does not read DROPBEAR_ARGS"
+            log "refusing keys-only: S50dropbear does not read DROPBEAR_ARGS; password login stays on"
         else
             want=yes
         fi

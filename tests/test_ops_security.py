@@ -11,6 +11,9 @@ from tests.ops_fixture import FakeMoonraker, FakeRoot, file_mode, run_sh
 
 KEY_A = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaaaaaaaaaaaaaaaaaa a@pc"
 KEY_B = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYbbbbbbbbbb b@pi"
+KEY_RSA = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCrrrrrrrrrrrrr r@pc"
+KEY_SK = ("sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzd"
+          "HAyNTZAb3BlbnNzaC5jb20ssssss s@pc")
 AUTH = "/root/.ssh/authorized_keys"
 SRC = "/usr/data/k1max/authorized_keys"
 MARKER = "/usr/data/printer_data/config/k1max_ssh_keys_only"
@@ -94,12 +97,12 @@ class TestKeysOnly(SecTest):
         res = self.ssh()
         self.assertEqual(res.returncode, 0)
         self.assertFalse(self.fr.exists(DEFAULTS))
-        self.assertIn("refusing keys-only: no authorized key", self.log())
+        self.assertIn("refusing keys-only: no key in", self.log())
         self.assertEqual(self.restarts(), [])
 
     def test_keys_only_needs_init_support(self):
         self.fr.write(MARKER, "")
-        self.fr.write(AUTH, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.fr.write("/etc/init.d/S50dropbear", "#!/bin/sh\nexit 0\n",
                       mode=0o755)
         self.ssh()
@@ -109,7 +112,7 @@ class TestKeysOnly(SecTest):
 
     def test_keys_only_applied_once(self):
         self.fr.write(MARKER, "")
-        self.fr.write(SRC, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.ssh()
         self.assertEqual(self.fr.read(DEFAULTS),
                          HEADER + '\nDROPBEAR_ARGS="-s"\n')
@@ -119,13 +122,65 @@ class TestKeysOnly(SecTest):
 
     def test_marker_removed_undoes(self):
         self.fr.write(MARKER, "")
-        self.fr.write(AUTH, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.ssh()
         os.remove(self.fr.path(MARKER))
         self.ssh()
         self.assertFalse(self.fr.exists(DEFAULTS))
         self.assertEqual(self.restarts(), ["restart", "restart"])
-        self.assertEqual(self.fr.read(AUTH), KEY_A + "\n")   # keys stay
+        self.assertEqual(self.fr.read(AUTH), KEY_B + "\n")   # keys stay
+
+    # review finding 2: only key types the running dropbear accepts count,
+    # and only from the managed list $K1DIR/authorized_keys
+    def assert_refused(self, why):
+        self.assertFalse(self.fr.exists(DEFAULTS))
+        self.assertEqual(self.restarts(), [])
+        self.assertIn("refusing keys-only: " + why, self.log())
+        self.assertIn("password login stays on", self.log())
+
+    def test_keys_only_refuses_ed25519_on_old_dropbear(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n" + KEY_SK + "\n")
+        self.fr.stub("dropbear", 'echo "Dropbear server v2019.78 '
+                     'https://matt.ucc.asn.au/dropbear/dropbear.html"\n'
+                     'echo "-r keyfile  Specify hostkeys (repeatable)"\n'
+                     'echo "  - dss /etc/dropbear/dropbear_dss_host_key"\n'
+                     'echo "  - rsa /etc/dropbear/dropbear_rsa_host_key"\n'
+                     'echo "  - ecdsa /etc/dropbear/dropbear_ecdsa_host_key"'
+                     ' >&2\nexit 0')
+        self.ssh()
+        self.assert_refused("no key in " )
+        self.assertIn("ecdsa-sha2-*", self.log())
+
+    def test_keys_only_refuses_ed25519_without_dropbear(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n")
+        self.ssh()
+        self.assert_refused("no key in ")
+
+    def test_keys_only_ed25519_when_dropbear_supports_it(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n")
+        self.fr.stub("dropbear", 'echo "  - ed25519 /etc/dropbear/'
+                     'dropbear_ed25519_host_key" >&2\nexit 0')
+        self.ssh()
+        self.assertTrue(self.fr.exists(DEFAULTS))
+        self.assertEqual(self.restarts(), ["restart"])
+        self.assertEqual(self.fr.calls("dropbear"), ["-h"])
+
+    def test_keys_only_rsa_accepted(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, "# my key\n" + KEY_RSA + "\n")
+        self.ssh()
+        self.assertTrue(self.fr.exists(DEFAULTS))
+
+    def test_keys_only_ignores_keys_outside_managed_list(self):
+        # a stale or foreign ecdsa key in root's file does not count
+        self.fr.write(MARKER, "")
+        self.fr.write(AUTH, KEY_B + "\n")
+        self.fr.write(SRC, "# no keys yet\n")
+        self.ssh()
+        self.assert_refused("no key in ")
 
     def test_unmanaged_defaults_untouched(self):
         self.fr.write(DEFAULTS, 'DROPBEAR_ARGS="-p 2222"\n')
