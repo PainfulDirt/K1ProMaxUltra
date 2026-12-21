@@ -3455,7 +3455,8 @@ class Lidar:
 
     def _soak_spots(self, gcmd):
         """The laser spots (bed X, Y): SPOTS="x,y;x,y;..." (the first one
-        the Z home spot), else the home spot of _HOMING_PARAMS and the
+        the Z home spot), else the home spot of _HOMING_PARAMS (a nozzle
+        position: plus the probe's offset, where the probe reads) and the
         corners of the mesh area inset SOAK_INSET (front-left, front-right,
         back-right, back-left). ValueError when there are none."""
         raw = self._job_param(gcmd, "SPOTS")
@@ -3476,6 +3477,13 @@ class Lidar:
             home = (float(hp["home_x"]), float(hp["home_y"]))
         except (KeyError, TypeError, ValueError):
             raise ValueError("no Z home spot (_HOMING_PARAMS home_x/home_y)")
+        probe = self.printer.lookup_object("probe", None)
+        try:
+            po = [float(v) for v in probe.get_offsets()[:2]]
+            if all(math.isfinite(v) for v in po):
+                home = (round(home[0] + po[0], 3), round(home[1] + po[1], 3))
+        except Exception:
+            pass        # no probe (or no offsets): the nozzle's spot
         bm = self.printer.lookup_object("bed_mesh", None)
         cfg = getattr(getattr(bm, "bmc", None), "orig_config", None) or {}
         try:

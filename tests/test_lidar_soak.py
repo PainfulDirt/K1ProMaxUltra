@@ -170,6 +170,19 @@ class TestSoakCommand(unittest.TestCase):
                                        (235.0, 30.0), (235.0, 270.0),
                                        (35.0, 270.0)])
 
+    def test_default_home_spot_is_where_the_probe_reads(self):
+        # review fix: _HOMING_PARAMS home_x/home_y is the nozzle's position;
+        # the probe (and the spot START_PRINT passes) is at + its offset
+        class Probe:
+            def get_offsets(self):
+                return (0.0, 20.3, 0.5)
+        rig = SoakRig(bed=converging)
+        rig.printer.add_object("probe", Probe())
+        rig.run()
+        self.assertEqual(rig.spots()[0], (150.0, 170.3))
+        self.assertEqual(rig.spots()[1:], [(35.0, 30.0), (235.0, 30.0),
+                                           (235.0, 270.0), (35.0, 270.0)])
+
     def test_soak_runs_until_settled(self):
         rig = SoakRig(bed=converging)
         reports = []
