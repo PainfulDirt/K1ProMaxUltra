@@ -2360,7 +2360,8 @@ class Lidar:
                     "FIRST_LAYER_SCAN", "SKEW_SCAN", "SKEW_CALIBRATE",
                     "LIDAR_STREAM_MODE", "LIDAR_PA_FLOW_CALIBRATE",
                     "LIDAR_PA_FLOW_STEP", "LIDAR_FLOW_SAVE", "LIDAR_PA_SAVE",
-                    "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT"):
+                    "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT",
+                    "LIDAR_SOAK"):
             fn = self._keyed(cmd, getattr(self, "cmd_" + cmd))
             if cmd in self.TEMP_LOGGED:
                 fn = self._temp_logged(cmd, fn)
@@ -3312,6 +3313,268 @@ class Lidar:
         self._trend_log("plate", rec)
         self._report("plate", msg, clear=self.plate_clear,
                      debris=len(debris), mismatch=mismatch)
+
+    # ---------------------------------------------------- LiDAR soak (FL3)
+    # _GLASS_SOAK's variables (tuning.cfg) and their defaults
+    SOAK_VARS = (("interval", 40.0), ("threshold", 0.012),
+                 ("settled_needed", 2), ("max_checks", 18))
+    SOAK_FRAMES = 5                  # frames per spot and check
+    SOAK_INSET = (15.0, 10.0)        # mesh-area corners, inset X / Y (mm)
+    SOAK_FALLBACK = "_GLASS_SOAK FORCE=1 METHOD=probe"
+
+    def _macro_vars(self, name):
+        obj = self.printer.lookup_object("gcode_macro " + name, None)
+        v = getattr(obj, "variables", None)
+        return v if isinstance(v, dict) else {}
+
+    def _soak_settings(self):
+        sv = self._macro_vars("_GLASS_SOAK")
+        out = {}
+        for k, default in self.SOAK_VARS:
+            try:
+                v = type(default)(sv.get(k, default))
+            except (TypeError, ValueError):
+                v = default
+            out[k] = v if v > 0 else default
+        out["max_checks"] = min(out["max_checks"], 60)
+        out["interval"] = min(out["interval"], 600.0)
+        return out
+
+    def _soak_spots(self, gcmd):
+        """The laser spots (bed X, Y): SPOTS="x,y;x,y;..." (the first one
+        the Z home spot), else the home spot of _HOMING_PARAMS and the
+        corners of the mesh area inset SOAK_INSET (front-left, front-right,
+        back-right, back-left). ValueError when there are none."""
+        raw = self._job_param(gcmd, "SPOTS")
+        if raw is not None:
+            spots = []
+            for part in raw.split(";"):
+                if not part.strip():
+                    continue
+                xy = [float(v) for v in part.split(",")]
+                if len(xy) != 2 or not all(math.isfinite(v) for v in xy):
+                    raise ValueError("bad SPOTS entry %r" % (part,))
+                spots.append((xy[0], xy[1]))
+            if not spots:
+                raise ValueError("SPOTS is empty")
+            return spots
+        hp = self._macro_vars("_HOMING_PARAMS")
+        try:
+            home = (float(hp["home_x"]), float(hp["home_y"]))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("no Z home spot (_HOMING_PARAMS home_x/home_y)")
+        bm = self.printer.lookup_object("bed_mesh", None)
+        cfg = getattr(getattr(bm, "bmc", None), "orig_config", None) or {}
+        try:
+            (x0, y0), (x1, y1) = [[float(v) for v in cfg[k]][:2]
+                                  for k in ("mesh_min", "mesh_max")]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("no mesh area (bed_mesh mesh_min/mesh_max)")
+        ix, iy = self.SOAK_INSET
+        x0, x1, y0, y1 = x0 + ix, x1 - ix, y0 + iy, y1 - iy
+        return [home, (x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+    def _soak_route(self, gcmd, spots, z):
+        """The spots the laser can visit at nozzle height z, every move
+        (from where the toolhead is, between the spots and back to the
+        home spot for the next check) passed by _check_reach; a refused
+        corner is left out. ValueError when the home spot is refused or no
+        corner is left."""
+        err = self.printer.command_error
+        xo, yo = self._xo(z), self._yo(z)
+        pos = self.printer.lookup_object("toolhead").get_position()
+        home = spots[0]
+        try:
+            self._check_reach(gcmd, [(pos[0] + xo, pos[1] + yo,
+                                      home[0], home[1])], z)
+        except err as e:
+            raise ValueError("home spot refused: %s" % (e,))
+        route = [home]
+        for s in spots[1:]:
+            try:
+                self._check_reach(gcmd, [(route[-1][0], route[-1][1],
+                                          s[0], s[1])], z)
+            except err as e:
+                gcmd.respond_info("LiDAR soak: spot X%.0f Y%.0f skipped (%s)"
+                                  % (s[0], s[1], e))
+                continue
+            route.append(s)
+        # back to the home spot for the next check
+        while len(route) > 1:
+            try:
+                self._check_reach(gcmd, [(route[-1][0], route[-1][1],
+                                          home[0], home[1])], z)
+                break
+            except err as e:
+                s = route.pop()
+                gcmd.respond_info("LiDAR soak: spot X%.0f Y%.0f skipped (%s)"
+                                  % (s[0], s[1], e))
+        if len(route) < 2:
+            raise ValueError("no corner the laser can reach")
+        return route
+
+    def _soak_frame(self):
+        """Median distance (um) of one frame, or None (no points)."""
+        return self._median_dist(
+            self._call_raw({"control": "get_point_cloud"})[0])
+
+    def _soak_check(self, route, z):
+        """One check: the laser on, SOAK_FRAMES frames at each spot (only
+        their medians are kept), the laser off. -> [mm or None]."""
+        toolhead = self.printer.lookup_object("toolhead")
+        xo, yo = self._xo(z), self._yo(z)
+        f = max(self.speed, 150.0) * 60.0
+        out = []
+        try:
+            self._laser(True)
+            for x, y in route:
+                self.gcode.run_script_from_command(
+                    "G0 X%.3f Y%.3f F%.0f" % (x - xo, y - yo, f))
+                toolhead.wait_moves()
+                self.reactor.pause(self.reactor.monotonic() + self.settle)
+                d = [self._soak_frame() for i in range(self.SOAK_FRAMES)]
+                d = [v for v in d if v is not None]
+                out.append(round(median(d) * 0.001, 5) if d else None)
+        finally:
+            self._laser(False)
+        if out[0] is None:
+            raise self.printer.command_error(
+                "LiDAR: no points at the home spot")
+        return out
+
+    desc_LIDAR_SOAK = (
+        "Glass soak with the LiDAR: the home spot and the print-area corners"
+        " every 40 s until the bed stops moving (BED_TEMP= heats first,"
+        " SPOTS=\"x,y;...\", FORCE=1 with the switch off); on a LiDAR"
+        " failure the probe soak runs; never fails")
+
+    def cmd_LIDAR_SOAK(self, gcmd):
+        # never raises: a LiDAR failure becomes the probe soak
+        try:
+            reason = self._soak(gcmd)
+        except Exception as e:
+            logging.exception("LIDAR_SOAK")
+            reason = "error: %s" % (e,)
+        if reason is None:
+            return
+        if self.printer.is_shutdown():
+            logging.info("LIDAR_SOAK: %s (printer shut down)", reason)
+            return
+        try:
+            gcmd.respond_info("LiDAR soak: %s - the probe soak runs instead"
+                              % (reason,))
+            self._notify("LiDAR soak: %s - probe soak" % (reason,), "warn")
+            self._trend_log("soak", {
+                "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "method": "probe", "reason": reason})
+            self.gcode.run_script_from_command(self.SOAK_FALLBACK)
+        except Exception as e:
+            logging.exception("LIDAR_SOAK: probe soak")
+            try:
+                gcmd.respond_info("LiDAR soak: the probe soak failed too"
+                                  " (%s)" % (e,))
+            except Exception:
+                logging.exception("LIDAR_SOAK: console")
+
+    def _soak(self, gcmd):
+        """The soak; None when done (settled, not settled, switched off),
+        else why the probe soak has to run."""
+        force = self._job_param(gcmd, "FORCE", int) == 1
+        pin = self.printer.lookup_object("output_pin Adaptive_Glass_Soak",
+                                         None)
+        on = pin is not None and pin.get_status(
+            self.reactor.monotonic()).get("value", 0) > 0
+        enabled = self._macro_vars("_GLASS_SOAK").get("enabled", True)
+        if not enabled or not (on or force):
+            gcmd.respond_info("LiDAR soak: switched off")
+            self._report("soak", "switched off", result="off")
+            return None
+        bed = self._job_param(gcmd, "BED_TEMP", float)
+        if bed is not None and bed > 0:
+            self.gcode.run_script_from_command("M190 S%.0f" % (bed,))
+        if self._preflight_blocked():
+            return "the LiDAR pre-flight failed (%s)" % (
+                (self.preflight or {}).get("reason") or "?",)
+        cfg = self._soak_settings()
+        try:
+            spots = self._soak_spots(gcmd)
+        except ValueError as e:
+            return str(e)
+        z = self.scan_z
+        try:
+            route = self._soak_route(gcmd, spots, z)
+        except ValueError as e:
+            return str(e)
+        self._soak_last_spots = list(route)
+        gcmd.respond_info(
+            "LiDAR soak: watching %d spots (the Z home spot and %d corners),"
+            " a check every %.0f s until it moved less than %.3f mm %d"
+            " times in a row (at most %d checks)" % (
+                len(route), len(route) - 1, cfg["interval"],
+                cfg["threshold"], cfg["settled_needed"], cfg["max_checks"]))
+        toolhead = self.printer.lookup_object("toolhead")
+        xo, yo = self._xo(z), self._yo(z)
+        home = route[0]
+        zm = "G0 Z%.3f F600" % (z,)
+        xy = "G0 X%.3f Y%.3f F%.0f" % (home[0] - xo, home[1] - yo,
+                                        max(self.speed, 150.0) * 60.0)
+        pos = toolhead.get_position()
+        history, prev, n, settled, change = [], None, 0, False, None
+        self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_lidar_soak")
+        try:
+            # up first, down last: never low across the plate
+            self.gcode.run_script_from_command(
+                "G90\n%s\n%s" % ((zm, xy) if pos[2] < z else (xy, zm)))
+            for n in range(1, cfg["max_checks"] + 1):
+                if n > 1:
+                    self.reactor.pause(self.reactor.monotonic()
+                                       + cfg["interval"])
+                    if self.printer.is_shutdown():
+                        logging.info("LIDAR_SOAK: printer shut down")
+                        return None
+                cur = self._soak_check(route, z)
+                temp = self._module_temp()
+                change = lidar_checks.soak_change(prev, cur)
+                if prev is not None:
+                    history.append(change)
+                prev = cur
+                self._trend_log("soak", {
+                    "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "method": "lidar", "check": n, "change": change,
+                    "readings": cur, "module_c": temp,
+                    "spots": [list(s) for s in route]})
+                gcmd.respond_info(
+                    "LiDAR soak: check %d: %s (module %s)" % (
+                        n, "first readings" if change is None and n == 1
+                        else "no spot to compare" if change is None
+                        else "largest change %.4f mm" % (change,),
+                        "n/a" if temp is None else "%.1fC" % (temp,)))
+                if lidar_checks.soak_settled(history, cfg["threshold"],
+                                             cfg["settled_needed"]):
+                    settled = True
+                    break
+        finally:
+            # (each check switches the laser off in its own finally; after
+            # a shutdown no command runs)
+            if not self.printer.is_shutdown():
+                self.gcode.run_script_from_command(
+                    "RESTORE_GCODE_STATE NAME=_lidar_soak")
+        # a soak ran: the Z home from before it is no longer good enough
+        try:
+            self.gcode.run_script_from_command(
+                "SET_GCODE_VARIABLE MACRO=_START_STATE VARIABLE=soaked"
+                " VALUE=True")
+        except self.printer.command_error as e:
+            logging.info("LIDAR_SOAK: _START_STATE: %s", e)
+        if settled:
+            msg = "LiDAR soak: settled after %d checks (largest change" \
+                " %.4f mm)" % (n, change)
+        else:
+            msg = "LiDAR soak: not settled after %d checks" % (n,)
+            self._notify(msg, "warn")
+        gcmd.respond_info(msg)
+        self._report("soak", msg, method="lidar", checks=n, settled=settled)
+        return None
 
     desc_LIDAR_STATUS = ("Check that the LiDAR answers (firmware, module"
                          " temperature); SELFTEST=1 laser/light brightness"
