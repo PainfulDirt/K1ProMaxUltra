@@ -173,5 +173,26 @@ class Macros(unittest.TestCase):
         self.assertIn("RUN_SHELL_COMMAND CMD=backup_printer_cfg", L)
 
 
+
+class DriverTBL(unittest.TestCase):     # O10, own commit, gated by P9
+    def test_tbl_override_at_the_end(self):
+        c = parse(PRINTER)
+        for axis in ("stepper_x", "stepper_y"):
+            with self.subTest(axis=axis):
+                sec = "tmc2209 " + axis
+                self.assertEqual(c.options(sec), ["driver_tbl"])
+                self.assertEqual(c.get(sec, "driver_TBL"), "2")
+        order = [h for h, _ in headers(PRINTER)]
+        self.assertEqual(order[-3:], ["heater_bed", "tmc2209 stepper_x",
+                                      "tmc2209 stepper_y"])
+
+    def test_gate_comment(self):
+        self.assertIn(
+            '# Kalico warns "TOFF=1 with TBL=0" at every start; TBL 2 is the '
+            "datasheet minimum for TOFF 1.\n"
+            "# Applied only after the phase-correction profile check "
+            "(W4 printer test P9).\n", PRINTER)
+        self.assertIn("git revert", PRINTER)
+
 if __name__ == "__main__":
     unittest.main()
