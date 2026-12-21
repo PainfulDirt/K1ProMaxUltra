@@ -153,8 +153,87 @@ do_eth0() {
     return 0
 }
 
-# SSH key sync and keys-only (Task 7)
+DROPBEAR_HEADER="# managed by k1max-boot.sh (keys-only: delete config/k1max_ssh_keys_only and reboot to undo)"
+
+# 0 iff FILE holds at least one public key line
+has_key() {
+    grep -Eq '^(ssh-|ecdsa-|sk-)|[[:space:]](ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+AAAA' "$1" 2> /dev/null
+}
+
+# O1/O2: root's authorized_keys gets every key of $K1DIR/authorized_keys (a
+# union: no key is ever removed). Keys-only (dropbear -s) applies only with
+# the marker, at least one key, and an S50dropbear that reads DROPBEAR_ARGS;
+# deleting the marker undoes it at the next boot.
 do_ssh() {
+    if [ -z "$R" ] && [ ! -d /usr/data/printer_data ]; then
+        log "WARN ssh: not a K1 (no /usr/data/printer_data), nothing changed"
+        return 0
+    fi
+    home=$(awk -F: '$1 == "root" { print $6; exit }' "$R/etc/passwd" 2> /dev/null)
+    [ -n "$home" ] || home=/root
+    SSHD=$R$home/.ssh
+    AK=$SSHD/authorized_keys
+    SRC=$K1DIR/authorized_keys
+
+    if [ -f "$SRC" ] || [ -f "$AK" ]; then
+        mkdir -p "$SSHD" && chmod 700 "$SSHD"
+        # awk 1: a last line without newline must not run into the next key
+        old_n=0
+        [ -f "$AK" ] && old_n=$(awk '!seen[$0]++' "$AK" | wc -l)
+        if ! { [ -f "$AK" ] && awk 1 "$AK"
+               grep -E '^(ssh-|ecdsa-|sk-)' "$SRC" 2> /dev/null; } |
+                awk '!seen[$0]++' > "$AK.k1new" ||
+                [ "$(wc -l < "$AK.k1new")" -lt "$old_n" ]; then
+            rm -f "$AK.k1new"
+            log "WARN ssh: could not write $AK.k1new, authorized_keys unchanged"
+        elif [ -f "$AK" ] && cmp -s "$AK.k1new" "$AK"; then
+            rm -f "$AK.k1new"
+        else
+            chmod 600 "$AK.k1new" && mv "$AK.k1new" "$AK" &&
+                log "ssh: authorized_keys updated ($(grep -Ec '^(ssh-|ecdsa-|sk-)' "$AK") key line(s))"
+        fi
+        chmod 600 "$AK" 2> /dev/null
+    fi
+
+    DEF=$R/etc/default/dropbear
+    INIT=$R/etc/init.d/S50dropbear
+    want=no
+    if [ -f "$CONFIG/k1max_ssh_keys_only" ]; then
+        if ! has_key "$AK"; then
+            log "refusing keys-only: no authorized key"
+        elif ! grep -q DROPBEAR_ARGS "$INIT" 2> /dev/null; then
+            log "refusing keys-only: S50dropbear does not read DROPBEAR_ARGS"
+        else
+            want=yes
+        fi
+    fi
+    ours=yes
+    if [ -f "$DEF" ] && [ "$(head -n 1 "$DEF")" != "$DROPBEAR_HEADER" ]; then
+        ours=no
+    fi
+    changed=no
+    if [ "$want" = yes ]; then
+        if [ "$ours" = no ]; then
+            log "refusing keys-only: $DEF is not managed by k1max-boot.sh, left alone"
+        else
+            mkdir -p "$(dirname "$DEF")"
+            printf '%s\nDROPBEAR_ARGS="-s"\n' "$DROPBEAR_HEADER" > "$DEF.k1new"
+            if cmp -s "$DEF.k1new" "$DEF"; then
+                rm -f "$DEF.k1new"
+            else
+                mv "$DEF.k1new" "$DEF" && changed=yes &&
+                    log "ssh: keys-only enabled (password login off)"
+            fi
+        fi
+    elif [ -f "$DEF" ]; then
+        if [ "$ours" = yes ]; then
+            rm -f "$DEF" && changed=yes && log "ssh: keys-only disabled (password login on)"
+        else
+            log "ssh: $DEF is not managed by k1max-boot.sh, left alone"
+        fi
+    fi
+    # restarts only the listener; open sessions survive
+    [ "$changed" = yes ] && sh "$INIT" restart > /dev/null 2>&1
     return 0
 }
 

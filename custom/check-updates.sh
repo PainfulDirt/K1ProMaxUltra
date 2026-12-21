@@ -83,6 +83,10 @@ write_updates() {
             echo
             echo "Kalico checkout has local changes: $kl_dirty"
         fi
+        echo
+        echo "## Security"
+        echo
+        echo "$security"
     } > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
 }
 
@@ -108,6 +112,12 @@ check() {
             grep -q . && kl_fw=yes
     fi
     kl_dirty=$(dirty_paths "$KLIPPER")
+    # read-only, never prints a secret (O1 O2 FG4)
+    if [ -f "$C/security-check.sh" ]; then
+        security=$(sh "$C/security-check.sh" 2> /dev/null | sed 's/$/  /')
+    else
+        security="Not checked: security-check.sh missing."
+    fi
 
     write_updates
     k1_log "$LOG" "pellcorp $pc_count${pc_reason:+ ($pc_reason)}, kalico $kl_count${kl_reason:+ ($kl_reason)}"
