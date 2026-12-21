@@ -1,21 +1,50 @@
 # custom/
 
-Things that live outside `printer_data` and are recreated by `k1max-boot.sh`
-(run at every boot from `/etc/init.d/S54k1max`, before Klipper starts, and
-after every update):
+Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every boot (from `/etc/init.d/S54k1max`, before Klipper starts) and after every update.
+
+## Kalico plugins
+
+`k1max-boot.sh` links these 12 into `klipper/klippy/plugins/` (the `PLUGINS=` line at the top of the script):
 
 | File | What it does |
 |---|---|
-| `twist_touch.py` | Kalico plugin providing `AXIS_TWIST_TOUCH_CALIBRATE` (axis twist with the load cells); linked into `klipper/klippy/plugins/` |
-| `keep_out.py` | Kalico plugin for `[keep_out]`: keeps the toolhead out of zones where the probe hits the frame (travel goes around, anything else is refused); linked into `klipper/klippy/plugins/` |
-| `lidar.py` | Kalico plugin for `[lidar]`: LiDAR scans, meshes and calibrations through the driver's socket `/tmp/ai_server_uds` (`lidar-direct.py`); linked into `klipper/klippy/plugins/` |
-| `lidar-start.sh` | keeps the LiDAR powered (stock `laser_status.sh` switches it off without `/tmp/load_done`), starts the open driver `lidar-direct.py` and `lidar-bridge.py` if they aren't running; `lidar-start.sh restart` stops both first (the `LIDAR_DRIVER` macro); run in the background by `k1max-boot.sh`. Creality's `cx_ai_middleware` is retired (never started; manual fallback in `LIDAR-NOTES.md`) |
-| `lidar-direct.py` | the open LiDAR driver (replaces `cx_ai_middleware`, same JSON API on `/tmp/ai_server_uds`); frame stream for dwell scans, re-init after module/USB loss (restoring laser, stream, level, exposure, gain), IR camera on HTTP port 8081; log `/tmp/lidar-direct.log` |
-| `lidar_serial.py` | the module's serial protocol (frames, authentication, init, commands); refuses the unsafe commands (flash writes, IR type 0, watchdog) |
-| `lidar-bridge.py` | forwards the driver's socket over TCP (port 7130, only from the helper's address) for `helper/lidar_service.py`; started by `lidar-start.sh` |
-| `LIDAR-NOTES.md` | what's known about the LiDAR: hardware, the socket API (middleware and open driver), the serial frame format, Creality's calibrations, and what not to run |
-| `k1max-boot.sh` | recreates the plugin links and `/etc/init.d/S54k1max`, retires Pellcorp's Bed_Warp_Stabilisation, merges the crontab line into root's crontab (other entries kept), starts `crond` |
-| `S54k1max` | the init script itself (copied to `/etc/init.d/`) |
-| `crontab` | runs `check-updates.sh` every night at 4:00 |
-| `check-updates.sh` | checks Pellcorp and Kalico for new commits and writes `UPDATES.md` to the config folder (installs nothing) |
-| `update.sh` | backs up overrides (and pushes to GitHub), updates Pellcorp or Kalico, re-links, checks Klipper is `ready`; used by the `PRINTER_UPDATE_*` macros |
+| `twist_touch.py` | `AXIS_TWIST_TOUCH_CALIBRATE`: axis twist measured with the load cells |
+| `keep_out.py` | `[keep_out]`: keeps the toolhead out of the zones where the probe hits the frame (travel goes around, anything else is refused) |
+| `lidar.py` | `[lidar]`: LiDAR scans, meshes, calibrations and the LiDAR checks (`LIDAR_PREFLIGHT`, `LIDAR_SOAK`, `LIDAR_PLATE_CHECK`, ...) |
+| `lidar_serial.py` | the module's serial protocol; refuses the unsafe commands (flash writes, IR type 0, watchdog). No config section: `lidar.py` and `lidar-direct.py` import it |
+| `lidar_checks.py` | pure checks shared by `lidar.py` and the Pi service; imported by `lidar.py` |
+| `nozzle_wipe.py` | `NOZZLE_WIPE` / `NOZZLE_SCRUB`: the Nozzle Deep Clean on the rear edge of the bed |
+| `probe_retry.py` | `PROBE` that retries the Microprobe's rare deploy glitch |
+| `filament_store.py` | per-filament, per-nozzle saved values (`FILAMENT_APPLY`, `FILAMENT_STATUS`, `FILAMENT_STORE_EXPORT`, `NOZZLE_HOURS_ADD`) |
+| `start_report.py` | START_PRINT's step report and the bed/soak tracker |
+| `bed_screw_watch.py` | how far to turn each bed screw (`BED_SCREWS_*`, `SCREWS_TILT_TOUCH`). Not called `bed_screws`: Klipper ships `extras/bed_screws.py` and `extras/bed_tilt.py` |
+| `hotend_guard.py` | hotend fan rpm and MCU temperatures; heater off and pause when they go bad |
+| `flush_monitor.py` | step-flush timing monitor (diagnostic, changes nothing) |
+
+`phase_correction.cfg` is linked to `/usr/data/k1max/` only when klipper-phase-correction and Kalico's `motion_queuing` are installed.
+
+## LiDAR daemons (never linked into Klipper)
+
+| File | What it does |
+|---|---|
+| `lidar-start.sh` | keeps the LiDAR powered and starts `lidar-direct.py` and `lidar-bridge.py` if they aren't running (with `service: 127.0.0.1:<port>` in `[lidar]` it runs `helper/lidar_service.py` here instead of on the Pi); `restart` stops them first (the `LIDAR_DRIVER` macro). Started in the background by `k1max-boot.sh` |
+| `lidar-direct.py` | the open LiDAR driver (replaces Creality's `cx_ai_middleware`, same JSON API on `/tmp/ai_server_uds`); IR camera on port 8081; log `/tmp/lidar-direct.log` |
+| `lidar-camera-off.jpg` | the picture the camera endpoint returns while `LiDAR_Camera` is off |
+| `lidar-bridge.py` | forwards the driver's socket to the Pi over the Ethernet cable (port 7130, only from the Pi's address) |
+| `k1max-net.env` | the cable's addresses and ports (`KEY=value`, read with sed, never sourced) |
+| `LIDAR-NOTES.md` | what's known about the LiDAR: hardware, socket API, serial frames, Creality's calibrations, what not to run |
+
+## Boot and ops scripts
+
+| File | What it does |
+|---|---|
+| `k1max-boot.sh` | `all` (default): plugin links, pre-push hook, eth0, SSH keys, cron, background jobs; `links`, `ssh` or `check` (changes nothing, exit 1 on a FAIL) for one part |
+| `S54k1max` | the init script (copied to `/etc/init.d/`) |
+| `k1max-lib.sh` | shared functions of the shell scripts (BusyBox sh) |
+| `crontab` | update check at 4:00, cleanup at 3:30; merged into root's crontab, other entries kept |
+| `check-updates.sh` | checks Pellcorp and Kalico for new commits and writes `UPDATES.md` (installs nothing); `--bg`, `--boot` (waits for the clock) |
+| `update.sh` | snapshot, update Pellcorp or Kalico, re-link, check Klipper, roll back on failure; used by the `PRINTER_UPDATE_*` macros |
+| `cleanup.sh` | disk cleanup (logs, old backups, old G-code when space is low); `--dry-run` only lists |
+| `security-check.sh` | read-only security summary (`SECURITY_STATUS`, and the `## Security` part of `UPDATES.md`) |
+| `prepush-scan.sh` | secret scan of what a push would publish; pre-push hook on the PC, and on the printer before the overrides are pushed |
+| `backup-printer-cfg.sh` | copies `printer.cfg` and `variables.cfg` locally and to the Pi before an automatic SAVE_CONFIG |

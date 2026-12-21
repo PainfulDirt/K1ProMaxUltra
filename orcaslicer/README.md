@@ -2,6 +2,8 @@
 
 Made for this printer on 2026-09-28: Simple AF with Kalico, Microprobe V2 plus load cells, glass bed, and the calibration done that day.
 
+These are the plain generated presets. The presets the printer's owner actually prints with live in their own Orca install, adjusted by hand from these; the published version of those is [PainfulDirt/Creality-K1-Max-2026-Orca-Slicer-Profiles](https://github.com/PainfulDirt/Creality-K1-Max-2026-Orca-Slicer-Profiles) (updated 2026-12-21).
+
 ## Import
 
 In OrcaSlicer: **File → Import → Import Configs…**, then choose `K1Max-Tuned-OrcaSlicer-profiles.zip`. You can also multi-select the `.json` files in `machine/`, `process/` and `filament/`. Restart Orca if the new printers don't appear.
@@ -33,7 +35,7 @@ Orca won't slice a part placed there. The corners are cut out of the bed shape (
 | 1.0 | 0.20 · 0.30 · 0.40 · 0.50 · 0.60 · 0.70 | 0.50 |
 
 - **Layer heights** run from about 20% of the nozzle size (finest) to 70–80% (coarsest).
-- **Filaments:** 12 presets, and each works with all five nozzles:
+- **Filaments:** 13 presets: the 12 below, each for all five nozzles, plus `PLA Speed Benchy` (see *Speed Benchy*):
 
 | Filament | Nozzle / bed °C | Max flow (mm³/s) | PA (0.4) | Notes |
 |---|---|---|---|---|
@@ -91,7 +93,7 @@ For fun and bragging rights. Use them with the **`PLA Speed Benchy @K1 Max Tuned
   `PROFILE`, `FILAMENT_NAME`, `FILAMENT_TYPE` and `PLATE` are in double quotes, because names like `Textured PEI Plate` contain spaces; so filament and plate names must not contain `"`. Files sliced with older presets lack `PROFILE`, `NOZZLE` and `PLATE`: they still print, with warnings.
 - **Layer progress:** every layer sends `SET_PRINT_STATS_INFO`, so Fluidd and the screen show layer X/Y and "pause at layer" works. At the start of layer 2 the layer G-code calls `_FIRST_LAYER_AFTER`, the printer's check of the finished first layer.
 - **Object labels are on.** The adaptive bed mesh reads them.
-- **Acceleration:** walls 4000–5000, top surfaces 2500–3000, infill 8000–10000, travel 12000. The input shaper result (X 3hump_ei 77.6 Hz, Y ei 52 Hz) gives crisp corners up to roughly 4400–5800 mm/s².
+- **Acceleration:** walls 4000–5000, top surfaces 2500–3000, infill 8000–10000, travel 12000. The input shaper result (X 3hump_ei 79.2 Hz, Y mzv 44.0 Hz) gives crisp corners up to roughly 4400–5800 mm/s².
 - **Jerk is 0**, so Orca no longer overrides the printer's corner velocity of 5 (the value the shaper was tuned with). The stock Creality profile forced 20.
 - **Arc fitting is off.** Klipper's `[gcode_arcs]` resolution is 1 mm, which would turn small circles into visible facets.
 - **Filament start G-code:**
@@ -99,7 +101,7 @@ For fun and bragging rights. Use them with the **`PLA Speed Benchy @K1 Max Tuned
   - `M141` sets the temperature at which the chamber fan kicks in: PLA 35 °C, PETG 40 °C, ABS/ASA 60 °C (so the chamber stays warm).
   - `SET_PRESSURE_ADVANCE`, the file's only PA command, per nozzle when the printer has learned one (see below). Orca's own *Pressure advance* switch is off on purpose, so Orca adds no second PA command.
 - **PETG** uses what printed your good Benchy: 250 °C nozzle, 70 °C bed. PA is 0.046, from your PA test.
-- **Flow ratio is 1.0 for every filament.** The printer applies the flow measured by `LIDAR_FLOW_CALIBRATION` itself, as M221 at print start (tuning.cfg:507-511), so a ratio in Orca would correct the flow twice.
+- **Flow ratio is 1.0 for every filament.** The printer applies the flow measured by `LIDAR_FLOW_CALIBRATION` itself, as M221 at print start (`FILAMENT_APPLY`, called from `_SAF_START_PRINT_AFTER_BED_MESH` in tuning.cfg), so a ratio in Orca would correct the flow twice.
 - **0.2 nozzle:** Arachne walls, and gap fill only on top and bottom surfaces. Orca 2.4.2's gap fill between walls fails on some models at 0.06 and 0.08 mm layers with this nozzle.
 
 ## Learned PA and flow from the printer
@@ -130,7 +132,7 @@ What the generator does with it:
 
 ## Testing
 
-Every Balanced process, the tiers on every nozzle, and the Fast tier on a large block were sliced on a 3DBenchy with the Orca 2.4.2 command-line slicer, using the full inherited settings, as were all 12 filaments. All sliced with the correct layer heights, line widths, first layers, temperatures and object labels. The GUI import itself hasn't been tried.
+Every Balanced process, the tiers on every nozzle, and the Fast tier on a large block were sliced on a 3DBenchy with the Orca 2.4.2 command-line slicer, using the full inherited settings, as were all 13 filaments (`PLA Speed Benchy` with its own Speed Benchy processes). All sliced with the correct layer heights, line widths, first layers, temperatures and object labels. The GUI import itself hasn't been tried.
 
 ## Changing things
 
