@@ -108,6 +108,30 @@ class TestSnapshot(RollbackTest):
         self.assertEqual(self.fr.calls("installer"), [])
         self.assertEqual(self.snapshots(), [])
 
+    # review finding 5: a snapshot that cannot serve a rollback
+    def test_snapshot_refused_clock_not_set(self):
+        res = self.u.run(["pellcorp"], K1MAX_NOW=0)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Update refused: the clock is not set", self.u.said())
+        self.assertEqual(self.fr.calls("installer"), [])
+        self.assertEqual(self.snapshots(), [])
+
+    def test_snapshot_refused_when_pruned_at_once(self):
+        for n in ("29990101-000000", "29990101-000001"):
+            os.makedirs(self.fr.path(BACKUPS + "/k1max-update-" + n))
+        res = self.u.run(["pellcorp"])
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Update refused: the snapshot failed", self.u.said())
+        self.assertEqual(self.fr.calls("installer"), [])
+
+    def test_rollback_refuses_snapshot_without_heads(self):
+        d = BACKUPS + "/k1max-update-20261201-000000"
+        self.fr.write(d + "/info", "what=manual\n")
+        res = self.u.run(["--rollback", self.fr.path(d)])
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self.fr.calls("S55"), [])
+        self.assertIn("no Pellcorp or Kalico head", self.u.said())
+
     def test_keeps_two_snapshots(self):
         for _ in range(3):
             res = self.u.run(["pellcorp"])

@@ -79,6 +79,11 @@ tar_list() {
 
 # snapshot_take WHAT: prints the snapshot DIR; 1 when refused or failed
 snapshot_take() {
+    # snapshots are kept by name: one stamped 2020 would be pruned at once
+    if ! k1_clock_ok; then
+        report "Update refused: the clock is not set (NTP has not synced yet)" >&2
+        return 1
+    fi
     min=${K1MAX_MIN_FREE_MB_UPDATE:-300}
     free=$(k1_free_mb "$DATA")
     if ! [ "${free:-0}" -ge "$min" ] 2> /dev/null; then
@@ -125,6 +130,10 @@ snapshot_take() {
         return 1
     fi
     k1_keep_last 2 0 "$BACKUPS/k1max-update-" >&2
+    if [ ! -f "$dir/info" ]; then
+        report "Update refused: the snapshot failed (it was pruned at once: newer-named snapshots exist, check the clock)" >&2
+        return 1
+    fi
     echo "$dir"
 }
 
@@ -160,17 +169,25 @@ stop_safe() {
 
 # rollback DIR: back to the snapshot DIR without re-running the installer.
 # Sets ok and s (wait_ready) and rb_sha (short sha of what was updated).
-# Returns 1 and changes nothing when a print may be running (stop_safe).
+# Returns 1 and changes nothing (rb_why says why) when a print may be running
+# (stop_safe) or the snapshot names no head to go back to.
 rollback() {
     d=$1
-    if ! stop_safe; then
-        echo "--- not rolling back to $d: printer $rb_st, Klipper left running"
-        return 1
-    fi
     rb_what=$(k1_conf_get "$d/info" what "")
     pc_head=$(k1_conf_get "$d/info" pellcorp_head "")
     kl_head=$(k1_conf_get "$d/info" klipper_head "")
     kl_br=$(k1_conf_get "$d/info" klipper_branch "")
+    if [ -z "$pc_head" ] && [ -z "$kl_head" ]; then
+        rb_why="snapshot $d has no Pellcorp or Kalico head"
+    elif ! stop_safe; then
+        rb_why="printer $rb_st"
+    else
+        rb_why=
+    fi
+    if [ -n "$rb_why" ]; then
+        echo "--- not rolling back to $d: $rb_why, Klipper left running"
+        return 1
+    fi
     echo "--- rolling back to $d"
     "$S55" stop
     if [ -n "$pc_head" ]; then
@@ -213,7 +230,7 @@ rollback() {
 # then only report the pending rollback), report, exit 1
 failed() {
     if ! rollback "$snap"; then
-        report "Update of $what FAILED ($1): printer $rb_st, Klipper left running and NOT rolled back. After the print run: update.sh --rollback $snap"
+        report "Update of $what FAILED ($1): $rb_why, Klipper left running and NOT rolled back. After the print run: update.sh --rollback $snap"
         k1_unlock ops
         exit 1
     fi
@@ -313,7 +330,7 @@ main() {
             fi
             [ "$dry" = "yes" ] && { echo "dry-run: would roll back to $rbdir"; exit 0; }
             if ! rollback "$rbdir"; then
-                report "Rollback refused: printer $rb_st, Klipper left running"
+                report "Rollback refused: $rb_why, Klipper left running"
                 exit 1
             fi
             if [ "$ok" = "yes" ]; then
