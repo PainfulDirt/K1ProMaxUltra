@@ -205,6 +205,27 @@ class TestScrub(unittest.TestCase):
         self.assertEqual(r.toolhead.position[:3], START[:3])
         self.assertIs(r.nw.active, False)
 
+    def test_scrub_return_detours_in_front_of_zone(self):
+        # M4 finding 4: a tap at the rear right of the strip: the straight
+        # way back from the strip crosses zone1, the way in front does not
+        r = Rig(temp=150.0, target=150.0)
+        tap = [160.0, 292.0, 2.0, 0.0]
+        r.toolhead.position = list(tap)
+        self.fresh(r)
+        ko = load("keep_out").load_config(FakeConfig(
+            {"zone1": "130, 293, 170, 320"}, r.printer, name="keep_out"))
+        r.printer.add_object("keep_out", ko)
+        r.cmd("NOZZLE_SCRUB")
+        self.assertFalse(any("can't go back" in m for m in r.gcode.responses),
+                         r.gcode.responses)
+        self.assertEqual(r.toolhead.position[:3], tap[:3])
+        xy = [(c[0], c[1]) for c, _ in r.toolhead.moves if c[0] is not None]
+        self.assertEqual(xy[-1], (tap[0], tap[1]))
+        self.assertTrue(any(p[1] == 292.0 and p[0] < 130.0 for p in xy), xy)
+        # every leg of the way back is clear
+        for a, b in zip(xy, xy[1:]):
+            ko.check_segment(a, b)
+
     def test_scrub_return_blocked(self):
         r = Rig(temp=150.0, target=150.0)
         self.fresh(r)

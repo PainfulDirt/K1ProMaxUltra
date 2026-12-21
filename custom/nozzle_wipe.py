@@ -36,8 +36,9 @@
 # restart (memory only). A scrub never presses without it: a touch inside
 # the running probe would nest probe sessions, so it refuses instead.
 # If the scrub fails it
-# turns the fan off, lifts, and goes back to where it started (refused when
-# the way back crosses a [keep_out] zone) with the heater target it found.
+# turns the fan off, lifts, and goes back to where it started (in front of
+# the [keep_out] zones when the straight way crosses one; refused when that
+# crosses one too) with the heater target it found.
 #
 # The strip heights are toolhead Z; every press relative to the strip is sent
 # in G-code Z, so the G-code Z offset (homing_origin) is taken off it.
@@ -384,23 +385,52 @@ class NozzleWipe:
             z = toolhead.get_position()[2]
             toolhead.manual_move([None, None, max(z, pos[2], 5.0)], 15.0)
             cur = toolhead.get_position()
-            keep_out = self.printer.lookup_object("keep_out", None)
-            if keep_out is not None:
-                try:
-                    keep_out.check_segment(cur[:2], pos[:2])
-                except self.printer.command_error as e:
-                    if failed:
-                        # no wait here: the nozzle stays up where it is
-                        self._run("M104 S%.0f" % (max(temp, 0.0),))
-                    raise gcmd.error(
-                        "Nozzle scrub: can't go back to X%.1f Y%.1f: %s"
-                        % (pos[0], pos[1], e))
-            toolhead.manual_move([pos[0], pos[1], None], 100.0)
+            try:
+                path = self._return_path(cur[:2], pos[:2])
+            except self.printer.command_error as e:
+                if failed:
+                    # no wait here: the nozzle stays up where it is
+                    self._run("M104 S%.0f" % (max(temp, 0.0),))
+                raise gcmd.error(
+                    "Nozzle scrub: can't go back to X%.1f Y%.1f: %s"
+                    % (pos[0], pos[1], e))
+            for x, y in path:
+                toolhead.manual_move([x, y, None], 100.0)
             toolhead.manual_move([None, None, pos[2]], 15.0)
         finally:
             self.printer.lookup_object("gcode_move").reset_last_position()
         if failed:
             self._temp(temp)
+
+    def _return_path(self, cur, dest):
+        """XY points from cur to dest clear of the [keep_out] zones: straight,
+        else in front of the zones like keep_out's travel detour (to Y =
+        the lowest zone y_min - 1, along X, then back). Raises the
+        check_segment error of the straight way when neither is clear."""
+        keep_out = self.printer.lookup_object("keep_out", None)
+        dest = (dest[0], dest[1])
+        if keep_out is None:
+            return [dest]
+        try:
+            keep_out.check_segment(cur, dest)
+            return [dest]
+        except self.printer.command_error as e:
+            err = e
+        zones = getattr(keep_out, "zones", None)
+        if zones:
+            safe_y = min(z[1] for z in zones) - 1.0
+            path = [(cur[0], cur[1])]
+            for p in ((cur[0], min(cur[1], safe_y)),
+                      (dest[0], min(dest[1], safe_y)), dest):
+                if p != path[-1]:
+                    path.append(p)
+            try:
+                for a, b in zip(path, path[1:]):
+                    keep_out.check_segment(a, b)
+                return path[1:]
+            except self.printer.command_error:
+                pass
+        raise err
 
     def _wipe(self, gcmd, touch):
         sensor = gcmd.get("SENSOR", self.strip_sensor).lower()
