@@ -13,9 +13,21 @@
 # PROBE=load_cell_probe; _connect registers LOAD_CELL_PROBE so the macros keep
 # working), axis_twist_compensation is a mesh per probe (and leaves the load
 # cell alone by itself), and probes live in probe_list.
+# Both use private Kalico APIs: api_problems() checks they are still there.
+# If not, the error is logged at connect, printed once at ready and shown in
+# the status (api_error); the aug2026 patch is skipped and
+# AXIS_TWIST_TOUCH_CALIBRATE refuses to run, but Klipper keeps running.
+#
+# A run is rejected when a spot's passes disagree by more than max_pass_diff,
+# after taking out the drift: both in the fit of all spots, and with that
+# spot left out of the fit (an error at an end spot is otherwise mostly
+# absorbed by the drift). Probe touches use PROBE_RETRY when it is loaded.
+# When measuring fails, the nozzle is lifted, the compensation restored and
+# the command raises (ON_FAIL=report: only a message, as START_PRINT wants).
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import importlib
+import logging
 
 
 def load_cell_probe(printer):
@@ -176,6 +188,72 @@ def fit_twist(meas, n_spots, n_passes):
     return x[:n_spots], offsets, drift, res
 
 
+def pass_disagreement(meas, n_spots, n_passes):
+    """How far each spot's passes disagree, leave one spot out: fit_twist on
+    all the other spots, then correct this spot's own values with that fit's
+    pass offsets and drift (v = d - offset[pass] - drift * (t - t_first));
+    its disagreement is max(v) - min(v). meas as for fit_twist. Raises
+    ValueError with fewer than 3 spots (or when a fit can't be solved)."""
+    if n_spots < 3:
+        raise ValueError("need at least 3 spots")
+    out = []
+    for i in range(n_spots):
+        rest = [(s if s < i else s - 1, p, t, d)
+                for s, p, t, d in meas if s != i]
+        if not rest:
+            raise ValueError("no measurements")
+        offsets, drift = fit_twist(rest, n_spots - 1, n_passes)[1:3]
+        t_first = rest[0][2]
+        v = [d - offsets[p] - drift * (t - t_first)
+             for s, p, t, d in meas if s == i]
+        out.append(max(v) - min(v) if v else 0.0)
+    return out
+
+
+def _module_of(obj):
+    try:
+        return importlib.import_module(type(obj).__module__)
+    except Exception:
+        return None
+
+
+def api_problems(printer):
+    """The private Kalico APIs this plugin relies on that are missing, as
+    readable names; [] when all are there. Only looks the attributes up,
+    never calls them (except the accessors that lead to them:
+    get_printer_probe and probe_list.get_probe)."""
+    problems = []
+    atc = printer.lookup_object("axis_twist_compensation", None)
+    pl = printer.lookup_object("probe_list", None)
+    if pl is None:                                          # aug2026
+        lcp = printer.lookup_object("load_cell_probe", None)
+        if lcp is not None:
+            if not hasattr(lcp, "get_printer_probe"):
+                problems.append("load_cell_probe.get_printer_probe")
+            elif not hasattr(lcp.get_printer_probe(), "_probe"):
+                problems.append("load cell probe._probe")
+        if atc is not None and not hasattr(atc, "get_z_compensation_value"):
+            problems.append("axis_twist_compensation.get_z_compensation_value")
+        return problems
+    if not hasattr(pl, "get_default_probe"):                # nov2026
+        problems.append("probe_list.get_default_probe")
+    if atc is not None:
+        for name in ("get_compensation", "_create_compensation", "config"):
+            if not hasattr(atc, name):
+                problems.append("axis_twist_compensation.%s" % (name,))
+        module = _module_of(atc)
+        if module is None or not hasattr(module, "_import_legacy_mesh"):
+            problems.append("axis_twist_compensation module"
+                            "._import_legacy_mesh")
+    if not hasattr(pl, "get_probe"):
+        problems.append("probe_list.get_probe")
+    else:
+        lc = pl.get_probe("load_cell_probe")
+        if lc is not None and not hasattr(lc, "cmd_PROBE"):
+            problems.append("load cell probe.cmd_PROBE")
+    return problems
+
+
 class TwistTouch:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -192,15 +270,28 @@ class TwistTouch:
         # nov2026: the table applied in this session (the config still holds
         # the one from the start)
         self.last_table = None
+        # the Kalico APIs found missing at connect ("" when fine)
+        self.api_error = ""
         self.gcode = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("klippy:connect", self._connect)
+        self.printer.register_event_handler("klippy:ready", self._ready)
         self.gcode.register_command(
             "AXIS_TWIST_TOUCH_CALIBRATE",
             self.cmd_AXIS_TWIST_TOUCH_CALIBRATE,
             desc=self.cmd_AXIS_TWIST_TOUCH_CALIBRATE_help,
         )
 
+    def _ready(self):
+        if self.api_error:
+            self.gcode.respond_info(
+                "twist_touch: Kalico API changed: %s" % (self.api_error,))
+
     def _connect(self):
+        problems = api_problems(self.printer)
+        self.api_error = "; ".join(problems)
+        if problems:
+            logging.error("twist_touch: Kalico API changed: %s",
+                          self.api_error)
         if self.printer.lookup_object("probe_list", None) is not None:
             self._connect_nov2026()
             return
@@ -211,6 +302,9 @@ class TwistTouch:
         atc = self.printer.lookup_object("axis_twist_compensation", None)
         lcp = self.printer.lookup_object("load_cell_probe", None)
         if atc is None or lcp is None:
+            return
+        if problems:
+            # patching a changed API could break every probe: leave it
             return
         pp = lcp.get_printer_probe()
         toolhead = self.printer.lookup_object("toolhead")
@@ -234,6 +328,8 @@ class TwistTouch:
         pp = load_cell_probe(self.printer)
         if pp is None or "LOAD_CELL_PROBE" in self.gcode.ready_gcode_handlers:
             return
+        if not hasattr(pp, "cmd_PROBE"):
+            return
         self.gcode.register_command(
             "LOAD_CELL_PROBE", pp.cmd_PROBE,
             desc="Probe with the load cells (PROBE PROBE=load_cell_probe)")
@@ -247,14 +343,29 @@ class TwistTouch:
         self.gcode.run_script_from_command(script)
 
     def get_status(self, eventtime):
-        return {"applied": self.applied}
+        return {"applied": self.applied, "api_error": self.api_error}
 
     cmd_AXIS_TWIST_TOUCH_CALIBRATE_help = (
         "Measure axis twist with the load cells (nozzle) against the probe"
-        " and the LiDAR (LIDAR=0: probe only)"
+        " and the LiDAR (LIDAR=0: probe only; ON_FAIL=report: a failed"
+        " measurement is only a message)"
     )
 
     def cmd_AXIS_TWIST_TOUCH_CALIBRATE(self, gcmd):
+        try:
+            self._calibrate(gcmd)
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # whatever was measured is restored before it gets here
+            logging.exception("twist_touch: AXIS_TWIST_TOUCH_CALIBRATE")
+            raise gcmd.error("Axis twist: internal error: %s" % (e,))
+
+    def _calibrate(self, gcmd):
+        on_fail = gcmd.get("ON_FAIL", "raise").strip().lower()
+        if on_fail not in ("raise", "report"):
+            raise gcmd.error(
+                "AXIS_TWIST_TOUCH_CALIBRATE: ON_FAIL=raise or ON_FAIL=report")
         atc = self.printer.lookup_object("axis_twist_compensation", None)
         if atc is None:
             raise gcmd.error("AXIS_TWIST_TOUCH_CALIBRATE: no [axis_twist_compensation]")
@@ -262,7 +373,14 @@ class TwistTouch:
         lc = load_cell_probe(self.printer)
         if lc is None:
             raise gcmd.error("AXIS_TWIST_TOUCH_CALIBRATE: no load cell probe")
+        problems = api_problems(self.printer)
+        if problems:
+            self.api_error = "; ".join(problems)
+            raise gcmd.error("AXIS_TWIST_TOUCH_CALIBRATE: Kalico API changed:"
+                             " %s" % (self.api_error,))
         tw = self._twist(atc)
+        probe_cmd = ("PROBE_RETRY" if self.printer.lookup_object(
+            "probe_retry", None) is not None else "PROBE")
         x_off, y_off = probe.get_offsets()[:2]
         x0, x1, y = tw.calibrate_spots()
         n = self.points
@@ -334,8 +452,8 @@ class TwistTouch:
                     if i is not None:
                         self._run(
                             "G0 Z5 F900\nG0 X%.2f Y%.2f F9000\n"
-                            "PROBE SAMPLES=%d SAMPLES_RESULT=median"
-                            % (x - x_off, y - y_off, samples)
+                            "%s SAMPLES=%d SAMPLES_RESULT=median"
+                            % (x - x_off, y - y_off, probe_cmd, samples)
                         )
                         probe_z = probe.last_z_result
                     self._run(
@@ -351,12 +469,19 @@ class TwistTouch:
                         lmeas.append((j, p, reactor.monotonic(), h - nz))
                         dists.append(-h - (lidar.scan_z + z_off - nz))
                 self._run("G0 Z5 F900")
-        except self.printer.command_error as e:
+        except Exception as e:
+            # off the bed first; a failing lift must not hide the error
+            try:
+                self._run("G0 Z5 F900")
+            except Exception:
+                pass
+            if not isinstance(e, self.printer.command_error):
+                restore("measuring failed")
+                raise   # internal error: logged and raised by the caller
             restore("measuring failed (%s)" % (e,))
+            if on_fail == "raise":
+                raise gcmd.error("Axis twist: measuring failed (%s)" % (e,))
             return
-        except Exception:
-            restore("measuring failed")
-            raise
         finally:
             if bed_mesh is not None:
                 bed_mesh.set_mesh(mesh)
@@ -367,6 +492,8 @@ class TwistTouch:
             try:
                 self._lidar_result(gcmd, lidar, lmeas, lxs, y, dists)
             except Exception as e:
+                if not isinstance(e, self.printer.command_error):
+                    logging.exception("twist_touch: LiDAR twist result")
                 lidar_err = e
         try:
             self._probe_result(gcmd, tw, meas, n, xs, x0, x1, x_off,
@@ -382,18 +509,20 @@ class TwistTouch:
                       restore):
         try:
             means, offsets, drift, res = fit_twist(meas, n, self.passes)
+            loo = (pass_disagreement(meas, n, self.passes)
+                   if self.passes > 1 else None)
         except ValueError:
             restore("could not separate the drift from the twist")
             return
-        spread = max(max(r) - min(r) for r in res)
-        worst = max(range(n), key=lambda i: max(res[i]) - min(res[i]))
+        spreads = [max(r) - min(r) for r in res]
+        spread = max(spreads)
         gcmd.respond_info(
             "Axis twist: pass offsets %s, drift %+.4fmm/min"
             % (", ".join("%+.3f" % o for o in offsets), drift * 60.0)
         )
-        if self.passes > 1 and spread > self.max_pass_diff:
-            restore("passes disagree by %.3fmm at X%.0f (drift taken out)"
-                    % (spread, xs[worst]))
+        bad = self._disagree(loo, spreads, xs)
+        if bad:
+            restore(bad)
             return
         avg = sum(means) / len(means)
         comp = [avg - m for m in means]
@@ -419,25 +548,42 @@ class TwistTouch:
             % (", ".join("%+.3f" % c for c in comp), avg, spread)
         )
 
+    def _disagree(self, loo, spreads, xs):
+        """None, or why the passes disagree too much: the worst spot, by
+        both the leave-one-out value (loo) and the residual spread of the
+        fit of all spots."""
+        if self.passes <= 1 or loo is None:
+            return None
+        worst = max(range(len(spreads)),
+                    key=lambda i: max(loo[i], spreads[i]))
+        if max(loo[worst], spreads[worst]) <= self.max_pass_diff:
+            return None
+        return ("passes disagree at X%.0f: %.3fmm with that spot left out of"
+                " the fit, %.3fmm in it (limit %.3f, drift taken out)"
+                % (xs[worst], loo[worst], spreads[worst], self.max_pass_diff))
+
     def _lidar_result(self, gcmd, lidar, lmeas, lxs, y, dists):
-        # same fit as the probe; saved on its own, whatever the probe's
-        # result is
+        # same fit and pass check as the probe; saved on its own, whatever
+        # the probe's result is
         try:
             means, offsets, drift, res = fit_twist(lmeas, len(lxs), self.passes)
+            loo = (pass_disagreement(lmeas, len(lxs), self.passes)
+                   if self.passes > 1 else None)
         except ValueError:
             gcmd.respond_info("LiDAR twist: could not separate the drift, not"
                               " saved")
             return
-        spread = max(max(r) - min(r) for r in res)
+        spreads = [max(r) - min(r) for r in res]
+        spread = max(spreads)
         avg = sum(means) / len(means)
         comp = [round(m - avg, 5) for m in means]
         gcmd.respond_info(
             "LiDAR twist (LiDAR - nozzle, um): %s; pass spread %.3fmm"
             % (", ".join("X%.0f %+.0f" % (x, c * 1000.0)
                          for x, c in zip(lxs, comp)), spread))
-        if self.passes > 1 and spread > self.max_pass_diff:
-            gcmd.respond_info("LiDAR twist: passes disagree by %.3fmm, not"
-                              " saved" % (spread,))
+        bad = self._disagree(loo, spreads, lxs)
+        if bad:
+            gcmd.respond_info("LiDAR twist: %s, not saved" % (bad,))
             return
         lidar.twist_save(gcmd, lxs, comp, y, lidar.scan_z, spread, dists)
 
