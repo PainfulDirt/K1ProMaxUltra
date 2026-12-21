@@ -349,6 +349,8 @@ class BootTests(unittest.TestCase):
             "expect": ({"input_shaper|shaper_freq_y": "44.0"}
                        if expect is None else expect)}}}
         p = make_printer(cfg, {"save_variables": {"variables": v}})
+        # tuning.cfg defines _NOTIFY since W6 Task 10: tests add it back (extra)
+        p.pop("gcode_macro _NOTIFY", None)
         # configfile.config as the restarted Klipper loaded it
         p["configfile"]["config"].pop("input_shaper", None)
         p = merged(p, {"configfile": {"config": (
@@ -496,6 +498,8 @@ class ShaperTrendTests(unittest.TestCase):
                                "save_variables": {"variables": {
                                    "shaper_history": hist}},
                                "start_report": {"today": "2026-12-21"}})
+        # tuning.cfg defines _NOTIFY since W6 Task 10: tests add it back (extra)
+        p.pop("gcode_macro _NOTIFY", None)
         return merged(p, extra or {})
 
     def saved(self, L):

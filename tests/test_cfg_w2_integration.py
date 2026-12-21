@@ -67,9 +67,14 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(section("hotend_guard"), {
             "min_rpm": "1000", "bad_readings": "3", "poll_interval": "5.0",
             "nozzle_mcu_temp_max": "80", "mcu_temp_max": "80"})
+        # right after [start_report]; W6's notification macros follow it
         secs = tuning().sections()
-        self.assertEqual(secs[-1], "hotend_guard")
-        self.assertEqual(secs[-2], "start_report")
+        i = secs.index("hotend_guard")
+        self.assertEqual(secs[i - 1], "start_report")
+        self.assertEqual(secs[i + 1:], [
+            "gcode_macro _NOTIFY", "gcode_macro NOTIFY_ENABLE",
+            "gcode_macro NOTIFY_TEST", "gcode_macro SET_ACTIVE_SPOOL",
+            "gcode_macro CLEAR_ACTIVE_SPOOL"])
 
     def test_no_plugin_override(self):
         # the plugins have no stock module's name (bed_screw_watch, not
