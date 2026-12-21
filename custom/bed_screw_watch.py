@@ -45,7 +45,8 @@
 # printing or paused, without [load_cell_probe]/[twist_touch]/[probe], with a
 # screw, the zero reference, the probe spot or the park position outside the
 # travel, or a leg of the route through a [keep_out] zone (check_segment) -
-# all before anything heats or moves; G28 when not homed. BED=: M140/M190,
+# all before anything heats or moves; G28 when not homed. BED= (0, or 40-130
+# C): M140/M190,
 # then wait until start_report's bed_stable_since is SOAK s old (error after
 # SOAK + 30 min). CLEAN=1: nozzle to _LOAD_CELL_TOUCH_Z touch_temp (a cooling
 # wait never below 40 C), _TOUCH_NOZZLE_WIPE; the clean check (load cell vs
@@ -561,6 +562,7 @@ PARK = (153.0, 10.0)        # nozzle parked at the front: the knobs are free
 SOAK_GIVE_UP = 1800.0       # s past SOAK: the bed never settled
 GCODE_STATE = "_bed_screws"
 ITER_AGE = 1800.0           # s: an iterate/LEARN round older than this is gone
+BED_MIN = 40.0              # C: lowest BED= (no wait below 40 C)
 BED_HOLD = 600.0            # s an iterate session keeps the bed target unanswered
 LEARN_MIN = 0.02            # mm: a LEARN change smaller than this tells nothing
 TOUCH_Z_VARS = (("min_difference", -0.03), ("max_difference", 0.15),
@@ -1251,6 +1253,10 @@ class BedScrews:
 
     def _touch_params(self, gcmd):
         bed = gcmd.get_float("BED", 0.0, minval=0.0, maxval=130.0)
+        if 0.0 < bed < BED_MIN:
+            # a heating wait below the chamber temperature may never end
+            raise self._err(gcmd, "BED=%s: give 0 (no bed) or at least %d C"
+                            % (temp_words(bed), int(BED_MIN)))
         return {
             "bed": bed if bed > 0.0 else None,
             "soak": gcmd.get_float("SOAK", 300.0, minval=0.0, maxval=3600.0),

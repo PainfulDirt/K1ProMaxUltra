@@ -191,6 +191,16 @@ class RefusalTest(unittest.TestCase):
                 env.touch(**params)
             self.assertEqual(env.gcode.lines, [])
 
+    def test_bed_below_40_refused(self):
+        # M4 finding 8: an M190 below the chamber temperature may never end
+        env = Env()
+        with self.assertRaises(command_error) as cm:
+            env.touch(BED=30)
+        self.assertIn("40", str(cm.exception))
+        self.assertEqual(env.gcode.lines_starting("M190"), [])
+        self.assertEqual(env.gcode.lines_starting("M140"), [])
+        self.assertEqual(env.taps, [])
+
     def test_homes_when_needed(self):
         env = Env()
         env.toolhead.homed_axes = ""
