@@ -26,11 +26,21 @@ import threading
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUSTOM_SRC = os.path.join(REPO_ROOT, "custom")
 BUSYBOX = shutil.which("busybox")
+# The shell the scripts run under. Not `busybox sh`: Ubuntu's busybox ash
+# (FEATURE_SH_STANDALONE) runs its own applets before searching PATH, so the
+# stubs below would be bypassed and the real ip, crond, ifconfig or reboot
+# applet would run. dash is an Almquist shell like ash and honours PATH; the
+# other applets (sed, grep, find, tar...) still come from busybox.
+SHELL = shutil.which("dash") or "/bin/sh"
 
 # never real, always stubs (they would touch the network or the machine)
 DANGEROUS = ("ip", "ifconfig", "ping", "crond", "reboot", "passwd",
              "poweroff", "halt", "shutdown", "init", "ifup", "ifdown",
              "route", "udhcpc", "killall", "killall5", "pkill", "su", "sudo")
+# busybox applets that exec another command: the host's tools are used,
+# because busybox would run its own applet of that name before PATH
+SPAWNERS = ("env", "xargs", "setsid", "nohup", "nice", "timeout", "chroot",
+            "chpst", "start-stop-daemon", "flock", "time")
 # used when busybox is not installed
 FALLBACK_TOOLS = (
     "sh", "awk", "basename", "cat", "chmod", "cmp", "cp", "cut", "date",
@@ -91,9 +101,19 @@ class FakeRoot:
             out = subprocess.run([BUSYBOX, "--list"], stdout=subprocess.PIPE,
                                  universal_newlines=True).stdout
             for name in out.split():
-                if name in DANGEROUS or "/" in name:
+                if name in DANGEROUS or name in ("sh", "ash", "hush") or "/" in name:
                     continue
                 os.symlink(BUSYBOX, os.path.join(self.bin, name))
+            # nested "sh x.sh" must not reach busybox ash either, nor a
+            # command started by a busybox applet that execs (applets first)
+            os.symlink(SHELL, os.path.join(self.bin, "sh"))
+            for name in SPAWNERS:
+                p = shutil.which(name)
+                dst = os.path.join(self.bin, name)
+                if os.path.lexists(dst):
+                    os.remove(dst)
+                if p:
+                    os.symlink(p, dst)
         else:
             for name in FALLBACK_TOOLS:
                 p = shutil.which(name)
@@ -298,10 +318,9 @@ class FakeMoonraker:
 
 
 def run_sh(script, args=(), env=None, stdin=None, timeout=60, cwd=None):
-    """Run script with `busybox sh` (or `sh` without busybox); returns a
-    CompletedProcess with text stdout and stderr."""
-    shell = [BUSYBOX, "sh"] if BUSYBOX else ["sh"]
-    return subprocess.run(shell + [script] + list(args), env=env,
+    """Run script with SHELL (dash, see above); returns a CompletedProcess
+    with text stdout and stderr."""
+    return subprocess.run([SHELL, script] + list(args), env=env,
                           input=stdin, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, universal_newlines=True,
                           timeout=timeout, cwd=cwd)

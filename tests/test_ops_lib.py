@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from tests.ops_fixture import (BUSYBOX, FakeMoonraker, FakeRoot, sh_snippet)
+from tests.ops_fixture import (SHELL, FakeMoonraker, FakeRoot, sh_snippet)
 
 
 class LibTest(unittest.TestCase):
@@ -66,7 +66,7 @@ class TestMoonraker(LibTest):
 
 class TestLock(LibTest):
     def test_lock_excludes_second_holder(self):
-        shell = [BUSYBOX, "sh"] if BUSYBOX else ["sh"]
+        shell = [SHELL]
         script = os.path.join(self.fr.tmp, "holder.sh")
         with open(script, "w") as f:
             f.write('K1MAX_SOURCE_ONLY=1\n. "%s"\nk1_init\n'
