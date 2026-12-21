@@ -12,11 +12,32 @@ import random
 import shutil
 import tempfile
 import unittest
+import urllib.error
 
 import tests.lidar_fixture  # noqa: F401  (custom/ and helper/ on sys.path)
 
 import lidar
 import spike_shrink
+import spike_zdrift
+
+
+class FakeMoonraker:
+    """An opener(req, timeout) -> bytes answering like Moonraker; records
+    every request as (method, url, body)."""
+
+    def __init__(self, status, refuse=None):
+        self.status, self.refuse, self.reqs = status, refuse, []
+
+    def __call__(self, req, timeout):
+        body = json.loads(req.data.decode()) if req.data else None
+        self.reqs.append((req.get_method(), req.full_url, body))
+        if self.refuse:
+            raise urllib.error.HTTPError(req.full_url, self.refuse, "no",
+                                         {}, None)
+        if req.full_url.endswith("/printer/gcode/script"):
+            return json.dumps({"result": "ok"}).encode()
+        return json.dumps({"result": {"eventtime": 1.0,
+                                      "status": self.status}}).encode()
 
 
 # --- FL8 ----------------------------------------------------------------------
@@ -134,6 +155,94 @@ class ShrinkTest(unittest.TestCase):
         go, per = spike_shrink.verdict(bad)
         self.assertFalse(go)
         self.assertIn("caliper", per[0]["why"])
+
+
+# --- FL9 ----------------------------------------------------------------------
+def _zrec(n, chamber, probe_z, bed=100.0, bed_tgt=100.0):
+    return {"t": 1000.0 + 120 * n, "n": n, "bed": bed, "bed_tgt": bed_tgt,
+            "chamber": chamber, "probe_z": probe_z,
+            "lidar": {"last_result": {}}, "module_temp": None}
+
+
+class ZDriftTest(unittest.TestCase):
+    def test_fit_line_exact(self):
+        xs = [20.0 + 1.5 * i for i in range(12)]
+        slope, icpt, r2 = spike_zdrift.fit_line(xs, [0.006 * x + 1
+                                                     for x in xs])
+        self.assertAlmostEqual(slope, 0.006, places=9)
+        self.assertAlmostEqual(icpt, 1.0, places=9)
+        self.assertAlmostEqual(r2, 1.0, places=9)
+
+    def test_fit_only_bed_stable(self):
+        recs = [_zrec(i, 25.0 + i, 0.006 * (25.0 + i) + 1) for i in range(15)]
+        # heating up and cooling down: far off the line, and excluded
+        recs.insert(0, _zrec(-2, 24.0, 5.0, bed=40.0))
+        recs.insert(1, _zrec(-1, 24.5, 5.0, bed=98.9))
+        recs.append(_zrec(15, 40.0, -3.0, bed=101.2))
+        f = spike_zdrift.fit_records(recs)
+        self.assertEqual(f["n"], 15)
+        self.assertEqual(f["excluded"], 3)
+        self.assertAlmostEqual(f["slope"], 0.006, places=9)
+        self.assertAlmostEqual(f["r2"], 1.0, places=9)
+        self.assertAlmostEqual(f["span"], 14.0)
+        self.assertTrue(spike_zdrift.go(f)[0])
+
+    def test_go_rules(self):
+        f = {"n": 10, "excluded": 0, "slope": 0.004, "intercept": 0.0,
+             "r2": 0.95, "span": 12.0}
+        self.assertFalse(spike_zdrift.go(f)[0])
+        self.assertTrue(spike_zdrift.go(dict(f, slope=-0.005))[0])
+        self.assertFalse(spike_zdrift.go(dict(f, slope=0.006, r2=0.7))[0])
+        self.assertFalse(spike_zdrift.go(dict(f, slope=0.006, span=9.9))[0])
+
+    def _log(self, mr, cycles=2):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        out = os.path.join(d, "zdrift.jsonl")
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = spike_zdrift.main(
+                ["log", "--moonraker", "http://k1:7125", "--cycles",
+                 str(cycles), "--interval", "120", "--chamber",
+                 "temperature_sensor chamber_temp", "--out", out],
+                opener=mr, sleep=lambda s: None, environ={})
+        recs = []
+        if os.path.exists(out):
+            with open(out) as f:
+                recs = [json.loads(x) for x in f]
+        return rc, recs
+
+    def test_log_cycle(self):
+        st = {"probe": {"last_z_result": 0.123},
+              "lidar": {"last_result": {"x": 1}, "preflight_ok": None},
+              "heater_bed": {"temperature": 99.8, "target": 100.0},
+              "extruder": {"temperature": 140.0},
+              "temperature_sensor chamber_temp": {"temperature": 31.5}}
+        mr = FakeMoonraker(st)
+        rc, recs = self._log(mr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recs), 2)
+        r = recs[1]
+        for k in ("t", "n", "bed", "chamber", "probe_z", "lidar",
+                  "module_temp"):
+            self.assertIn(k, r)
+        self.assertEqual((r["n"], r["bed"], r["bed_tgt"], r["chamber"],
+                          r["probe_z"]), (1, 99.8, 100.0, 31.5, 0.123))
+        self.assertEqual(r["lidar"], st["lidar"])
+        posts = [q for q in mr.reqs if q[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        script = posts[1][2]["script"].split("\n")
+        self.assertEqual(script[2], "G0 X150.00 Y150.00 F6000")
+        self.assertEqual(script[3], "PROBE")
+        self.assertEqual(script[-1], "LIDAR_SCAN NAME=zdrift_1 X=150.00"
+                         " Y0=149.00 Y1=151.00")
+        gets = [q[1] for q in mr.reqs if q[0] == "GET"]
+        self.assertIn("temperature_sensor%20chamber_temp", gets[0])
+
+    def test_log_refused_needs_human(self):
+        rc, recs = self._log(FakeMoonraker({}, refuse=401))
+        self.assertEqual(rc, 2)
+        self.assertEqual(recs, [])
 
 
 if __name__ == "__main__":
