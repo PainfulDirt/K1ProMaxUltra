@@ -1,0 +1,173 @@
+"""Tests of custom/cleanup.sh (FG18, O12) against a fake root.
+
+    python3 -I -m unittest discover -s tests -t . -p 'test_ops_cleanup.py'
+"""
+import os
+import tempfile
+import time
+import unittest
+
+from tests.ops_fixture import FakeMoonraker, FakeRoot, run_sh
+
+LOGS = "/usr/data/printer_data/logs"
+GC = "/usr/data/printer_data/gcodes"
+DAY = 86400
+
+
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fr = FakeRoot(self._tmp.name)
+        self.fr.custom_copy(["cleanup.sh"])
+        self.mr = FakeMoonraker(self.fr).__enter__()
+
+    def tearDown(self):
+        self.mr.__exit__(None, None, None)
+        self._tmp.cleanup()
+
+    def put(self, p, text="x\n", days=0):
+        full = self.fr.write(p, text)
+        if days:
+            t = time.time() - days * DAY
+            os.utime(full, (t, t))
+        return p
+
+    def mkdir(self, p, days=0):
+        full = self.fr.path(p)
+        os.makedirs(full, exist_ok=True)
+        with open(os.path.join(full, "f"), "w") as f:
+            f.write("data\n")
+        return p
+
+    def run_clean(self, args=(), **env):
+        env.setdefault("K1MAX_FREE_MB", "5000")
+        return run_sh(self.fr.custom("cleanup.sh"), list(args),
+                      self.fr.env(**env), cwd=self.fr.tmp)
+
+
+class TestCleanup(CleanupTest):
+    def test_refuses_while_printing(self):
+        old = self.put(LOGS + "/klippy.log.2026-12-10", days=10)
+        self.fr.write("/fake/print_state", "printing")
+        res = self.run_clean(K1MAX_FREE_MB="10")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("not idle", res.stdout)
+        self.assertTrue(self.fr.exists(old))
+
+    def test_refuses_when_locked(self):
+        old = self.put(LOGS + "/klippy.log.2026-12-10", days=10)
+        os.makedirs(self.fr.path("/tmp/k1max-ops.lock"))
+        self.fr.write("/tmp/k1max-ops.lock/pid", "%d\n" % os.getpid())
+        res = self.run_clean()
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("busy", res.stdout)
+        self.assertTrue(self.fr.exists(old))
+
+    def test_rotated_logs_by_age(self):
+        old = self.put(LOGS + "/klippy.log.2026-12-10", days=10)
+        new = self.put(LOGS + "/moonraker.log.2026-12-20", days=1)
+        cur = self.put(LOGS + "/klippy.log", days=10)
+        jl = self.put(LOGS + "/lidar_runs.jsonl", days=40)
+        res = self.run_clean()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.fr.exists(old))
+        for p in (new, cur, jl):
+            self.assertTrue(self.fr.exists(p), p)
+
+    def test_own_log_truncated(self):
+        lines = ["line %06d %s" % (i, "y" * 100) for i in range(12000)]
+        self.put(LOGS + "/k1max_update.log", "\n".join(lines) + "\n")
+        big_other = self.put(LOGS + "/klippy.log", "z" * 2000000)
+        self.run_clean()
+        kept = self.fr.read(LOGS + "/k1max_update.log").splitlines()
+        self.assertLessEqual(len(kept), 2000)
+        self.assertEqual(kept[-1], lines[-1])
+        self.assertEqual(os.path.getsize(self.fr.path(big_other)), 2000000)
+
+    def test_keep_last_sets(self):
+        for i in range(4):
+            self.mkdir("/usr/data/backups/k1max-update-2026120%d-120000" % i)
+        for i in range(8):
+            self.put("/usr/data/printer_data/config/printer-2026120%d_120000"
+                     ".cfg" % i)
+        self.put("/usr/data/printer_data/config/printer.cfg")
+        for i in range(5):
+            self.mkdir("/usr/data/deploy-backup-2026120%d" % i)
+        for i in range(22):
+            self.put("/usr/data/backups/printer-cfg/printer-202612%02d-120000"
+                     ".cfg" % i)
+            self.put("/usr/data/backups/printer-cfg/variables-202612%02d-"
+                     "120000.cfg" % i)
+        res = self.run_clean()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        ls = lambda d: sorted(os.listdir(self.fr.path(d)))
+        self.assertEqual([n for n in ls("/usr/data/backups")
+                          if n.startswith("k1max-update-")],
+                         ["k1max-update-20261202-120000",
+                          "k1max-update-20261203-120000"])
+        cfg = [n for n in ls("/usr/data/printer_data/config")
+               if n.startswith("printer")]
+        self.assertEqual(len(cfg), 6)
+        self.assertIn("printer.cfg", cfg)
+        self.assertIn("printer-20261207_120000.cfg", cfg)
+        self.assertNotIn("printer-20261202_120000.cfg", cfg)
+        self.assertEqual([n for n in ls("/usr/data")
+                          if n.startswith("deploy-backup-")],
+                         ["deploy-backup-20261202", "deploy-backup-20261203",
+                          "deploy-backup-20261204"])
+        pc = ls("/usr/data/backups/printer-cfg")
+        self.assertEqual(len([n for n in pc if n.startswith("printer-")]), 20)
+        self.assertEqual(len([n for n in pc if n.startswith("variables-")]),
+                         20)
+        self.assertNotIn("printer-20261200-120000.cfg", pc)
+
+    def test_gcodes_untouched_when_space_ok(self):
+        g = self.put(GC + "/old.gcode", days=100)
+        self.run_clean(K1MAX_FREE_MB="5000")
+        self.assertTrue(self.fr.exists(g))
+
+    def test_gcodes_old_first_when_low(self):
+        odd = self.put(GC + "/Benchy 'v2' 0.2mm.gcode", "g" * 4096, days=40)
+        thumb = self.put(GC + "/.thumbs/Benchy 'v2' 0.2mm-32x32.png", days=40)
+        other_thumb = self.put(GC + "/.thumbs/Benchy-32x32.png", days=40)
+        newer = self.put(GC + "/Benchy.gcode", days=5)
+        sub = self.put(GC + "/sub dir/older.gcode", days=60)
+        res = self.run_clean(K1MAX_FREE_MB="10")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.fr.exists(odd))
+        self.assertFalse(self.fr.exists(thumb))
+        self.assertFalse(self.fr.exists(sub))
+        self.assertTrue(self.fr.exists(newer))
+        self.assertTrue(self.fr.exists(other_thumb))
+        # oldest first
+        out = res.stdout
+        self.assertLess(out.index("older.gcode"), out.index("0.2mm.gcode"))
+        self.assertIn("free now 10 MB", out)
+
+    def test_dry_run_deletes_nothing(self):
+        paths = [self.put(LOGS + "/klippy.log.2026-12-10", days=10),
+                 self.put(GC + "/old.gcode", days=40)]
+        for i in range(4):
+            paths.append(self.mkdir("/usr/data/backups/k1max-update-2026120%d"
+                                    % i))
+        big = "\n".join("l%d" % i for i in range(300000)) + "\n"
+        paths.append(self.put(LOGS + "/k1max_boot.log", big))
+        res = self.run_clean(["--dry-run"], K1MAX_FREE_MB="10")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for p in paths:
+            self.assertTrue(self.fr.exists(p), p)
+        self.assertEqual(self.fr.read(LOGS + "/k1max_boot.log"), big)
+        self.assertIn("would delete", res.stdout)
+        self.assertIn("would free", res.stdout)
+
+    def test_summary_logged(self):
+        self.put(LOGS + "/klippy.log.2026-12-10", "x" * 3000000, days=10)
+        res = self.run_clean()
+        self.assertIn("freed 2 MB, free now 5000 MB", res.stdout)
+        self.assertIn("freed 2 MB, free now 5000 MB",
+                      self.fr.read(LOGS + "/k1max_cleanup.log"))
+        self.assertFalse(self.fr.exists("/tmp/k1max-ops.lock"))
+
+
+if __name__ == "__main__":
+    unittest.main()
