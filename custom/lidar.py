@@ -3013,7 +3013,14 @@ class Lidar:
                 return
             if level not in self.NOTIFY_LEVELS:
                 level = "info"
-            msg = " ".join(str(msg).replace('"', "'").split())
+            # quotes, and what an older G-code parser cuts the line at
+            # (; # *: the LEVEL= after it would be lost), a backslash
+            # (would escape the closing quote)
+            msg = str(msg).replace('"', "'").replace(";", ",").replace(
+                "\\", "/")
+            for c in "#*":
+                msg = msg.replace(c, " ")
+            msg = " ".join(msg.split())
             self.gcode.run_script_from_command(
                 '_NOTIFY MSG="%s" LEVEL=%s' % (msg, level))
         except Exception:
