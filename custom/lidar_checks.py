@@ -341,3 +341,47 @@ def soak_settled(history, threshold=0.012, needed=2):
     if needed < 1 or len(history) < needed:
         return False
     return all(_num(c) and c < threshold for c in history[-needed:])
+
+
+# --- purge patch check (FL4) -------------------------------------------------
+def purge_patch_xy(print_min, print_max, reach, w=20.0, d=12.0, margin=8.0):
+    """Where to print the w x d mm purge patch: its front-left corner (x, y),
+    `margin` mm from the print area (print_min / print_max: (x, y)), tried
+    in front of it, left of it, right of it, then behind it; the first that
+    lies wholly inside reach (xmin, xmax, ymin, ymax). None when none fits
+    or an input is not numbers."""
+    try:
+        x0, y0 = float(print_min[0]), float(print_min[1])
+        x1, y1 = float(print_max[0]), float(print_max[1])
+        rx0, rx1, ry0, ry1 = [float(v) for v in reach]
+        w, d, margin = float(w), float(d), float(margin)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1, rx0, rx1, ry0,
+                                          ry1, w, d, margin)):
+        return None
+    for x, y in ((x0, y0 - margin - d),          # front
+                 (x0 - margin - w, y0),          # left
+                 (x1 + margin, y0),              # right
+                 (x0, y1 + margin)):             # back
+        if rx0 <= x and x + w <= rx1 and ry0 <= y and y + d <= ry1:
+            return (x, y)
+    return None
+
+
+def purge_offset(measured_mm, height_mm, bias_mm, clamp=0.05, reject=0.15):
+    """The Z offset change a purge patch asks for: thickness = measured -
+    bias (the LiDAR's bias on this plate and filament, None = 0); the
+    change is height - thickness (thicker than sliced: the nozzle goes
+    down), clamped to +-clamp, None when it is further off than `reject`
+    (a bad reading, not a Z offset). -> (change or None, thickness or
+    None); (None, None) when the inputs are not numbers."""
+    if bias_mm is None:
+        bias_mm = 0.0
+    if not (_num(measured_mm) and _num(height_mm) and _num(bias_mm)):
+        return None, None
+    t = measured_mm - bias_mm
+    diff = height_mm - t
+    if abs(diff) > reject:
+        return None, round(t, 4)
+    return round(max(-clamp, min(clamp, diff)), 4), round(t, 4)
