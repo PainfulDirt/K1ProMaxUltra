@@ -181,8 +181,8 @@ class TestSoakCommand(unittest.TestCase):
         rig.run()
         self.assertEqual(rig.check_no(), 4)
         self.assertGreaterEqual(rig.reactor.monotonic() - t0, 3 * 40.0)
-        self.assertIn("SET_GCODE_VARIABLE MACRO=_START_STATE"
-                      " VARIABLE=soaked VALUE=True", rig.gcode.scripts)
+        # W1 removed _START_STATE (Z is always re-homed hot): no write
+        self.assertNotIn("_START_STATE", rig.scripts())
         self.assertEqual(reports[-1][0], "soak")
         self.assertEqual(reports[-1][2]["method"], "lidar")
         self.assertIs(reports[-1][2]["settled"], True)

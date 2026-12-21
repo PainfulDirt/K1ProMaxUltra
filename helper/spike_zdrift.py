@@ -21,9 +21,9 @@ log mode (with the printer homed and the bed heating, on the Pi or a PC):
   plus "bed_tgt" and "extruder" (bed is heater_bed's temperature, bed_tgt
   its target, the names W6's loadcell_log.py uses). "lidar" is the whole
   lidar status dict: on the first cycle the script prints its keys; check
-  them there (today's LIDAR_SCAN does not set last_result, and the module
-  temperature is not in the status: module_temp stays None until lidar.py
-  reports them).
+  them there. LIDAR_SCAN sets last_result ({"cmd": "LIDAR_SCAN", "name",
+  "z": the scan's line-centre height in mm or None, "module_temp", ...}) and
+  the status has module_temp (the last reading, None when unknown).
   If Moonraker refuses this host (HTTP 401/403), the script stops with
   "needs-human": add the host to trusted_clients, or pass --api-key-env with
   the name of an environment variable holding the key (never printed).
