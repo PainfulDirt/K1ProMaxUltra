@@ -63,7 +63,9 @@
 # BED= the bed target stays on between rounds; it goes back on Done, Cancel,
 # a failed or non-iterate run, level, or 10 min unanswered (never during a
 # print, never when someone changed it). Span below TOL: "level within",
-# new baseline, prompt closed. LEARN=<screw>: a quarter turn clockwise
+# new baseline, prompt closed. Every run and SCREWS_ADJUSTED drop
+# nozzle_wipe's strip height (the bed may have moved under the strip, so
+# NOZZLE_SCRUB must not press against it). LEARN=<screw>: a quarter turn clockwise
 # between two rounds gives cw_raises and pitch; nothing is written.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
@@ -1044,6 +1046,7 @@ class BedScrews:
             base["note"] = clean_text(note)[:40]
         tilt["base"] = base
         tilt["flag"] = None
+        self._bed_moved("bed screws adjusted")
         had = self.iter is not None or self.bed_session is not None
         self.iter = None
         self._end_bed_session(gcmd, "levelling done")
@@ -1450,6 +1453,9 @@ class BedScrews:
                 and p["direction"] is None):
             p["ref"], p["direction"] = prev["ref"], prev["direction"]
         ref, pin = self._precheck(gcmd, p)
+        # screws may have been turned since the last wipe (between rounds
+        # always): its strip height no longer holds for NOZZLE_SCRUB
+        self._bed_moved("bed screws may have been turned")
         toolhead = self.printer.lookup_object("toolhead")
         # the bed target a session kept from its last round: this run owns
         # it now (no timer meanwhile) and restores the session's original
@@ -1515,6 +1521,18 @@ class BedScrews:
 
     def _park(self):
         self._run("G0 Z50 F900\nG0 X%.2f Y%.2f F9000" % PARK)
+
+    def _bed_moved(self, why):
+        """The bed may have moved under nozzle_wipe's strip: drop the strip
+        height its NOZZLE_SCRUB presses against."""
+        nw = self.printer.lookup_object("nozzle_wipe", None)
+        fn = getattr(nw, "invalidate_strip", None)
+        if fn is None:
+            return
+        try:
+            fn(why)
+        except Exception:
+            logging.exception("bed_screw_watch: nozzle_wipe strip")
 
     # iterate mode and LEARN --------------------------------------------------
     def _advised(self, adv):

@@ -184,5 +184,125 @@ class TestScrub(unittest.TestCase):
         self.assertIs(r.nw.active, False)
 
 
+class FakeHomingState:
+    def __init__(self, axes):
+        self.axes = list(axes)
+
+    def get_axes(self):
+        return self.axes
+
+
+class TestStripInvalidated(unittest.TestCase):
+    """M4 finding 1: the strip height is toolhead Z of the last full wipe;
+    any change of the Z frame (or of the bed under the strip) drops it, and
+    NOZZLE_SCRUB then refuses instead of pressing blind."""
+
+    def fresh(self, r):
+        r.nw.strip = (40.0, 0.0, 0.0, r.printer.reactor.monotonic())
+
+    def assert_refused(self, r):
+        self.assertIsNone(r.nw.strip)
+        r.gcode.lines[:] = []
+        r.cmd("NOZZLE_SCRUB")
+        self.assertTrue(any("no fresh strip height" in m
+                            for m in r.gcode.responses), r.gcode.responses)
+        self.assertFalse([l for l in r.gcode.lines if l.startswith("G1")])
+        self.assertEqual(r.toolhead.moves, [])
+
+    def test_z_homing_drops_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+        r.printer.send_event("klippy:ready")
+        self.fresh(r)
+        r.printer.send_event("homing:home_rails_end", FakeHomingState([2]),
+                             [])
+        self.assert_refused(r)
+        self.assertTrue(any("Z homed" in m for m in r.gcode.responses),
+                        r.gcode.responses)
+
+    def test_xy_homing_keeps_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+        r.printer.send_event("klippy:ready")
+        self.fresh(r)
+        r.printer.send_event("homing:home_rails_end",
+                             FakeHomingState([0, 1]), [])
+        self.assertIsNotNone(r.nw.strip)
+
+    def test_homing_state_unknown_drops_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+        self.fresh(r)
+        r.printer.send_event("homing:home_rails_end", object(), [])
+        self.assertIsNone(r.nw.strip)
+
+    def test_set_kinematic_position_drops_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+        seen = []
+        r.gcode.register_command("SET_KINEMATIC_POSITION",
+                                 lambda g: seen.append(g), desc="orig")
+        r.printer.send_event("klippy:ready")
+        self.fresh(r)
+        r.cmd("SET_KINEMATIC_POSITION", Z="5")
+        self.assertEqual(len(seen), 1)
+        self.assert_refused(r)
+
+    def test_load_cell_home_drops_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+        seen = []
+
+        def lcp(gcmd):
+            seen.append(gcmd.get("HOME", None))
+            # a bad tap inside True Zero: the strip is still from the
+            # frame the tap runs in, NOZZLE_SCRUB may use it
+            self.assertIsNotNone(r.nw.strip)
+        # registered at klippy:connect (twist_touch on nov2026)
+        r.printer.register_event_handler(
+            "klippy:connect",
+            lambda: r.gcode.register_command("LOAD_CELL_PROBE", lcp))
+        r.printer.send_event("klippy:connect")
+        r.printer.send_event("klippy:ready")
+        self.fresh(r)
+        r.cmd("LOAD_CELL_PROBE", SAMPLES="1")
+        self.assertIsNotNone(r.nw.strip)
+        r.cmd("LOAD_CELL_PROBE", HOME="Z")
+        self.assertEqual(seen, [None, "Z"])
+        self.assert_refused(r)
+
+    def test_load_cell_home_failing_drops_strip(self):
+        r = Rig(temp=150.0, target=150.0)
+
+        def lcp(gcmd):
+            raise command_error("no trigger")
+        r.gcode.register_command("LOAD_CELL_PROBE", lcp)
+        r.printer.send_event("klippy:ready")
+        self.fresh(r)
+        with self.assertRaises(command_error):
+            r.cmd("LOAD_CELL_PROBE", HOME="Z")
+        self.assertIsNone(r.nw.strip)
+
+    def test_invalidate_api(self):
+        r = Rig(temp=150.0, target=150.0)
+        self.fresh(r)
+        r.nw.invalidate_strip("bed screws turned")
+        self.assert_refused(r)
+        self.assertTrue(any("bed screws turned" in m
+                            for m in r.gcode.responses), r.gcode.responses)
+
+    def test_restart_has_no_strip(self):
+        # the strip lives in memory only: a klippy restart builds a new
+        # object without one
+        r = Rig(temp=150.0, target=150.0)
+        r.printer.send_event("klippy:ready")
+        self.assertIsNone(r.nw.strip)
+
+    def test_full_wipe_measures_again(self):
+        r = Rig()
+        r.printer.send_event("klippy:ready")
+        r.printer.send_event("homing:home_rails_end", FakeHomingState([2]),
+                             [])
+        r.lc.last_z_result = 0.02
+        r.cmd("NOZZLE_WIPE")
+        self.assertIsNotNone(r.nw.strip)
+        self.assertEqual(r.nw.strip[1], 0.02)
+
+
 if __name__ == "__main__":
     unittest.main()

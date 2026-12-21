@@ -239,5 +239,60 @@ class LearnTest(unittest.TestCase):
         self.assertEqual(env.obj.iter["learn"], 0)
 
 
+class FakeNozzleWipe:
+    def __init__(self, env):
+        self.env = env
+        self.calls = []             # (why, taps and wipes so far)
+
+    def invalidate_strip(self, why):
+        self.calls.append((why, len(self.env.taps), self.env.wipes))
+
+
+class StripInvalidationTest(unittest.TestCase):
+    """M4 finding 1: turning the screws moves the bed under the wipe strip:
+    every SCREWS_TILT_TOUCH round and SCREWS_ADJUSTED drop nozzle_wipe's
+    strip height, before anything touches (a CLEAN=1 wipe measures anew)."""
+
+    def env(self, **kw):
+        env = Env(**kw)
+        env.nw = FakeNozzleWipe(env)
+        env.printer.add_object("nozzle_wipe", env.nw)
+        return env
+
+    def test_every_round_drops_strip_first(self):
+        env = self.env(heights=ROUND1)
+        env.touch(ITERATE=1, CLEAN=1)
+        self.assertEqual(len(env.nw.calls), 1)
+        self.assertEqual(env.nw.calls[0][1:], (0, 0))
+        env.reactor.advance(300)
+        env.touch(ITERATE=1)
+        self.assertEqual(len(env.nw.calls), 2)
+        self.assertIn("bed screws", env.nw.calls[1][0])
+
+    def test_round_after_turn_drops_strip_before_taps(self):
+        env = self.env(heights=ROUND1)
+        env.touch(ITERATE=1)
+        taps1 = len(env.taps)
+        env.heights = shifted(ROUND1, [0.0, -0.047, 0.04, -0.01])
+        env.reactor.advance(300)
+        env.touch(ITERATE=1)
+        self.assertEqual(env.nw.calls[-1][1], taps1)
+
+    def test_screws_adjusted_drops_strip(self):
+        env = self.env()
+        env.run("SCREWS_ADJUSTED")
+        self.assertEqual(len(env.nw.calls), 1)
+
+    def test_cancel_leaves_strip(self):
+        env = self.env()
+        env.touch(CANCEL=1)
+        self.assertEqual(env.nw.calls, [])
+
+    def test_without_nozzle_wipe(self):
+        env = Env()
+        env.run("SCREWS_ADJUSTED")
+        env.touch()
+
+
 if __name__ == "__main__":
     unittest.main()
