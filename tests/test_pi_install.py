@@ -93,6 +93,61 @@ class TestInstallStage(unittest.TestCase):
         with open(INSTALL) as f:
             self.assertIn("apt-get install -y ffmpeg", f.read())
 
+    def test_stage_tailscale_route_writes_sysctl(self):
+        r = run_install(self.tmp, "--stage", "tailscale", "--route")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        path = os.path.join(self.tmp, "etc/sysctl.d/99-k1-tailscale.conf")
+        with open(path) as f:
+            self.assertIn("net.ipv4.ip_forward = 1", f.read().splitlines())
+        self.assertIn("sudo tailscale up --accept-dns=false "
+                      "--advertise-routes=192.168.50.2/32", r.stdout)
+
+    def test_stage_tailscale_without_route(self):
+        r = run_install(self.tmp, "--stage", "tailscale")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, "etc/sysctl.d/99-k1-tailscale.conf")))
+        self.assertIn("sudo tailscale up --accept-dns=false\n", r.stdout)
+        self.assertNotIn("advertise-routes", r.stdout)
+
+    def test_route_needs_tailscale(self):
+        r = run_install(self.tmp, "--stage", "common", "--route")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_tailscale_never_runs_up(self):
+        with open(INSTALL) as f:
+            lines = f.read().splitlines()
+        up = [l.strip() for l in lines if "tailscale up" in l]
+        self.assertTrue(up)
+        for line in up:
+            self.assertTrue(line.startswith("echo "), line)
+        self.assertFalse([l for l in lines if "authkey" in l.lower()
+                          or "auth-key" in l.lower()])
+        # the apt source and keyring of the brief
+        text = "\n".join(lines)
+        self.assertIn("https://pkgs.tailscale.com/stable/debian bookworm main", text)
+        self.assertIn("/usr/share/keyrings/tailscale-archive-keyring.gpg", text)
+        self.assertIn("bookworm.noarmor.gpg", text)
+
+    def test_stage_spoolman_missing_prints_steps(self):
+        r = run_install(self.tmp, "--stage", "spoolman")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for text in ("spoolman.zip", "/opt/spoolman", "scripts/install.sh",
+                     "SPOOLMAN_HOST=0.0.0.0", "SPOOLMAN_PORT=7912"):
+            self.assertIn(text, r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "etc")))
+
+    def test_stage_spoolman_dropin(self):
+        os.makedirs(os.path.join(self.tmp, "opt/spoolman"))
+        r = run_install(self.tmp, "--stage", "spoolman")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        dropin = os.path.join(
+            self.tmp, "etc/systemd/system/Spoolman.service.d/k1-limits.conf")
+        with open(dropin) as f, open(os.path.join(
+                PI_DIR, "systemd", "spoolman-limits.conf")) as g:
+            self.assertEqual(f.read(), g.read())
+
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
         self.assertNotEqual(r.returncode, 0)

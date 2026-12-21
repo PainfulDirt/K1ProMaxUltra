@@ -77,6 +77,28 @@ class TestPowerConf(unittest.TestCase):
                                     "restart_klipper_when_powered"), False)
 
 
+class TestSpoolmanConf(unittest.TestCase):
+    def test_spoolman_conf(self):
+        cp = load("spoolman.conf")
+        self.assertEqual(cp.sections(), ["spoolman"])
+        self.assertEqual(cp.get("spoolman", "server"), "http://192.168.50.1:7912")
+        self.assertEqual(cp.getint("spoolman", "sync_rate"), 5)
+
+    def test_spoolman_dropin_limits(self):
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.optionxform = str
+        with open(os.path.join(PI_DIR, "systemd", "spoolman-limits.conf"),
+                  encoding="utf-8") as f:
+            cp.read_file(f)
+        self.assertEqual(cp.sections(), ["Service"])
+        svc = cp["Service"]
+        self.assertEqual(svc.get("MemoryMax"), "200M")
+        self.assertEqual(svc.get("MemoryHigh"), "150M")
+        self.assertGreaterEqual(int(svc.get("OOMScoreAdjust")), 300)
+        self.assertEqual((svc.get("Nice"), svc.get("CPUWeight"),
+                          svc.get("IOSchedulingClass")), ("10", "30", "idle"))
+
+
 class TestSecretScan(unittest.TestCase):
     def test_no_secret_literals_in_pi_tree(self):
         scanned = 0
