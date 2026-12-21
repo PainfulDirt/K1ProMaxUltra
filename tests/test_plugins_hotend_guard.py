@@ -137,6 +137,18 @@ class TestFan(unittest.TestCase):
         r.poll(10)
         self.assertEqual(r.alarms(), [])
 
+    def test_rpm_appears_later(self):
+        r = Rig(rpm=None)
+        r.poll(2)
+        r.fan.rpm = 0.0
+        r.poll()            # check on; this poll is the grace poll
+        self.assertIn("rpm", r.status()["checks"])
+        self.assertTrue(any("fan check on" in m for m in r.gcode.responses))
+        r.poll(2)
+        self.assertEqual(r.alarms(), [])
+        r.poll()
+        self.assertEqual(len(r.alarms()), 1)
+
     def test_rpm_none_while_running_not_counted(self):
         r = Rig(rpm=0.0)
         r.poll(3)          # grace, bad, bad

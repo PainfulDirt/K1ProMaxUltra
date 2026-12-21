@@ -16,9 +16,10 @@
 # PAUSE, heater off again, _NOTIFY LEVEL=error when that macro exists). The
 # count then starts again, but one incident trips once: a check that tripped
 # trips again only after a good reading or after the extruder was heated again
-# (RESUME). The sensor names are fixed; a missing fan or sensor (or a fan
-# without a tachometer, rpm None at ready) switches its check off with one
-# console line.
+# (RESUME). The sensor names are fixed; a missing fan or sensor switches its
+# check off with one console line. A fan whose rpm is None at ready (no
+# tachometer) starts with the fan check off (one line) and switches it on
+# (one line) when it reports an rpm.
 #
 #   [hotend_guard]
 #   min_rpm: 1000              # bad below this while the fan is on
@@ -81,6 +82,7 @@ class HotendGuard:
         self.prev_speed = 0.0
         self.tripped = ""
         self._rpm_none_logged = False
+        self._rpm_pending = False    # fan without rpm at ready: maybe later
         self.printer.register_event_handler("klippy:ready", self._ready)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
@@ -107,6 +109,7 @@ class HotendGuard:
             elif fan.get_status(self.reactor.monotonic()).get("rpm") is None:
                 self._say("Hotend guard: [%s] reports no rpm (no "
                           "tachometer), fan check off" % (FAN,))
+                self._rpm_pending = True
             else:
                 self.active["rpm"] = True
             for check, name, label in SENSORS:
@@ -152,11 +155,24 @@ class HotendGuard:
                 # heated again (RESUME): a new incident may trip
                 self.latched[c] = None
                 self.bad[c] = 0
+        if self._rpm_pending:
+            self._rpm_appeared(eventtime)
         if self.active["rpm"]:
             self._check_fan(eventtime)
         for check, name, label in SENSORS:
             if self.active[check]:
                 self._check_sensor(eventtime, check, name, label)
+
+    def _rpm_appeared(self, eventtime):
+        """A fan whose rpm was None at ready: switch the check on once it
+        reports one."""
+        fan = self.printer.lookup_object(FAN, None)
+        if fan is not None and fan.get_status(eventtime).get("rpm") is not None:
+            self._rpm_pending = False
+            self.active["rpm"] = True
+            self.prev_speed = 0.0
+            self._say("Hotend guard: [%s] reports rpm now, fan check on"
+                      % (FAN,))
 
     def _check_fan(self, eventtime):
         fan = self.printer.lookup_object(FAN, None)
