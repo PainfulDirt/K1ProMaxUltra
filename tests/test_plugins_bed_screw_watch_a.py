@@ -216,9 +216,72 @@ class RecordTest(unittest.TestCase):
         self.assertIsNone(env.tilt["hist"][-1][12])
 
 
+def screw_moved(i, m, screws):
+    """Slopes after screw i moved by m (the least squares plane through
+    the screw heights: the bed settles on its springs)."""
+    n = len(screws)
+    cx = sum(x for x, _ in screws) / n
+    cy = sum(y for _, y in screws) / n
+    sxx = sum((x - cx) ** 2 for x, _ in screws)
+    syy = sum((y - cy) ** 2 for _, y in screws)
+    sxy = sum((x - cx) * (y - cy) for x, y in screws)
+    ex, ey = screws[i][0] - cx, screws[i][1] - cy
+    det = sxx * syy - sxy * sxy
+    return (m * (syy * ex - sxy * ey) / det,
+            m * (sxx * ey - sxy * ex) / det)
+
+
+DEFAULT_SCREWS = [(19.0, 23.0), (278.0, 23.0), (248.0, 272.0),
+                  (48.0, 272.0)]
+RECT_SCREWS = [(19.0, 23.0), (278.0, 23.0), (278.0, 272.0), (19.0, 272.0)]
+
+
 class JumpTest(unittest.TestCase):
-    def jumped(self):
-        return plane_mesh(A0 - 0.001, B0 + 0.0001)
+    def jumped(self, screws=RECT_SCREWS, i=3, m=0.5):
+        a, b = screw_moved(i, m, screws)
+        return plane_mesh(A0 + a, B0 + b)
+
+    def test_jump_names_rear_left_default_layout(self):
+        # M4 finding 3: with the default screws the largest change from the
+        # zero reference is always at a front screw; the warning must name
+        # the rear left one that was knocked
+        env = Env()
+        env.record()
+        env.record()
+        out = env.record(self.jumped(DEFAULT_SCREWS, 3, 0.4))
+        flag = env.status()["flag"]
+        self.assertIn("rear left up 0.40 mm", flag)
+        self.assertNotIn("front left", flag)
+        self.assertTrue(any("rear left" in r for r in out))
+        self.assertIn(3, [i for i, _ in env.tilt["flag"]["moved"]])
+        self.assertIn("rear left", env.sr.steps[-1][1]["msg"])
+
+    def test_jump_front_right_down(self):
+        env = Env()
+        env.record()
+        env.record(self.jumped(DEFAULT_SCREWS, 1, -0.3))
+        self.assertIn("front right down 0.30 mm", env.status()["flag"])
+
+    def test_jump_unknown_screw(self):
+        # both rear screws raised: no single screw explains it
+        env = Env()
+        env.record()
+        a0, b0 = screw_moved(2, 0.4, DEFAULT_SCREWS)
+        a1, b1 = screw_moved(3, 0.4, DEFAULT_SCREWS)
+        env.record(plane_mesh(A0 + a0 + a1, B0 + b0 + b1))
+        flag = env.status()["flag"]
+        self.assertIn("screw unknown", flag)
+        self.assertEqual(env.tilt["flag"]["moved"], [])
+        self.assertEqual(env.tilt["flag"]["screw"], -1)
+        self.assertIn("unknown", env.sr.steps[-1][1]["msg"])
+
+    def test_old_flag_still_shown(self):
+        flag = {"time": "2026-01-01T10:00:00", "kind": "jump", "screw": 0,
+                "mm": 0.14, "lead": None, "teeth": None, "confirmed": 0,
+                "prev": {"a": 244.0, "b": 27.0, "err": 6.0}}
+        env = Env(variables={"bed_tilt": {"v": 1, "base": None, "hist": [],
+                                          "flag": flag}})
+        self.assertIn("0.14 mm at front left", env.status()["flag"])
 
     def test_jump_flag_withdrawn(self):
         env = Env(options=RECT_OPTS)
@@ -230,7 +293,7 @@ class JumpTest(unittest.TestCase):
         self.assertIn("SCREWS_ADJUSTED", flag)
         self.assertEqual(env.status()["advice"], flag)
         self.assertTrue(any("rear left" in r for r in out))
-        self.assertEqual(env.tilt["flag"]["screw"], 3)
+        self.assertIn([3, 0.5], env.tilt["flag"]["moved"])
         self.assertEqual(env.tilt["flag"]["confirmed"], 0)
         env.record(plane_mesh(A0, B0))
         self.assertEqual(env.status()["flag"], "")
@@ -260,6 +323,27 @@ class JumpTest(unittest.TestCase):
         self.assertIn("lead screw 3 looks +2 tooth off", env.status()["flag"])
         self.assertEqual(env.tilt["flag"]["lead"], 3)
         self.assertEqual(env.tilt["flag"]["teeth"], 2)
+
+    def test_open_flag_settled_by_same_class_only(self):
+        # M4 finding 6: a print on another plate neither confirms nor
+        # withdraws the open warning
+        env = Env(options=RECT_OPTS)
+        env.record()
+        env.record()
+        env.record(self.jumped())
+        flag_time = env.tilt["flag"]["time"]
+        env.sv.allVariables["lidar_plate"] = "smooth_pei"
+        env.record(self.jumped())
+        self.assertEqual(env.tilt["flag"]["confirmed"], 0)
+        self.assertIsNone(env.tilt["base"])
+        env.record(plane_mesh(A0, B0))
+        self.assertIsNotNone(env.tilt["flag"])
+        self.assertEqual(env.tilt["flag"]["confirmed"], 0)
+        env.sv.allVariables["lidar_plate"] = "textured_pei"
+        out = env.record(plane_mesh(A0, B0))
+        self.assertIsNone(env.tilt["flag"])
+        self.assertTrue(any(flag_time in r and "withdrawn" in r
+                            for r in out), out)
 
     def test_other_plate_no_jump(self):
         env = Env(options=RECT_OPTS)
@@ -309,6 +393,42 @@ class AdviceTest(unittest.TestCase):
         self.assertTrue(moved)
         self.assertTrue(all(s["turns"] > 0 for s in moved))
 
+    def assert_gcode_safe(self, st):
+        # MAINTENANCE_STATUS puts these into RESPOND MSG="...": klippy cuts
+        # a line at ';' (and '#', '*' are no better), the open quote then
+        # fails with "Malformed command"
+        for key in ("advice", "text", "flag"):
+            for ch in ';#*"':
+                self.assertNotIn(ch, st[key], (key, st[key]))
+
+    def test_status_strings_gcode_safe(self):
+        a, b = 0.21 / 259, 0.3 / 249
+        env = Env()
+        for _ in range(3):
+            env.record(plane_mesh(a, b))
+        st = env.status()
+        self.assertTrue(st["due"])
+        turned = [s for s in st["screws"] if s["dir"]]
+        self.assertGreaterEqual(len(turned), 2)
+        self.assert_gcode_safe(st)
+        for s_ in turned:
+            self.assertIn(s_["name"], st["advice"])
+
+    def test_screw_names_gcode_safe(self):
+        a = 0.21 / 259
+        opts = {"screw1_name": "front;left", "screw2_name": "front#right",
+                "screw3_name": "rear*right", "screw4_name": 'rear "left"'}
+        env = Env(options=opts)
+        for _ in range(3):
+            env.record(plane_mesh(a, 0.0))
+        st = env.status()
+        self.assertTrue(st["due"])
+        self.assert_gcode_safe(st)
+        env.record(plane_mesh(a - 0.001, 0.0001))
+        st = env.status()
+        self.assertTrue(st["flag"])
+        self.assert_gcode_safe(st)
+
     def test_not_due_when_entries_disagree(self):
         a = 0.21 / 259
         env = Env()
@@ -336,9 +456,11 @@ class AdviceTest(unittest.TestCase):
         self.assertEqual(env.sr.steps[-1], ("tilt", {"msg": "span 0.06 mm"}))
         env = Env(options=RECT_OPTS)
         env.record()
-        env.record(plane_mesh(A0 - 0.001, B0 + 0.0001))
+        a, b = screw_moved(3, 0.5, RECT_SCREWS)
+        env.record(plane_mesh(A0 + a, B0 + b))
         self.assertEqual(env.sr.steps[-1],
-                         ("tilt", {"msg": "JUMP +0.14 mm rear left"}))
+                         ("tilt", {"msg": "JUMP front right down 0.50 mm"
+                                   " or rear left up 0.50 mm"}))
 
     def test_source_from_lidar_mesh_info(self):
         env = Env()

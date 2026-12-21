@@ -14,9 +14,13 @@ from tests.test_plugins_fakes import (FakeExtruder, FakeFan, FakeGCmd,
 class FakePauseResume:
     def __init__(self):
         self.sent = 0
+        self.is_paused = False
 
     def send_pause_command(self):
         self.sent += 1
+
+    def get_status(self, eventtime=None):
+        return {"is_paused": self.is_paused}
 
 
 class Rig:
@@ -169,8 +173,38 @@ class TestFan(unittest.TestCase):
         self.assertEqual(len(r.alarms()), 1)
         r.poll(6)          # heater still off: the same incident
         self.assertEqual(len(r.alarms()), 1)
-        r.heater.target_temp = 220.0   # heated again (RESUME): new incident
+        r.pr.is_paused = True          # the PAUSE ran
+        r.ps.state = "paused"
+        r.poll()
+        r.pr.is_paused = False         # RESUME, heated again: new incident
+        r.ps.state = "printing"
+        r.heater.target_temp = 220.0
         r.poll(3)
+        self.assertEqual(len(r.alarms()), 2)
+
+    def test_latch_kept_until_the_print_paused(self):
+        # M4 finding 7: the PAUSE waits for the G-code mutex START_PRINT
+        # holds; START_PRINT heating again meanwhile must not clear the
+        # latch (no heater on/off cycles, no queued pauses)
+        r = Rig(rpm=0.0)
+        r.poll(4)
+        self.assertEqual(len(r.alarms()), 1)
+        self.assertEqual(len(r.reactor.callbacks), 1)
+        for _ in range(5):
+            r.heater.target_temp = 220.0   # START_PRINT's M109
+            r.poll()
+            self.assertEqual(r.heater.target_temp, 0.0)
+        r.poll(6)
+        self.assertEqual(len(r.alarms()), 1)
+        self.assertEqual(len(r.reactor.callbacks), 1)
+
+    def test_latch_cleared_by_heating_outside_a_print(self):
+        r = Rig(rpm=0.0, state="standby")
+        r.poll(4)
+        self.assertEqual(len(r.alarms()), 1)
+        r.heater.target_temp = 220.0
+        r.poll(3)
+        self.assertEqual(r.heater.target_temp, 0.0)
         self.assertEqual(len(r.alarms()), 2)
 
     def test_notify(self):

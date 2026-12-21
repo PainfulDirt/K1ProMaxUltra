@@ -28,9 +28,17 @@
 # it skips the touches and presses relative to the strip height measured by
 # the last full wipe: a touch inside a running probe would nest probe sessions.
 # That height must be at most STRIP_MAX_AGE old and within max_surface of Z0,
-# otherwise NOZZLE_SCRUB moves nothing and says so. If the scrub fails it
-# turns the fan off, lifts, and goes back to where it started (refused when
-# the way back crosses a [keep_out] zone) with the heater target it found.
+# otherwise NOZZLE_SCRUB moves nothing and says so. The height belongs to
+# the Z frame and the bed of that wipe: it is dropped when Z is homed
+# (homing:home_rails_end with Z), after LOAD_CELL_PROBE HOME=Z and
+# SET_KINEMATIC_POSITION (both wrapped at klippy:ready), when the bed screws
+# are turned (bed_screw_watch calls invalidate_strip) and on a klippy
+# restart (memory only). A scrub never presses without it: a touch inside
+# the running probe would nest probe sessions, so it refuses instead.
+# If the scrub fails it
+# turns the fan off, lifts, and goes back to where it started (in front of
+# the [keep_out] zones when the straight way crosses one; refused when that
+# crosses one too) with the heater target it found.
 #
 # The strip heights are toolhead Z; every press relative to the strip is sent
 # in G-code Z, so the G-code Z offset (homing_origin) is taken off it.
@@ -124,7 +132,12 @@ class NozzleWipe:
         # strip height of the last full wipe, toolhead coordinates:
         # (x at the strip start, z there, slope/mm, reactor time measured)
         self.strip = None
+        # why the last strip height was dropped (for the scrub's message)
+        self.strip_gone = None
         self.gcode = self.printer.lookup_object("gcode")
+        self.printer.register_event_handler("homing:home_rails_end",
+                                            self._home_rails_end)
+        self.printer.register_event_handler("klippy:ready", self._ready)
         self.gcode.register_command(
             "NOZZLE_WIPE", self.cmd_NOZZLE_WIPE, desc=self.cmd_NOZZLE_WIPE_help
         )
@@ -139,6 +152,50 @@ class NozzleWipe:
 
     def get_status(self, eventtime):
         return {"active": self.active}
+
+    # the strip height is only valid in the Z frame it was measured in ------
+    def invalidate_strip(self, why):
+        """Drop the strip height of the last full wipe: the Z frame or the
+        bed under the strip has changed (why: for the scrub's message)."""
+        if self.strip is not None:
+            logging.info("nozzle_wipe: strip height dropped: %s", why)
+        self.strip = None
+        self.strip_gone = why
+
+    def _home_rails_end(self, homing_state, rails):
+        try:
+            z = 2 in homing_state.get_axes()
+        except Exception:
+            z = True
+        if z:
+            self.invalidate_strip("Z homed")
+
+    def _ready(self):
+        # LOAD_CELL_PROBE is registered at klippy:connect on nov2026
+        # (twist_touch), so the commands are wrapped here, after that
+        self._wrap("SET_KINEMATIC_POSITION", lambda gcmd: True,
+                   "SET_KINEMATIC_POSITION")
+        self._wrap("LOAD_CELL_PROBE",
+                   lambda gcmd: bool(str(gcmd.get("HOME", "") or "").strip()),
+                   "LOAD_CELL_PROBE HOME=Z")
+
+    def _wrap(self, cmd, changes_frame, why):
+        # klippy keeps the help text of a command registered again with
+        # desc=None; the handler it returns re-parses the command line
+        desc = getattr(self.gcode, "gcode_help", {}).get(cmd)
+        old = self.gcode.register_command(cmd, None)
+        if old is None:
+            return
+
+        def wrapped(gcmd):
+            # dropped afterwards: a bad tap inside it still runs in the
+            # frame the strip was measured in
+            try:
+                old(gcmd)
+            finally:
+                if changes_frame(gcmd):
+                    self.invalidate_strip(why)
+        self.gcode.register_command(cmd, wrapped, desc=desc)
 
     def _run(self, script):
         self.gcode.run_script_from_command(script)
@@ -201,6 +258,13 @@ class NozzleWipe:
         except self.printer.command_error as e:
             gcmd.respond_info("Nozzle wipe skipped: %s" % (e,))
             self._run("G90\nG0 Z5 F900\nM106 S0")
+            # it may have failed hot (wipe or cool temperature): the next
+            # step (the True Zero touch) expects AFTER_TEMP
+            try:
+                self._temp(gcmd.get_float("AFTER_TEMP", self.touch_temp))
+            except self.printer.command_error as e2:
+                gcmd.respond_info("Nozzle wipe: AFTER_TEMP not reached: %s"
+                                  % (e2,))
 
     cmd_NOZZLE_PREWIPE_DATA_help = (
         "Data only: touch X Y with the load cells (not homing), then the"
@@ -285,8 +349,11 @@ class NozzleWipe:
             # a bad tap during the wipe's own touches: just retry the tap
             return
         if self._fresh_strip() is None:
+            why = "run NOZZLE_WIPE"
+            if self.strip is None and self.strip_gone:
+                why = "%s since the last NOZZLE_WIPE" % (self.strip_gone,)
             gcmd.respond_info(
-                "Nozzle scrub skipped: no fresh strip height (run NOZZLE_WIPE)")
+                "Nozzle scrub skipped: no fresh strip height (%s)" % (why,))
             return
         toolhead = self.printer.lookup_object("toolhead")
         pos = toolhead.get_position()
@@ -318,23 +385,52 @@ class NozzleWipe:
             z = toolhead.get_position()[2]
             toolhead.manual_move([None, None, max(z, pos[2], 5.0)], 15.0)
             cur = toolhead.get_position()
-            keep_out = self.printer.lookup_object("keep_out", None)
-            if keep_out is not None:
-                try:
-                    keep_out.check_segment(cur[:2], pos[:2])
-                except self.printer.command_error as e:
-                    if failed:
-                        # no wait here: the nozzle stays up where it is
-                        self._run("M104 S%.0f" % (max(temp, 0.0),))
-                    raise gcmd.error(
-                        "Nozzle scrub: can't go back to X%.1f Y%.1f: %s"
-                        % (pos[0], pos[1], e))
-            toolhead.manual_move([pos[0], pos[1], None], 100.0)
+            try:
+                path = self._return_path(cur[:2], pos[:2])
+            except self.printer.command_error as e:
+                if failed:
+                    # no wait here: the nozzle stays up where it is
+                    self._run("M104 S%.0f" % (max(temp, 0.0),))
+                raise gcmd.error(
+                    "Nozzle scrub: can't go back to X%.1f Y%.1f: %s"
+                    % (pos[0], pos[1], e))
+            for x, y in path:
+                toolhead.manual_move([x, y, None], 100.0)
             toolhead.manual_move([None, None, pos[2]], 15.0)
         finally:
             self.printer.lookup_object("gcode_move").reset_last_position()
         if failed:
             self._temp(temp)
+
+    def _return_path(self, cur, dest):
+        """XY points from cur to dest clear of the [keep_out] zones: straight,
+        else in front of the zones like keep_out's travel detour (to Y =
+        the lowest zone y_min - 1, along X, then back). Raises the
+        check_segment error of the straight way when neither is clear."""
+        keep_out = self.printer.lookup_object("keep_out", None)
+        dest = (dest[0], dest[1])
+        if keep_out is None:
+            return [dest]
+        try:
+            keep_out.check_segment(cur, dest)
+            return [dest]
+        except self.printer.command_error as e:
+            err = e
+        zones = getattr(keep_out, "zones", None)
+        if zones:
+            safe_y = min(z[1] for z in zones) - 1.0
+            path = [(cur[0], cur[1])]
+            for p in ((cur[0], min(cur[1], safe_y)),
+                      (dest[0], min(dest[1], safe_y)), dest):
+                if p != path[-1]:
+                    path.append(p)
+            try:
+                for a, b in zip(path, path[1:]):
+                    keep_out.check_segment(a, b)
+                return path[1:]
+            except self.printer.command_error:
+                pass
+        raise err
 
     def _wipe(self, gcmd, touch):
         sensor = gcmd.get("SENSOR", self.strip_sensor).lower()
@@ -370,6 +466,7 @@ class NozzleWipe:
                 z1 = self._touch(x1, y0, sensor)
                 self.strip = (x0, z0, (z1 - z0) / self.wipe_len,
                               self.printer.get_reactor().monotonic())
+                self.strip_gone = None
             else:
                 strip = self._fresh_strip()
                 if strip is None:

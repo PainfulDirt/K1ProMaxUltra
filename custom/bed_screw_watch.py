@@ -18,6 +18,8 @@
 #                             corner), CW when (m > 0) == cw_raises
 #   classify_jump             a tilt change between prints, named as a Z belt
 #                             tooth skip when the lead screws are known
+#   moved_screws              the screw whose single turn explains a tilt
+#                             change (both, for opposite corners), else none
 #
 # Feature A (FG8): BED_SCREWS_RECORD (from _START_PRINT_BED_MESH, never raises)
 # fits the active mesh with a plane and appends an entry to variables.cfg
@@ -43,7 +45,8 @@
 # printing or paused, without [load_cell_probe]/[twist_touch]/[probe], with a
 # screw, the zero reference, the probe spot or the park position outside the
 # travel, or a leg of the route through a [keep_out] zone (check_segment) -
-# all before anything heats or moves; G28 when not homed. BED=: M140/M190,
+# all before anything heats or moves; G28 when not homed. BED= (0, or 40-130
+# C): M140/M190,
 # then wait until start_report's bed_stable_since is SOAK s old (error after
 # SOAK + 30 min). CLEAN=1: nozzle to _LOAD_CELL_TOUCH_Z touch_temp (a cooling
 # wait never below 40 C), _TOUCH_NOZZLE_WIPE; the clean check (load cell vs
@@ -63,7 +66,9 @@
 # BED= the bed target stays on between rounds; it goes back on Done, Cancel,
 # a failed or non-iterate run, level, or 10 min unanswered (never during a
 # print, never when someone changed it). Span below TOL: "level within",
-# new baseline, prompt closed. LEARN=<screw>: a quarter turn clockwise
+# new baseline, prompt closed. Every run and SCREWS_ADJUSTED drop
+# nozzle_wipe's strip height (the bed may have moved under the strip, so
+# NOZZLE_SCRUB must not press against it). LEARN=<screw>: a quarter turn clockwise
 # between two rounds gives cw_raises and pitch; nothing is written.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
@@ -375,6 +380,44 @@ def classify_jump(prev, cur, screws, ref, jump, z_screws=None, tooth=None):
     return kind, d
 
 
+def moved_screws(da, db, screws, rel=0.3):
+    """Which single screw explains the tilt change (da, db), as [(screw,
+    mm)] (+ raised), best first. The bed rests on springs at the screws: a
+    turn of screw i by m settles it to the least squares plane through the
+    screw heights (m at i, 0 at the others). The height offset of a change
+    is unknown (the mesh is zero-referenced), so the slopes are compared,
+    at the screws relative to their centroid: a screw is named when its
+    single move explains the change within rel of the largest change at
+    every screw. Opposite corners of a rectangle explain it equally (one
+    up, the other down): both are returned. [] when none does (more than
+    one screw moved, or no change)."""
+    n = len(screws)
+    cx = sum(x for x, _ in screws) / n
+    cy = sum(y for _, y in screws) / n
+    sxx = sum((x - cx) ** 2 for x, _ in screws)
+    syy = sum((y - cy) ** 2 for _, y in screws)
+    sxy = sum((x - cx) * (y - cy) for x, y in screws)
+    det = sxx * syy - sxy * sxy
+    o = [da * (x - cx) + db * (y - cy) for x, y in screws]
+    big = max(abs(v) for v in o)
+    if big < 1e-9 or det <= 0.0:
+        return []
+    found = []
+    for i, (xi, yi) in enumerate(screws):
+        ex, ey = xi - cx, yi - cy
+        ga, gb = (syy * ex - sxy * ey) / det, (sxx * ey - sxy * ex) / det
+        u = [ga * (x - cx) + gb * (y - cy) for x, y in screws]
+        uu = sum(v * v for v in u)
+        if uu <= 0.0:
+            continue
+        m = sum(a * b for a, b in zip(o, u)) / uu
+        res = max(abs(a - m * b) for a, b in zip(o, u))
+        if res <= rel * big:
+            found.append((round(res, 6), i, m))
+    found.sort()
+    return [(i, m) for _, i, m in found]
+
+
 # --- storage ---------------------------------------------------------------
 VERSION = 1
 DEFAULT_NAMES = ("front left", "front right", "rear right", "rear left")
@@ -399,6 +442,16 @@ def clean_text(s, keep=""):
               or ch in "_.-" or ch in keep)
         out.append(ch if ok else "_")
     return "".join(out)
+
+
+def gcode_safe(s):
+    """s for a G-code line (MAINTENANCE_STATUS: RESPOND MSG="..."): klippy
+    cuts a line at ';' and '#' starts a comment too, '*' a checksum; a '"'
+    ends the quoted MSG. Each of them becomes a space ('"' a "'")."""
+    s = str(s).replace('"', "'")
+    for ch in ";#*":
+        s = s.replace(ch, " ")
+    return s
 
 
 def to_literal(v):
@@ -509,6 +562,7 @@ PARK = (153.0, 10.0)        # nozzle parked at the front: the knobs are free
 SOAK_GIVE_UP = 1800.0       # s past SOAK: the bed never settled
 GCODE_STATE = "_bed_screws"
 ITER_AGE = 1800.0           # s: an iterate/LEARN round older than this is gone
+BED_MIN = 40.0              # C: lowest BED= (no wait below 40 C)
 BED_HOLD = 600.0            # s an iterate session keeps the bed target unanswered
 LEARN_MIN = 0.02            # mm: a LEARN change smaller than this tells nothing
 TOUCH_Z_VARS = (("min_difference", -0.03), ("max_difference", 0.15),
@@ -585,7 +639,7 @@ class BedScrews:
                        else "screw %d" % (i,))
             name = section.get("screw%d_name" % (i,), default)
             screws.append((float(p[0]), float(p[1])))
-            names.append(str(name).replace('"', "'").strip() or default)
+            names.append(" ".join(gcode_safe(name).split()) or default)
         return screws, names
 
     def _read_config(self, config):
@@ -745,9 +799,31 @@ class BedScrews:
             return None, used
         return estimate([entry_fit(e) for e in used]), used
 
+    def _moved_words(self, flag):
+        """'rear left up 0.40 mm or front right down 0.40 mm', 'screw
+        unknown ...', or None for a flag stored before "moved" existed."""
+        moved = flag.get("moved")
+        if not isinstance(moved, list):
+            return None
+        words = []
+        for item in moved:
+            try:
+                i, m = int(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                return None
+            if not 0 <= i < len(self.names):
+                return None
+            words.append("%s %s %.2f mm" % (
+                self.names[i], "up" if m > 0 else "down", abs(m)))
+        if not words:
+            return "up to %.2f mm at the screws, screw unknown (more than" \
+                " one moved?)" % (abs(flag.get("mm", 0.0)),)
+        return " or ".join(words)
+
     def _flag_text(self, flag):
         i = flag.get("screw", 0)
         name = self.names[i] if 0 <= i < len(self.names) else "a screw"
+        moved = self._moved_words(flag)
         if flag.get("lead") and flag.get("teeth"):
             kind = "Z belt: lead screw %d looks %+d tooth off" % (
                 flag["lead"], flag["teeth"])
@@ -755,9 +831,12 @@ class BedScrews:
             kind = GENERIC_JUMP
         when = ("confirmed over 2 prints" if flag.get("confirmed")
                 else "since the last print")
-        return ("Bed tilt changed by %.2f mm at %s, %s: %s. Check, then"
-                " SCREWS_ADJUSTED" % (abs(flag.get("mm", 0.0)), name, when,
-                                      kind))
+        if moved is not None:
+            what = "Bed tilt changed: %s" % (moved,)
+        else:
+            what = "Bed tilt changed by %.2f mm at %s" % (
+                abs(flag.get("mm", 0.0)), name)
+        return "%s, %s: %s. Check, then SCREWS_ADJUSTED" % (what, when, kind)
 
     def _words(self, adv):
         parts = []
@@ -766,13 +845,15 @@ class BedScrews:
                 continue
             parts.append("%s %s" % (self.names[i],
                                     turn_words(m, self.pitch, self.cw_raises)))
-        text = "; ".join(parts) or "nothing to turn"
+        # ", " not "; ": the text goes into RESPOND MSG="..." (gcode_safe)
+        text = ", ".join(parts) or "nothing to turn"
         if adv["capped"]:
             text += ", then measure again"
         return text
 
     def _compute(self, tilt):
-        flag = self._flag_text(tilt["flag"]) if tilt.get("flag") else ""
+        flag = gcode_safe(self._flag_text(tilt["flag"])) if tilt.get(
+            "flag") else ""
         st = {"advice": flag, "due": False, "text": "no prints recorded",
               "span": 0.0, "flag": flag, "screws": [], "prints": 0}
         est, used = self._estimate(tilt)
@@ -803,6 +884,7 @@ class BedScrews:
                 "turns": round(abs(m) / self.pitch, 2) if turn else 0.0,
                 "dir": ("CW" if (m > 0) == self.cw_raises else "CCW")
                 if turn else ""})
+        flag, text = gcode_safe(flag), gcode_safe(text)
         st.update({"advice": flag or (text if due else ""), "due": due,
                    "text": text, "span": round(span, 3), "screws": screws,
                    "prints": len(used)})
@@ -949,6 +1031,12 @@ class BedScrews:
         cur = dict(zip(("a", "b", "err"), entry_fit(entry)))
         flag = tilt.get("flag")
         if flag and not flag.get("confirmed"):
+            # settled only by an entry of the flagged entry's class (source
+            # kind, plate, twist table, bed): another class says nothing
+            # about it, the warning stays open
+            flagged = [e for e in tilt["hist"] if e[E_TIME] == flag["time"]]
+            if flagged and entry_class(flagged[-1]) != entry_class(entry):
+                return [], None
             p = flag["prev"]
             prev = {"a": p["a"] / 1e6, "b": p["b"] / 1e6,
                     "err": max(p["err"], 1) / 1000.0}
@@ -975,11 +1063,19 @@ class BedScrews:
         if r is None:
             return [], None
         kind, d = r
-        w = max(range(len(d)), key=lambda i: abs(d[i]))
+        # the screw that moved, not the one furthest from the zero
+        # reference (with the default layout always a front one)
+        moved = moved_screws(cur["a"] - prev["a"], cur["b"] - prev["b"],
+                             self.screws)
+        if moved:
+            w, mm = moved[0]
+        else:
+            w, mm = -1, max(abs(v) for v in d)
         m = re.match(r"Z belt: lead screw (\d+) looks ([+-]\d+)", kind)
         tilt["flag"] = {
             "time": entry[E_TIME], "kind": "jump", "screw": w,
-            "mm": round(d[w], 3),
+            "mm": round(mm, 3),
+            "moved": [[i, round(v, 3)] for i, v in moved],
             "lead": int(m.group(1)) if m else None,
             "teeth": int(m.group(2)) if m else None,
             "confirmed": 0,
@@ -987,7 +1083,7 @@ class BedScrews:
                      "b": round(prev["b"] * 1e6, 1),
                      "err": round(prev["err"] * 1000.0, 1)}}
         return (["bed screws: " + self._flag_text(tilt["flag"])],
-                "JUMP %+.2f mm %s" % (d[w], self.names[w]))
+                "JUMP " + gcode_safe(self._moved_words(tilt["flag"])))
 
     cmd_BED_SCREWS_STATUS_help = (
         "Screw advice from the tilt history; ALL=1 lists the entries")
@@ -1044,6 +1140,7 @@ class BedScrews:
             base["note"] = clean_text(note)[:40]
         tilt["base"] = base
         tilt["flag"] = None
+        self._bed_moved("bed screws adjusted")
         had = self.iter is not None or self.bed_session is not None
         self.iter = None
         self._end_bed_session(gcmd, "levelling done")
@@ -1156,6 +1253,10 @@ class BedScrews:
 
     def _touch_params(self, gcmd):
         bed = gcmd.get_float("BED", 0.0, minval=0.0, maxval=130.0)
+        if 0.0 < bed < BED_MIN:
+            # a heating wait below the chamber temperature may never end
+            raise self._err(gcmd, "BED=%s: give 0 (no bed) or at least %d C"
+                            % (temp_words(bed), int(BED_MIN)))
         return {
             "bed": bed if bed > 0.0 else None,
             "soak": gcmd.get_float("SOAK", 300.0, minval=0.0, maxval=3600.0),
@@ -1450,6 +1551,9 @@ class BedScrews:
                 and p["direction"] is None):
             p["ref"], p["direction"] = prev["ref"], prev["direction"]
         ref, pin = self._precheck(gcmd, p)
+        # screws may have been turned since the last wipe (between rounds
+        # always): its strip height no longer holds for NOZZLE_SCRUB
+        self._bed_moved("bed screws may have been turned")
         toolhead = self.printer.lookup_object("toolhead")
         # the bed target a session kept from its last round: this run owns
         # it now (no timer meanwhile) and restores the session's original
@@ -1515,6 +1619,18 @@ class BedScrews:
 
     def _park(self):
         self._run("G0 Z50 F900\nG0 X%.2f Y%.2f F9000" % PARK)
+
+    def _bed_moved(self, why):
+        """The bed may have moved under nozzle_wipe's strip: drop the strip
+        height its NOZZLE_SCRUB presses against."""
+        nw = self.printer.lookup_object("nozzle_wipe", None)
+        fn = getattr(nw, "invalidate_strip", None)
+        if fn is None:
+            return
+        try:
+            fn(why)
+        except Exception:
+            logging.exception("bed_screw_watch: nozzle_wipe strip")
 
     # iterate mode and LEARN --------------------------------------------------
     def _advised(self, adv):
@@ -1708,8 +1824,12 @@ class BedScrews:
         except Exception:
             logging.exception("bed_screw_watch: bed heater restore")
         try:
-            if (clean and ext0 is not None and ext0 != touch_temp
-                    and self._target("extruder") == touch_temp):
+            # with clean the wipe sets its own temperatures (a failed one
+            # may leave the wipe or cool temperature): back to ext0, but a
+            # heater turned off meanwhile (hotend_guard) is not turned on
+            cur = self._target("extruder")
+            if (clean and ext0 is not None and cur is not None
+                    and cur != ext0 and (cur > 0.0 or ext0 <= 0.0)):
                 self._run("M104 S%.0f" % (ext0,))
         except Exception:
             logging.exception("bed_screw_watch: extruder restore")

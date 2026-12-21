@@ -209,5 +209,54 @@ class MathTest(unittest.TestCase):
                                                 z_screws=z, tooth=0.125))
 
 
+def screw_move(bs, screws, i, m):
+    """Slopes (a, b) of the bed after screw i moved by m: the bed on its
+    springs settles to the least squares plane through the screw heights
+    (each point twice: fit_plane wants six)."""
+    pts = [(x, y, m if j == i else 0.0) for j, (x, y) in enumerate(screws)]
+    fit = bs.fit_plane(pts + pts)
+    return fit.a, fit.b
+
+
+class MovedScrewTest(unittest.TestCase):
+    """M4 finding 3: name the screw that moved, not the one furthest from
+    the zero reference (always a front one with the default layout)."""
+
+    def setUp(self):
+        self.bs = load("bed_screw_watch")
+
+    def test_each_screw_named(self):
+        for i in range(4):
+            for m in (0.3, -0.2):
+                a, b = screw_move(self.bs, SCREWS, i, m)
+                got = self.bs.moved_screws(a, b, SCREWS)
+                self.assertTrue(1 <= len(got) <= 2, (i, m, got))
+                d = dict(got)
+                self.assertIn(i, d, (i, m, got))
+                self.assertAlmostEqual(d[i], m, places=6)
+
+    def test_rear_left_named_with_default_layout(self):
+        a, b = screw_move(self.bs, SCREWS, 3, 0.5)
+        got = self.bs.moved_screws(a, b, SCREWS)
+        self.assertIn(3, [i for i, _ in got])
+        # the only other candidate is the opposite corner, moved the other
+        # way: a plane can't tell those two apart
+        for i, m in got:
+            if i != 3:
+                self.assertEqual(i, 1)
+                self.assertLess(m, 0.0)
+
+    def test_two_screws_unknown(self):
+        # the rear edge raised (both rear screws): no single screw explains it
+        pts = [(x, y, 0.3 if y > 200 else 0.0) for x, y in SCREWS]
+        fit = self.bs.fit_plane(pts + pts)
+        self.assertEqual(self.bs.moved_screws(fit.a, fit.b, SCREWS), [])
+        # a plain X tilt: both left screws against both right ones
+        self.assertEqual(self.bs.moved_screws(0.001, 0.0, SCREWS), [])
+
+    def test_no_change(self):
+        self.assertEqual(self.bs.moved_screws(0.0, 0.0, SCREWS), [])
+
+
 if __name__ == "__main__":
     unittest.main()
