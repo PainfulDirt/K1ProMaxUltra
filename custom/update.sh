@@ -7,7 +7,9 @@
 #   5. restore the Kalico plugin link, check the setup, then restart Klipper
 #      (not when a print started meanwhile) and check it comes back
 #   6. installer failed, setup check failed, or Klipper was ready before and
-#      is not now (and no MCU power cycle is pending): roll back to the snapshot
+#      is not now (and no MCU power cycle is pending): roll back to the snapshot.
+#      Never while a print runs, is paused or may run (state unknown): then
+#      Klipper is left running and the report names the --rollback to run
 # Usage: update.sh [--bg] [--dry-run] pellcorp|kalico
 #        update.sh --snapshot-only         take a snapshot only
 #        update.sh --rollback DIR          roll back to the snapshot DIR by hand
@@ -75,8 +77,24 @@ tar_list() {
     tar -czf "$_tf" -C "$_td" "$@"
 }
 
+# config_tar TARBALL: pack the config folder: files under 5 MB (and links),
+# no images, no G-code
+config_tar() {
+    ( cd "$CONFIG" && find . -path ./images -prune -o \
+        \( -type f -size -5242880c ! -name '*.gcode' -o -type l \) -print ) > "$1.list" &&
+        tar_list "$CONFIG" "$1" "$1.list"
+    _ct_rc=$?
+    rm -f "$1.list"
+    return "$_ct_rc"
+}
+
 # snapshot_take WHAT: prints the snapshot DIR; 1 when refused or failed
 snapshot_take() {
+    # snapshots are kept by name: one stamped 2020 would be pruned at once
+    if ! k1_clock_ok; then
+        report "Update refused: the clock is not set (NTP has not synced yet)" >&2
+        return 1
+    fi
     min=${K1MAX_MIN_FREE_MB_UPDATE:-300}
     free=$(k1_free_mb "$DATA")
     if ! [ "${free:-0}" -ge "$min" ] 2> /dev/null; then
@@ -104,11 +122,8 @@ snapshot_take() {
         if [ -f "$DATA/pellcorp.done" ]; then
             cp "$DATA/pellcorp.done" "$dir/" || exit 1
         fi
-        # the config folder: files under 5 MB (and links), no images, no G-code
         if [ -d "$CONFIG" ]; then
-            ( cd "$CONFIG" && find . -path ./images -prune -o \
-                \( -type f -size -5242880c ! -name '*.gcode' -o -type l \) -print ) > "$dir/.list" &&
-                tar_list "$CONFIG" "$dir/config.tar.gz" "$dir/.list" || exit 1
+            config_tar "$dir/config.tar.gz" || exit 1
         fi
         # klippy without *.pyc, so c_helper.so (built by the installer) is in it
         if [ -d "$KLIPPER/klippy" ]; then
@@ -123,6 +138,10 @@ snapshot_take() {
         return 1
     fi
     k1_keep_last 2 0 "$BACKUPS/k1max-update-" >&2
+    if [ ! -f "$dir/info" ]; then
+        report "Update refused: the snapshot failed (it was pruned at once: newer-named snapshots exist, check the clock)" >&2
+        return 1
+    fi
     echo "$dir"
 }
 
@@ -141,14 +160,52 @@ rollback_needed() {
     fi
 }
 
+# 0 when Klipper may be stopped: no print is running or paused. An unknown
+# print state counts as a print, unless Klipper itself is in error, shutdown
+# or startup (it cannot print then). Sets rb_st to the print state.
+stop_safe() {
+    rb_st=$(k1_print_state)
+    case "$rb_st" in
+        standby|complete|cancelled|error) return 0 ;;
+        printing|paused) return 1 ;;
+    esac
+    case "$(k1_klippy_state)" in
+        error*|shutdown*|startup*) return 0 ;;
+    esac
+    return 1
+}
+
 # rollback DIR: back to the snapshot DIR without re-running the installer.
 # Sets ok and s (wait_ready) and rb_sha (short sha of what was updated).
+# Returns 1 and changes nothing (rb_why says why) when a print may be running
+# (stop_safe) or the snapshot names no head to go back to.
 rollback() {
     d=$1
     rb_what=$(k1_conf_get "$d/info" what "")
     pc_head=$(k1_conf_get "$d/info" pellcorp_head "")
     kl_head=$(k1_conf_get "$d/info" klipper_head "")
     kl_br=$(k1_conf_get "$d/info" klipper_branch "")
+    if [ -z "$pc_head" ] && [ -z "$kl_head" ]; then
+        rb_why="snapshot $d has no Pellcorp or Kalico head"
+    elif ! stop_safe; then
+        rb_why="printer $rb_st"
+    else
+        rb_why=
+    fi
+    # by hand, the snapshot may be days old: keep the current config folder
+    # (calibrations, filament data) in it before overwriting
+    rb_saved=
+    if [ -z "$rb_why" ] && [ "$mode" = "rollback" ] && [ -f "$d/config.tar.gz" ]; then
+        rb_saved=config-before-rollback-$(date +%Y%m%d-%H%M%S).tar.gz
+        if ! ( umask 077; config_tar "$d/$rb_saved" ); then
+            rm -f "$d/$rb_saved"
+            rb_why="the current config folder could not be saved to $d"
+        fi
+    fi
+    if [ -n "$rb_why" ]; then
+        echo "--- not rolling back to $d: $rb_why, Klipper left running"
+        return 1
+    fi
     echo "--- rolling back to $d"
     "$S55" stop
     if [ -n "$pc_head" ]; then
@@ -187,9 +244,14 @@ rollback() {
     fi
 }
 
-# the update failed: roll back to the snapshot, report, exit 1
+# the update failed: roll back to the snapshot (not while a print may run:
+# then only report the pending rollback), report, exit 1
 failed() {
-    rollback "$snap"
+    if ! rollback "$snap"; then
+        report "Update of $what FAILED ($1): $rb_why, Klipper left running and NOT rolled back. After the print run: update.sh --rollback $snap"
+        k1_unlock ops
+        exit 1
+    fi
     if [ "$ok" = "yes" ]; then
         report "Update of $what FAILED ($1): rolled back to $rb_sha, Klipper ready. System services changed by the installer were not rolled back"
     else
@@ -285,12 +347,17 @@ main() {
                 exit 1
             fi
             [ "$dry" = "yes" ] && { echo "dry-run: would roll back to $rbdir"; exit 0; }
-            rollback "$rbdir"
+            if ! rollback "$rbdir"; then
+                report "Rollback refused: $rb_why, Klipper left running"
+                exit 1
+            fi
+            saved=
+            [ -n "$rb_saved" ] && saved=". Config before the rollback: $rb_saved"
             if [ "$ok" = "yes" ]; then
-                report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back"
+                report "Rolled back to $rb_sha ($rbdir), Klipper ready. System services changed by the installer were not rolled back$saved"
                 exit 0
             fi
-            report "Rolled back to $rb_sha ($rbdir), but the rollback did not bring Klipper back: $s - see k1max_update.log"
+            report "Rolled back to $rb_sha ($rbdir), but the rollback did not bring Klipper back: $s - see k1max_update.log$saved"
             exit 1
             ;;
     esac

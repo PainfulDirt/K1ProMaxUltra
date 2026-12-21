@@ -9,6 +9,9 @@
 #      files and *.jsonl are never touched.
 #   2. backups: the newest 2 update snapshots, 20 printer.cfg and 20
 #      variables.cfg backups, 5 printer-<date>.cfg, 3 deploy-backup-* are kept.
+#      The oldest deploy-backup-* (the state before the project) is never
+#      deleted, nor one marked with deploy-backup-<x>/.keep or
+#      deploy-backup-<x>.keep.
 #   3. G-code, only while less than K1MAX_MIN_FREE_MB (1024) MB are free:
 #      files older than K1MAX_GCODE_DAYS (30) days, oldest first, with their
 #      thumbnails; free space is checked again after each file.
@@ -74,12 +77,34 @@ keep_last() {
     done < "$TMPF"
 }
 
+# keep_deploy N PREFIX: like keep_last, but the oldest entry and the entries
+# with a keep marker (<entry>/.keep or <entry>.keep) always stay; the markers
+# themselves are not counted and never deleted
+keep_deploy() {
+    : > "$TMPF"
+    for f in "$2"*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        case $f in *.keep) continue ;; esac
+        printf '%s\n' "$f" >> "$TMPF"
+    done
+    total=$(wc -l < "$TMPF" | tr -d ' ')
+    del=$((total - $1))
+    i=0
+    while IFS= read -r f; do
+        i=$((i + 1))
+        [ "$i" -le "$del" ] || break
+        [ "$i" -gt 1 ] || continue
+        [ -e "$f/.keep" ] || [ -e "$f.keep" ] && continue
+        remove "$f"
+    done < "$TMPF"
+}
+
 clean_backups() {
     keep_last 2 "$BACKUPS/k1max-update-"
     keep_last 20 "$BACKUPS/printer-cfg/printer-"
     keep_last 20 "$BACKUPS/printer-cfg/variables-"
     keep_last 5 "$CONFIG/printer-2"      # printer-<date>.cfg, never printer.cfg
-    keep_last 3 "$DATA/deploy-backup-"
+    keep_deploy 3 "$DATA/deploy-backup-"
 }
 
 # 0 while less than the minimum is free (the dry run counts what it would
@@ -104,8 +129,15 @@ clean_gcodes() {
         remove "$f"
         d=$(dirname "$f")
         b=$(basename "$f" .gcode)
-        for t in "$d/.thumbs/$b"-*.png; do
-            [ -f "$t" ] && remove "$t"
+        # only <name>-<W>x<H>.png: not the thumbnails of <name>-v2.gcode
+        for t in "$d/.thumbs/$b"-[0-9]*x[0-9]*.png; do
+            [ -f "$t" ] || continue
+            wh=${t#"$d/.thumbs/$b-"}
+            wh=${wh%.png}
+            case $wh in
+                *[!0-9x]*|*x*x*) continue ;;
+            esac
+            remove "$t"
         done
         space_low || break
     done < "$TMPF"

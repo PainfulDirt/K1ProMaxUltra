@@ -4,13 +4,18 @@
     python3 -I -m unittest discover -s tests -t . -p 'test_ops_security.py'
 """
 import os
+import subprocess
 import tempfile
 import unittest
 
-from tests.ops_fixture import FakeMoonraker, FakeRoot, file_mode, run_sh
+from tests.ops_fixture import (SHELL, FakeMoonraker, FakeRoot, file_mode,
+                               run_sh)
 
 KEY_A = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaaaaaaaaaaaaaaaaaa a@pc"
 KEY_B = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYbbbbbbbbbb b@pi"
+KEY_RSA = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCrrrrrrrrrrrrr r@pc"
+KEY_SK = ("sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzd"
+          "HAyNTZAb3BlbnNzaC5jb20ssssss s@pc")
 AUTH = "/root/.ssh/authorized_keys"
 SRC = "/usr/data/k1max/authorized_keys"
 MARKER = "/usr/data/printer_data/config/k1max_ssh_keys_only"
@@ -94,12 +99,12 @@ class TestKeysOnly(SecTest):
         res = self.ssh()
         self.assertEqual(res.returncode, 0)
         self.assertFalse(self.fr.exists(DEFAULTS))
-        self.assertIn("refusing keys-only: no authorized key", self.log())
+        self.assertIn("refusing keys-only: no key in", self.log())
         self.assertEqual(self.restarts(), [])
 
     def test_keys_only_needs_init_support(self):
         self.fr.write(MARKER, "")
-        self.fr.write(AUTH, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.fr.write("/etc/init.d/S50dropbear", "#!/bin/sh\nexit 0\n",
                       mode=0o755)
         self.ssh()
@@ -109,7 +114,7 @@ class TestKeysOnly(SecTest):
 
     def test_keys_only_applied_once(self):
         self.fr.write(MARKER, "")
-        self.fr.write(SRC, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.ssh()
         self.assertEqual(self.fr.read(DEFAULTS),
                          HEADER + '\nDROPBEAR_ARGS="-s"\n')
@@ -119,13 +124,109 @@ class TestKeysOnly(SecTest):
 
     def test_marker_removed_undoes(self):
         self.fr.write(MARKER, "")
-        self.fr.write(AUTH, KEY_A + "\n")
+        self.fr.write(SRC, KEY_B + "\n")
         self.ssh()
         os.remove(self.fr.path(MARKER))
         self.ssh()
         self.assertFalse(self.fr.exists(DEFAULTS))
         self.assertEqual(self.restarts(), ["restart", "restart"])
-        self.assertEqual(self.fr.read(AUTH), KEY_A + "\n")   # keys stay
+        self.assertEqual(self.fr.read(AUTH), KEY_B + "\n")   # keys stay
+
+    # review finding 2: only key types the running dropbear accepts count,
+    # and only from the managed list $K1DIR/authorized_keys
+    def assert_refused(self, why):
+        self.assertFalse(self.fr.exists(DEFAULTS))
+        self.assertEqual(self.restarts(), [])
+        self.assertIn("refusing keys-only: " + why, self.log())
+        self.assertIn("password login stays on", self.log())
+
+    def test_keys_only_refuses_ed25519_on_old_dropbear(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n" + KEY_SK + "\n")
+        self.fr.stub("dropbear", 'echo "Dropbear server v2019.78 '
+                     'https://matt.ucc.asn.au/dropbear/dropbear.html"\n'
+                     'echo "-r keyfile  Specify hostkeys (repeatable)"\n'
+                     'echo "  - dss /etc/dropbear/dropbear_dss_host_key"\n'
+                     'echo "  - rsa /etc/dropbear/dropbear_rsa_host_key"\n'
+                     'echo "  - ecdsa /etc/dropbear/dropbear_ecdsa_host_key"'
+                     ' >&2\nexit 0')
+        self.ssh()
+        self.assert_refused("no key in " )
+        self.assertIn("ecdsa-sha2-*", self.log())
+
+    def test_keys_only_refuses_ed25519_without_dropbear(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n")
+        self.ssh()
+        self.assert_refused("no key in ")
+
+    def test_keys_only_ed25519_when_dropbear_supports_it(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_A + "\n")
+        self.fr.stub("dropbear", 'echo "  - ed25519 /etc/dropbear/'
+                     'dropbear_ed25519_host_key" >&2\nexit 0')
+        self.ssh()
+        self.assertTrue(self.fr.exists(DEFAULTS))
+        self.assertEqual(self.restarts(), ["restart"])
+        self.assertEqual(self.fr.calls("dropbear"), ["-h"])
+
+    def test_keys_only_rsa_accepted(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, "# my key\n" + KEY_RSA + "\n")
+        self.ssh()
+        self.assertTrue(self.fr.exists(DEFAULTS))
+
+    def test_keys_only_ignores_keys_outside_managed_list(self):
+        # a stale or foreign ecdsa key in root's file does not count
+        self.fr.write(MARKER, "")
+        self.fr.write(AUTH, KEY_B + "\n")
+        self.fr.write(SRC, "# no keys yet\n")
+        self.ssh()
+        self.assert_refused("no key in ")
+
+    # review finding 3: the restart survives the SSH session it runs from
+    def run_detached(self, args):
+        # own process group, so `kill -HUP 0` in a stub reaches only it
+        return subprocess.run([SHELL, self.fr.custom("k1max-boot.sh")] + args,
+                              env=self.fr.env(), cwd=self.fr.tmp,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=30,
+                              start_new_session=True)
+
+    def test_restart_survives_session_hangup(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        done = self.fr.path("/fake/restart_done")
+        # like S50dropbear's killall ending the SSH session: the caller's
+        # process group gets SIGHUP in the middle of the restart
+        self.fr.stub("S50dropbear", path="/etc/init.d/S50dropbear",
+                     body='# dropbear $DROPBEAR_ARGS\n'
+                     'case "$1" in restart) kill -HUP 0; sleep 1; '
+                     'echo ok > "%s" ;; esac\nexit 0' % done)
+        self.fr.write("/fake/netstat",
+                      "tcp 0 0 0.0.0.0:22 0.0.0.0:* LISTEN\n")
+        self.run_detached(["ssh"])
+        for _ in range(50):
+            if os.path.exists(done):
+                break
+            subprocess.run(["sleep", "0.1"])
+        self.assertTrue(os.path.exists(done), "restart was killed")
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart"])
+
+    def test_restart_retries_start_when_not_listening(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        self.ssh()
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart", "start"])
+
+    def test_restart_no_retry_when_listening(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        self.fr.write("/fake/netstat",
+                      "Proto Recv-Q Send-Q Local Address Foreign Address State\n"
+                      "tcp 0 0 :::22 :::* LISTEN\n")
+        self.ssh()
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart"])
 
     def test_unmanaged_defaults_untouched(self):
         self.fr.write(DEFAULTS, 'DROPBEAR_ARGS="-p 2222"\n')
@@ -182,6 +283,18 @@ class TestSecurityCheck(SecTest):
         self.assertIn("INFO root password not checked (never read)",
                       res.stdout)
         self.assertNotIn("*.local", res.stdout)
+
+    def test_check_lists_ipv6_wildcard_listeners(self):
+        # review finding 11: :::port also accepts IPv4 (dual stack)
+        self.fr.write("/fake/netstat",
+                      "Proto Recv-Q Send-Q Local Address  Foreign Address State\n"
+                      "tcp 0 0 0.0.0.0:7125 0.0.0.0:* LISTEN\n"
+                      "tcp 0 0 :::4408 :::* LISTEN\n"
+                      "tcp 0 0 ::1:7200 :::* LISTEN\n")
+        res = self.check()
+        self.assertIn("INFO listening on 0.0.0.0:7125", res.stdout)
+        self.assertIn("INFO listening on :::4408", res.stdout)
+        self.assertNotIn("7200", res.stdout)
 
     def test_check_warns_wide_trust(self):
         self.trusted("127.0.0.1", "10.0.0.0/8", "192.168.50.1")

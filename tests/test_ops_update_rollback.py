@@ -108,6 +108,30 @@ class TestSnapshot(RollbackTest):
         self.assertEqual(self.fr.calls("installer"), [])
         self.assertEqual(self.snapshots(), [])
 
+    # review finding 5: a snapshot that cannot serve a rollback
+    def test_snapshot_refused_clock_not_set(self):
+        res = self.u.run(["pellcorp"], K1MAX_NOW=0)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Update refused: the clock is not set", self.u.said())
+        self.assertEqual(self.fr.calls("installer"), [])
+        self.assertEqual(self.snapshots(), [])
+
+    def test_snapshot_refused_when_pruned_at_once(self):
+        for n in ("29990101-000000", "29990101-000001"):
+            os.makedirs(self.fr.path(BACKUPS + "/k1max-update-" + n))
+        res = self.u.run(["pellcorp"])
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Update refused: the snapshot failed", self.u.said())
+        self.assertEqual(self.fr.calls("installer"), [])
+
+    def test_rollback_refuses_snapshot_without_heads(self):
+        d = BACKUPS + "/k1max-update-20261201-000000"
+        self.fr.write(d + "/info", "what=manual\n")
+        res = self.u.run(["--rollback", self.fr.path(d)])
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self.fr.calls("S55"), [])
+        self.assertIn("no Pellcorp or Kalico head", self.u.said())
+
     def test_keeps_two_snapshots(self):
         for _ in range(3):
             res = self.u.run(["pellcorp"])
@@ -194,6 +218,49 @@ class TestAutomaticRollback(RollbackTest):
         self.assertIn("rolled back to %s" % old[:7], self.u.said())
 
 
+class TestRollbackDuringPrint(RollbackTest):
+    """Review finding 4: no rollback path stops Klipper while a print may be
+    running; the rollback is left for a manual --rollback."""
+
+    def assert_pending(self, res, state, why):
+        self.assertEqual(res.returncode, 1, self.out())
+        self.assertEqual(self.fr.calls("S55"), [])
+        said = self.u.said()
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.assertIn("Update of pellcorp FAILED (%s): printer %s, Klipper "
+                      "left running and NOT rolled back" % (why, state), said)
+        self.assertIn("update.sh --rollback %s" % snap, said)
+        self.assertFalse(self.fr.exists("/tmp/k1max-ops.lock"))
+
+    def test_failed_installer_while_printing(self):
+        self.extra(PELLCORP_EXTRA)
+        res = self.u.run(["pellcorp"], FAKE_RC=2, FAKE_PRINT_STATE="printing")
+        self.assert_pending(res, "printing", "installer exit code 2")
+        # nothing was rolled back: the installer's change is still there
+        self.assertEqual(self.fr.read(CFG), "[broken]\n")
+
+    def test_failed_check_while_paused(self):
+        res = self.u.run(["pellcorp"], FAKE_CHECK_RC=1,
+                         FAKE_PRINT_STATE="paused")
+        self.assert_pending(res, "paused", "pre-restart check failed")
+
+    def test_failed_installer_state_unknown(self):
+        # Moonraker gives no print state but Klipper is ready: it may print
+        res = self.u.run(["pellcorp"], FAKE_RC=2, FAKE_PRINT_STATE="down")
+        self.assert_pending(res, "unknown", "installer exit code 2")
+
+    def test_rollback_when_klipper_down_after_restart(self):
+        # print state unreadable because our restart left Klipper in error:
+        # it cannot print, so the rollback goes ahead
+        old = self.head("pellcorp")
+        self.fr.write("/fake/klippy_state_after_1", "error | x")
+        self.fr.write("/fake/klippy_state_after_2", "ready")
+        res = self.u.run(["pellcorp"], FAKE_PRINT_STATE="down")
+        self.assertEqual(res.returncode, 1, self.out())
+        self.assertEqual(self.fr.calls("S55"), ["restart", "stop", "start"])
+        self.assertEqual(self.head("pellcorp"), old)
+
+
 class TestManualRollback(RollbackTest):
     def test_manual_rollback(self):
         pc_old, kl_old = self.head("pellcorp"), self.head("klipper")
@@ -209,6 +276,32 @@ class TestManualRollback(RollbackTest):
         self.assertEqual(self.head("klipper"), kl_old)
         self.assertEqual(self.fr.read(CHELPER), "old-so")
         self.assertEqual(len(self.fr.calls("installer")), 1)
+
+    def test_manual_rollback_saves_current_config(self):
+        # review finding 6: the config folder of before the manual rollback
+        # is kept in the snapshot, so its calibrations can be recovered
+        self.assertEqual(self.u.run(["--snapshot-only"]).returncode, 0)
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.extra(PELLCORP_EXTRA)
+        self.assertEqual(self.u.run(["pellcorp"]).returncode, 0, self.out())
+        res = self.u.run(["--rollback", snap])
+        self.assertEqual(res.returncode, 0, self.out())
+        self.assertEqual(self.fr.read(CFG), "[printer]\n")
+        saved = [n for n in os.listdir(snap)
+                 if n.startswith("config-before-rollback-")]
+        self.assertEqual(len(saved), 1, os.listdir(snap))
+        with tarfile.open(os.path.join(snap, saved[0])) as t:
+            data = t.extractfile("./printer.cfg").read()
+        self.assertEqual(data, b"[broken]\n")
+        self.assertEqual(file_mode(os.path.join(snap, saved[0])) & 0o077, 0)
+        self.assertIn(saved[0], self.u.said())
+
+    def test_automatic_rollback_saves_no_config(self):
+        self.extra(PELLCORP_EXTRA)
+        self.u.run(["pellcorp"], FAKE_RC=2)
+        snap = self.fr.path(BACKUPS + "/" + self.snapshots()[0])
+        self.assertFalse([n for n in os.listdir(snap)
+                          if n.startswith("config-before-rollback-")])
 
     def test_manual_rollback_bad_dir(self):
         res = self.u.run(["--rollback", self.fr.path("/nowhere")])

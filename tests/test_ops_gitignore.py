@@ -16,7 +16,8 @@ ALLOWED = """README.md tuning.cfg printer.cfg.save_config grumpyscreen.ini
 moonraker.conf custom/lidar.py custom/lidar-camera-off.jpg
 helper/lidar_service.py orcaslicer/machine/a.json tests/t.py ci/check.sh
 pi/moonraker/notifier.conf docs/a.md .github/workflows/ci.yml
-custom/id_ecdsa.pub .gitignore printer.cfg variables.cfg""".split()
+custom/id_ecdsa.pub .gitignore printer.cfg variables.cfg
+custom/k1max_pi_ecdsa.pub""".split()
 
 PRIVATE = """moonraker.secrets custom/moonraker.secrets UPDATES.md
 filament_store_export.json printer-20261221_101010.cfg CLAUDE.md local/x
@@ -24,7 +25,8 @@ k1-lidar/x .env pi/.env pi/ntfy.token helper/id_ed25519
 custom/__pycache__/a.pyc k1max_ssh_keys_only k1max/notifier.conf
 phase_correction/profile.json images/a.png .superpowers/sdd/x.md
 .worktrees/w4-ops/README.md custom/server.pem custom/x.key
-helper/.env.local""".split()
+helper/.env.local custom/k1max_github_ecdsa pi/k1max_pi_ecdsa
+helper/host_rsa custom/k1_ed25519 custom/old_dss""".split()
 
 
 def ignored(repo, path):
