@@ -1,10 +1,37 @@
-moonraker.secrets
+# Allowlist (O4): everything at the top level is private unless listed below
+/*
 
-# working folders on the PC (see CLAUDE.md there), never pushed
-k1-lidar/
-local/
-CLAUDE.md
+# root files that are pushed
+!/.gitignore
+!/README.md
+!/*.cfg
+!/printer.cfg.save_config
+!/grumpyscreen.ini
+!/moonraker.conf
 
-# compiled Python (Kalico writes .pyc next to the plugins)
+# directories that are pushed
+!/custom/
+!/helper/
+!/orcaslicer/
+!/tests/
+!/ci/
+!/pi/
+!/docs/
+!/.github/
+
+# never pushed, anywhere: SAVE_CONFIG backups, secrets, keys (public keys are fine), compiled Python
+/printer-[0-9]*.cfg
+*.secrets
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ecdsa*
+id_ed25519*
+!*.pub
+.env
+.env.*
+*.token
+wpa_supplicant*
 *.pyc
 __pycache__/
