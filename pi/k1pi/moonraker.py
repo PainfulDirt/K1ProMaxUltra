@@ -5,6 +5,7 @@ message holds only the path and the HTTP status (or the exception class),
 never the URL's host part, the query or the API key.
 """
 import json
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,3 +93,34 @@ class Moonraker:
         else:
             data = self._request("POST", path)
         return self._result(path, data)
+
+    def upload(self, filename: str, data: bytes, root: str = "config",
+               path: str = ""):
+        """POST /server/files/upload (multipart/form-data): `data` as
+        <root>/<path>/<filename>. Returns the reply's result (older
+        Moonrakers reply without the "result" wrapper)."""
+        boundary = "k1pi-" + uuid.uuid4().hex
+        while boundary.encode() in data:
+            boundary = "k1pi-" + uuid.uuid4().hex
+        parts = []
+        for name, value in (("root", root), ("path", path)):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; '
+                         f'name="{name}"\r\n\r\n{value}\r\n'.encode())
+        # the file goes last: Moonraker reads the form fields before it
+        safe = filename.replace('"', "_").replace("\r", "_").replace("\n", "_")
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; '
+                     f'name="file"; filename="{safe}"\r\n'
+                     f'Content-Type: application/octet-stream\r\n\r\n'.encode()
+                     + data + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        api = "/server/files/upload"
+        reply = self._request("POST", api, body=b"".join(parts),
+                              content_type="multipart/form-data; boundary="
+                              + boundary)
+        try:
+            doc = json.loads(reply)
+        except ValueError:
+            raise MoonrakerError(f"{api}: reply is not JSON") from None
+        if isinstance(doc, dict) and "result" in doc:
+            return doc["result"]
+        return doc

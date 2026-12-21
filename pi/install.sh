@@ -29,6 +29,8 @@
 #           a 64-bit OS): a venv with onnxruntime and the model. The model
 #           URL comes from the command's environment, never from the env
 #           file: sudo K1PI_DETECT_MODEL_URL=<url> sh pi/install.sh detector
+#   trend   publishes the LiDAR trend page (/var/lib/k1-lidar/trend.html)
+#           to Fluidd after each change (k1-trend-publish.path; needs common)
 #
 # The env file holds secrets: this script never prints or reads it.
 
@@ -47,7 +49,7 @@ COMPONENTS=""
 
 usage() {
     echo "usage: sh pi/install.sh [--stage] [--route] <component>..." >&2
-    echo "components: common plug watch timelapse tailscale spoolman detector" >&2
+    echo "components: common plug watch timelapse tailscale spoolman detector trend" >&2
     exit 2
 }
 
@@ -70,7 +72,7 @@ sys() {
 
 known_component() {
     case "$1" in
-        common|plug|watch|timelapse|tailscale|spoolman|detector) return 0 ;;
+        common|plug|watch|timelapse|tailscale|spoolman|detector|trend) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -292,6 +294,24 @@ install_detector() {
     log "after the gate: sudo systemctl enable --now k1-detector"
 }
 
+TREND_FILE=/var/lib/k1-lidar/trend.html
+
+install_trend() {
+    need_common trend
+    install -d -m 0755 "$D/etc/systemd/system"
+    for f in k1-trend-publish.path k1-trend-publish.service; do
+        install -m 0644 "$HERE/systemd/$f" "$D/etc/systemd/system/"
+        log "installed /etc/systemd/system/$f"
+    done
+    sys systemctl daemon-reload
+    sys systemctl enable --now k1-trend-publish.path
+    if [ -f "$TREND_FILE" ]; then
+        # publish the current page once; a failure is only reported
+        sys systemctl start k1-trend-publish.service ||
+            log "first upload failed: journalctl -u k1-trend-publish"
+    fi
+}
+
 for c in $COMPONENTS; do
     case "$c" in
         common) install_common ;;
@@ -301,6 +321,7 @@ for c in $COMPONENTS; do
         tailscale) install_tailscale ;;
         spoolman) install_spoolman ;;
         detector) install_detector ;;
+        trend) install_trend ;;
     esac
 done
 log "done:$COMPONENTS"

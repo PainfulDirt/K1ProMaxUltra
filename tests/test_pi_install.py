@@ -173,6 +173,15 @@ class TestInstallStage(unittest.TestCase):
                 self.assertTrue(line.strip().startswith(("log ", "echo ")), line)
         self.assertNotIn("install_unit", body)
 
+    def test_stage_trend(self):
+        r = run_install(self.tmp, "--stage", "common", "trend")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for name in ("k1-trend-publish.path", "k1-trend-publish.service"):
+            self.assertTrue(os.path.isfile(os.path.join(
+                self.tmp, "etc/systemd/system", name)), name)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "opt/k1-pi/k1pi/trend_publish.py")))
+
     def test_plug_needs_common(self):
         r = run_install(self.tmp, "--stage", "plug")
         self.assertNotEqual(r.returncode, 0)
