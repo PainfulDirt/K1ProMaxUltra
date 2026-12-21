@@ -324,6 +324,27 @@ class JumpTest(unittest.TestCase):
         self.assertEqual(env.tilt["flag"]["lead"], 3)
         self.assertEqual(env.tilt["flag"]["teeth"], 2)
 
+    def test_open_flag_settled_by_same_class_only(self):
+        # M4 finding 6: a print on another plate neither confirms nor
+        # withdraws the open warning
+        env = Env(options=RECT_OPTS)
+        env.record()
+        env.record()
+        env.record(self.jumped())
+        flag_time = env.tilt["flag"]["time"]
+        env.sv.allVariables["lidar_plate"] = "smooth_pei"
+        env.record(self.jumped())
+        self.assertEqual(env.tilt["flag"]["confirmed"], 0)
+        self.assertIsNone(env.tilt["base"])
+        env.record(plane_mesh(A0, B0))
+        self.assertIsNotNone(env.tilt["flag"])
+        self.assertEqual(env.tilt["flag"]["confirmed"], 0)
+        env.sv.allVariables["lidar_plate"] = "textured_pei"
+        out = env.record(plane_mesh(A0, B0))
+        self.assertIsNone(env.tilt["flag"])
+        self.assertTrue(any(flag_time in r and "withdrawn" in r
+                            for r in out), out)
+
     def test_other_plate_no_jump(self):
         env = Env(options=RECT_OPTS)
         env.record()

@@ -1029,6 +1029,12 @@ class BedScrews:
         cur = dict(zip(("a", "b", "err"), entry_fit(entry)))
         flag = tilt.get("flag")
         if flag and not flag.get("confirmed"):
+            # settled only by an entry of the flagged entry's class (source
+            # kind, plate, twist table, bed): another class says nothing
+            # about it, the warning stays open
+            flagged = [e for e in tilt["hist"] if e[E_TIME] == flag["time"]]
+            if flagged and entry_class(flagged[-1]) != entry_class(entry):
+                return [], None
             p = flag["prev"]
             prev = {"a": p["a"] / 1e6, "b": p["b"] / 1e6,
                     "err": max(p["err"], 1) / 1000.0}
