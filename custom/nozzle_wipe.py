@@ -27,11 +27,24 @@
 # As NOZZLE_SCRUB (Kalico's load cell nozzle_scrubber_gcode, run on bad taps)
 # it skips the touches and presses relative to the strip height measured by
 # the last full wipe: a touch inside a running probe would nest probe sessions.
+# That height must be at most STRIP_MAX_AGE old and within max_surface of Z0,
+# otherwise NOZZLE_SCRUB moves nothing and says so. If the scrub fails it
+# turns the fan off, lifts, and goes back to where it started (refused when
+# the way back crosses a [keep_out] zone) with the heater target it found.
+#
+# The strip heights are toolhead Z; every press relative to the strip is sent
+# in G-code Z, so the G-code Z offset (homing_origin) is taken off it.
+# Heater target 0 turns the heater off without waiting; cooling waits never
+# go below 40C.
 #
 # Lives in pellcorp-overrides/custom and is symlinked into klippy/plugins.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
 import random
+
+# NOZZLE_SCRUB uses the strip height of a full wipe for this long (s)
+STRIP_MAX_AGE = 1800.0
 
 
 def _load_cell_probe(printer):
@@ -108,7 +121,8 @@ class NozzleWipe:
                 " x_max"
             )
         self.active = False
-        # strip height of the last full wipe (z at the strip start, slope/mm)
+        # strip height of the last full wipe, toolhead coordinates:
+        # (x at the strip start, z there, slope/mm, reactor time measured)
         self.strip = None
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
@@ -130,15 +144,21 @@ class NozzleWipe:
         self.gcode.run_script_from_command(script)
 
     def _temp(self, temp):
+        # target 0: heater off, nothing to wait for (a wait for MAXIMUM=5
+        # never ends)
+        if temp <= 0.0:
+            self._run("M104 S0")
+            return
         # M109 only waits while heating up (MPC), cooling needs its own wait
         heater = self.printer.lookup_object("extruder").get_heater()
         now = self.printer.get_reactor().monotonic()
         # within 5C like stock: the heater holding the target makes the
-        # last degrees slow
+        # last degrees slow; never wait for less than 40C (room temperature
+        # in a warm chamber may never get there)
         if heater.get_temp(now)[0] > temp + 5.0:
             self._run(
                 "M104 S%.0f\nTEMPERATURE_WAIT SENSOR=extruder MAXIMUM=%.0f"
-                % (temp, temp + 5.0)
+                % (temp, max(temp + 5.0, 40.0))
             )
         else:
             self._run("M109 S%.0f" % (temp,))
@@ -244,22 +264,77 @@ class NozzleWipe:
         " (for the load cell's nozzle_scrubber_gcode)"
     )
 
+    def _fresh_strip(self):
+        """The strip height of the last full wipe, if NOZZLE_SCRUB may use it:
+        at most STRIP_MAX_AGE old and within max_surface of Z0 over the whole
+        range a scrub can use (x_min to x_max - peel_len; the strip is a
+        line, so its ends bound every wipe on it)."""
+        if self.strip is None:
+            return None
+        sx, sz, k, t = self.strip
+        now = self.printer.get_reactor().monotonic()
+        if now - t > STRIP_MAX_AGE:
+            return None
+        for x in (self.x_min, self.x_max - self.peel_len):
+            if abs(sz + k * (x - sx)) > self.max_surface:
+                return None
+        return self.strip
+
     def cmd_NOZZLE_SCRUB(self, gcmd):
         if self.active:
             # a bad tap during the wipe's own touches: just retry the tap
             return
+        if self._fresh_strip() is None:
+            gcmd.respond_info(
+                "Nozzle scrub skipped: no fresh strip height (run NOZZLE_WIPE)")
+            return
         toolhead = self.printer.lookup_object("toolhead")
         pos = toolhead.get_position()
         temp = self.printer.lookup_object("extruder").get_heater().target_temp
-        self._wipe(gcmd, touch=False)
-        self._temp(temp)
+        try:
+            self._wipe(gcmd, touch=False)
+        except self.printer.command_error as e:
+            # the probe retries the tap: recover and let it
+            gcmd.respond_info("Nozzle scrub failed: %s" % (e,))
+            self._scrub_return(gcmd, toolhead, pos, temp, failed=True)
+            return
+        except Exception as e:
+            logging.exception("NOZZLE_SCRUB")
+            gcmd.respond_info("Nozzle scrub failed: %s" % (e,))
+            self._scrub_return(gcmd, toolhead, pos, temp, failed=True)
+            raise gcmd.error("Nozzle scrub: internal error: %s" % (e,))
+        self._scrub_return(gcmd, toolhead, pos, temp, failed=False)
+
+    def _scrub_return(self, gcmd, toolhead, pos, temp, failed):
         # back to the exact toolhead position the probe left (manual moves:
-        # G-code moves would add the bed mesh a second time)
-        z = toolhead.get_position()[2]
-        toolhead.manual_move([None, None, max(z, pos[2], 5.0)], 15.0)
-        toolhead.manual_move([pos[0], pos[1], None], 100.0)
-        toolhead.manual_move([None, None, pos[2]], 15.0)
-        self.printer.lookup_object("gcode_move").reset_last_position()
+        # G-code moves would add the bed mesh a second time), with the
+        # heater target it had. After a failure the fan goes off first and
+        # the heater target comes back last.
+        if failed:
+            self._run("M106 S0")
+        else:
+            self._temp(temp)
+        try:
+            z = toolhead.get_position()[2]
+            toolhead.manual_move([None, None, max(z, pos[2], 5.0)], 15.0)
+            cur = toolhead.get_position()
+            keep_out = self.printer.lookup_object("keep_out", None)
+            if keep_out is not None:
+                try:
+                    keep_out.check_segment(cur[:2], pos[:2])
+                except self.printer.command_error as e:
+                    if failed:
+                        # no wait here: the nozzle stays up where it is
+                        self._run("M104 S%.0f" % (max(temp, 0.0),))
+                    raise gcmd.error(
+                        "Nozzle scrub: can't go back to X%.1f Y%.1f: %s"
+                        % (pos[0], pos[1], e))
+            toolhead.manual_move([pos[0], pos[1], None], 100.0)
+            toolhead.manual_move([None, None, pos[2]], 15.0)
+        finally:
+            self.printer.lookup_object("gcode_move").reset_last_position()
+        if failed:
+            self._temp(temp)
 
     def _wipe(self, gcmd, touch):
         sensor = gcmd.get("SENSOR", self.strip_sensor).lower()
@@ -279,6 +354,11 @@ class NozzleWipe:
         y_room = self.y_max - self.y_min - self.scrub_passes * self.y_step
         y0 = self.y_min + random.uniform(0.0, max(y_room, 0.0))
         ys = 1.0
+        # the strip heights are toolhead Z, the moves below G-code Z: take
+        # the G-code Z offset off every Z relative to the strip
+        now = self.printer.get_reactor().monotonic()
+        z_off = self.printer.lookup_object("gcode_move").get_status(
+            now)["homing_origin"][2]
         self.active = True
         self._run("SAVE_GCODE_STATE NAME=_nozzle_wipe\nG90\nM83\nM106 S0")
         try:
@@ -288,12 +368,15 @@ class NozzleWipe:
                 self._temp(self.touch_temp)
                 z0 = self._touch(x0, y0, sensor)
                 z1 = self._touch(x1, y0, sensor)
-                self.strip = (x0, z0, (z1 - z0) / self.wipe_len)
-            elif self.strip is not None:
-                sx, sz, k = self.strip
-                z0, z1 = sz + k * (x0 - sx), sz + k * (x1 - sx)
+                self.strip = (x0, z0, (z1 - z0) / self.wipe_len,
+                              self.printer.get_reactor().monotonic())
             else:
-                z0 = z1 = 0.0
+                strip = self._fresh_strip()
+                if strip is None:
+                    raise self.printer.command_error(
+                        "no fresh strip height (run NOZZLE_WIPE)")
+                sx, sz, k = strip[:3]
+                z0, z1 = sz + k * (x0 - sx), sz + k * (x1 - sx)
             gcmd.respond_info(
                 "Nozzle wipe at X%.1f-%.1f Y%.1f, strip Z%+.3f/%+.3f (%s), %.0fC"
                 % (x0, x1, y0, z0, z1, sensor if touch else "last wipe", temp)
@@ -301,17 +384,17 @@ class NozzleWipe:
             # hover over the start while heating: the ooze anchors on the PEI
             self._run(
                 "G0 Z5 F900\nG0 X%.3f Y%.3f F6000\nG1 Z%.3f F300"
-                % (x0, y0, z0 + self.down)
+                % (x0, y0, z0 + self.down - z_off)
             )
             self._temp(temp)
             # hot drag down into the PEI, then scrub on fresh lines
             f = self.speed * 60.0
-            self._run("G1 X%.3f Z%.3f F%.0f" % (x1, z1 - self.down, f))
+            self._run("G1 X%.3f Z%.3f F%.0f" % (x1, z1 - self.down - z_off, f))
             x, y = x1, y0
             for i in range(self.scrub_passes):
                 y += ys * self.y_step
                 x = x0 if x == x1 else x1
-                z = (z0 if x == x0 else z1) - self.down
+                z = (z0 if x == x0 else z1) - self.down - z_off
                 self._run(
                     "G1 Y%.3f F600\nG1 X%.3f Z%.3f F%.0f"
                     % (y, x, z, self.scrub_speed * 60.0)
@@ -319,15 +402,17 @@ class NozzleWipe:
             # to the end of the drag: the peel runs from there towards +X,
             # into the room left for it on the strip
             if x != x1:
-                self._run("G1 Z%.3f F300\nG1 X%.3f F%.0f" % (z1 + 0.3, x1, f * 5))
+                self._run("G1 Z%.3f F300\nG1 X%.3f F%.0f"
+                          % (z1 + 0.3 - z_off, x1, f * 5))
             if self.blob:
                 # fresh plastic, pressed back down so it bonds to the plate
                 # and wraps around the tip
                 self._run(
                     "G1 Z%.3f F300\nG1 E%.2f F60"
-                    % (z1 + self.blob_z, self.blob)
+                    % (z1 + self.blob_z - z_off, self.blob)
                 )
-            zc = z1 - self.down
+            # G-code Z of the press
+            zc = z1 - self.down - z_off
             self._run("G1 Z%.3f F120" % (zc,))
             # while still hot: the melt inside lets go of what sets outside
             if self.retract:
@@ -340,7 +425,7 @@ class NozzleWipe:
             self._run(
                 "G1 X%.3f Z%.3f F%.0f\nG1 X%.3f Z%.3f F%.0f"
                 % (x1 + self.break_len, zc + 0.3, self.break_speed * 60.0,
-                   x1 + self.peel_len, z1 + self.peel_rise,
+                   x1 + self.peel_len, z1 + self.peel_rise - z_off,
                    self.peel_speed * 60.0)
             )
             if self.flick:
@@ -350,7 +435,7 @@ class NozzleWipe:
                 self._run(
                     "G0 X%.3f Y%.3f F6000\nG1 Z%.3f F600\nG1 X%.3f F12000\n"
                     "G0 Z5 F900"
-                    % (x1, fy, z1 + self.flick_z, x0)
+                    % (x1, fy, z1 + self.flick_z - z_off, x0)
                 )
             self._run("G0 Z5 F900\nM106 S0")
             self._temp(after)

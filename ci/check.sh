@@ -40,7 +40,7 @@ echo "py_compile: $n files"
 
 # --- 2. shell scripts ------------------------------------------------------
 {
-    find . -path ./.git -prune -o -name '*.sh' -type f -print | sort
+    find . \( -path ./.git -o -path ./.worktrees -o -path ./.superpowers \) -prune -o -name '*.sh' -type f -print | sort
     [ -f custom/S54k1max ] && echo ./custom/S54k1max
 } | sed 's|^\./||' > "$TMP/sh"
 n=0
