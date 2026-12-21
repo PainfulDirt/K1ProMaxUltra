@@ -133,6 +133,13 @@ import socket
 import sys
 import time
 
+try:
+    from . import lidar_checks
+except ImportError:
+    # imported as the top-level module "lidar" (the helper service)
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import lidar_checks
+
 ETX = b"\x03"
 NAN = float("nan")
 
@@ -2261,6 +2268,8 @@ class Lidar:
         self.gcode_dir = config.get(
             "gcode_dir", "/usr/data/printer_data/gcodes")
         self.sock = None
+        # (driver, level) of saved lidar_timing values logged as ignored
+        self._timing_ignored = set()
         # optional helper computer running lidar_service.py ("host:port"):
         # the LiDAR captures and the analysis happen there, the K1 only
         # moves the toolhead and forwards bytes (lidar-bridge.py).
@@ -2424,7 +2433,9 @@ class Lidar:
                 pass
             now = self.reactor.monotonic()
             if now > end:
-                raise OSError("timeout")
+                # socket.timeout (an OSError): _call_raw never resends after
+                # a timeout, the driver may still be working on it (L11)
+                raise socket.timeout("timeout")
             # wait without blocking the reactor
             self.reactor.pause(now + 0.002)
         raw, self.drv_buf = buf.split(ETX, 1)
@@ -2456,11 +2467,17 @@ class Lidar:
             "LiDAR: no answer from the driver (%s, %s). Is it running?"
             " (custom/lidar-start.sh)" % (self._driver(), err))
 
+    # controls that act on the hardware: never sent twice (L11)
+    NO_RESEND = ("self_test", "ir_photo")
+
     def _call_raw(self, msg, timeout=10.0):
-        """Reply bytes (without ETX) and the reactor time they arrived."""
+        """Reply bytes (without ETX) and the reactor time they arrived.
+        A broken connection is retried once on a new one, except for the
+        NO_RESEND controls; a timeout never is (the driver may still be
+        working on the request: a resend would run it twice)."""
         err = None
         want = msg.get("control")
-        for attempt in range(2):
+        for attempt in range(1 if want in self.NO_RESEND else 2):
             try:
                 self._send(msg)
                 end = self.reactor.monotonic() + timeout
@@ -2470,6 +2487,8 @@ class Lidar:
                     if c is None or c == want:
                         return raw, t
                     # a reply left over from an aborted request: skip it
+            except socket.timeout as e:
+                raise self._driver_error(e)
             except OSError as e:
                 err = e
                 self._close()
@@ -2511,8 +2530,15 @@ class Lidar:
         saved = getattr(sv, "allVariables", None) or {}
         t = (saved.get("lidar_timing") or {}).get(self._driver(), {})
         t = t.get(str(level))
-        if t and len(t) >= 4:
+        if t and lidar_checks.valid_timing(t):
             return float(t[0]), float(t[2]), float(t[3]), "LIDAR_TIMING"
+        if t:
+            # a zero or reversed window would break every scan (L8)
+            key = (self._driver(), level)
+            if key not in self._timing_ignored:
+                self._timing_ignored.add(key)
+                logging.warning("lidar_timing for %s level %s ignored: %r",
+                                key[0], level, t)
         return (self.frame_period, self.frame_latency - self.frame_spread,
                 self.frame_latency + self.frame_spread, "config")
 
@@ -2683,6 +2709,21 @@ class Lidar:
             raise self.printer.command_error(
                 "LiDAR service: %s" % (rep.get("error"),))
         return rep
+
+    def _svc_checked(self, req, spec, timeout=30.0):
+        """_svc, and the reply has every key of spec with the right type
+        (lidar_checks.check_reply), else command_error: a partial reply
+        (an older or broken service) never becomes an internal error."""
+        return self._reply_checked(req.get("cmd"),
+                                   self._svc(req, timeout), spec)
+
+    def _reply_checked(self, cmd, res, spec):
+        """res if it matches spec, else command_error naming cmd."""
+        try:
+            return lidar_checks.check_reply(res, spec)
+        except lidar_checks.BadReply as e:
+            raise self.printer.command_error(
+                "LiDAR service: bad reply to %s: %s" % (cmd, e))
 
     # ------------------------------------------------------------- scanning
     desc_LIDAR_STREAM_MODE = (
@@ -3056,10 +3097,7 @@ class Lidar:
                     self._recv(5.0)
                 except OSError:
                     self._close()
-            try:
-                self._svc({"cmd": "end", "name": name}, timeout=60.0)
-            except self.printer.command_error:
-                pass
+            self._scan_end(name)
             self.gcode.run_script_from_command(
                 "RESTORE_GCODE_STATE NAME=_lidar_scan")
         while len(self.scans) >= 3:
@@ -3068,8 +3106,31 @@ class Lidar:
                             "rows": [], "path": path and pts}
         return len(ys), self.reactor.monotonic() - start, len(ys) - sum(got)
 
+    def _scan_end(self, name):
+        """End the service's scan `name`; the service switches the laser off
+        then. When that request fails (service gone, timeout), switch it off
+        at the driver here (L2). Never raises: called in the scans' finally
+        blocks, where their own error has to go on."""
+        try:
+            self._svc({"cmd": "end", "name": name}, timeout=60.0)
+        except (self.printer.command_error, OSError) as e:
+            logging.info("lidar: scan %s: end failed (%s), laser off at the"
+                         " driver", name, e)
+            try:
+                self._laser(False)
+            except (self.printer.command_error, OSError):
+                logging.exception("lidar: laser off after scan %s failed",
+                                  name)
+
+    def _safe_name(self, name, what="name"):
+        try:
+            return lidar_checks.safe_name(name, what)
+        except lidar_checks.BadName as e:
+            raise self.printer.command_error("LiDAR: %s" % (e,))
+
     def _save(self, name, scan):
         # compact copy for looking at on a PC: distances in um, -1 = empty
+        name = self._safe_name(name)
         try:
             if not os.path.isdir(self.data_dir):
                 os.makedirs(self.data_dir)
@@ -3091,7 +3152,7 @@ class Lidar:
     desc_LIDAR_SCAN = "Scan a strip with the LiDAR (X/Y where the laser looks)"
 
     def cmd_LIDAR_SCAN(self, gcmd):
-        name = gcmd.get("NAME")
+        name = self._safe_name(gcmd.get("NAME"))
         args = (name, gcmd.get_float("X"), gcmd.get_float("Y0"),
                 gcmd.get_float("Y1"), gcmd.get_float("STEP", 0.4, above=0.05),
                 gcmd.get_float("Z", self.scan_z))
@@ -3139,6 +3200,45 @@ class Lidar:
             t -= dt
         return None
 
+    def _timing_frames(self, mcu, feed, end):
+        """Stream frames while feed() queues the moves, until one
+        arrives 0.3s after end[0] (the last move's end, once queued).
+        Returns [(print time, median distance um or None)]."""
+        frames = []
+        frame_msg = self._frame_msg()
+        in_flight = False
+        try:
+            self._send(frame_msg)
+            in_flight = True
+            while True:
+                raw, t = self._recv(5.0)
+                in_flight = False
+                pt = mcu.estimated_print_time(self._frame_time(raw, t))
+                # (not get_last_move_time() here: on an idle toolhead it
+                # keeps moving ahead, and this would never end)
+                last = bool(end) and pt > end[0] + 0.3
+                if not last:
+                    self._send(frame_msg)
+                    in_flight = True
+                # keep only the median: the raw frames of a long run
+                # would pile up megabytes (L9)
+                frames.append((pt, self._median_dist(raw)))
+                if last:
+                    break
+                feed()
+        except OSError as e:
+            in_flight = False
+            raise self._driver_error(e)
+        finally:
+            if in_flight:
+                # (a move error in feed()) don't leave a reply in the
+                # socket for the next request
+                try:
+                    self._recv(5.0)
+                except OSError:
+                    self._close()
+        return frames
+
     def _timing_run(self, toolhead, mcu, trapq, z0, dz, speed, cycles,
                     debug=None):
         rest = [self._median_dist(
@@ -3173,42 +3273,11 @@ class Lidar:
                 if not todo:
                     end.append(toolhead.get_last_move_time())
 
-        frames = []
-        frame_msg = self._frame_msg()
-        in_flight = False
-        try:
-            self._send(frame_msg)
-            in_flight = True
-            while True:
-                raw, t = self._recv(5.0)
-                in_flight = False
-                pt = mcu.estimated_print_time(self._frame_time(raw, t))
-                # (not get_last_move_time() here: on an idle toolhead it
-                # keeps moving ahead, and this would never end)
-                last = bool(end) and pt > end[0] + 0.3
-                if not last:
-                    self._send(frame_msg)
-                    in_flight = True
-                frames.append((pt, raw))
-                if last:
-                    break
-                feed()
-        except OSError as e:
-            in_flight = False
-            raise self._driver_error(e)
-        finally:
-            if in_flight:
-                # (a move error in feed()) don't leave a reply in the
-                # socket for the next request
-                try:
-                    self._recv(5.0)
-                except OSError:
-                    self._close()
+        frames = self._timing_frames(mcu, feed, end)
         toolhead.wait_moves()
         periods = [b[0] - a[0] for a, b in zip(frames, frames[1:])]
         lats = []
-        for pt, raw in frames:
-            dist = self._median_dist(raw)
+        for pt, dist in frames:
             self._yield()
             c = z = None
             if dist is not None:
@@ -3392,10 +3461,11 @@ class Lidar:
                             q[0] - p[0]) + abs(q[1] - p[1]) < 0.001 else
                             " (X%.1f Y%.1f with the skew correction)" % (
                                 q[0], q[1])))
-            if ko is not None and ko._blocked(a, b):
-                raise gcmd.error(
-                    "LiDAR: the nozzle would cross a keep-out zone (X%.1f"
-                    " Y%.1f to X%.1f Y%.1f)" % (a[0], a[1], b[0], b[1]))
+            if ko is not None:
+                try:
+                    ko.check_segment(a[:2], b[:2])
+                except self.printer.command_error as e:
+                    raise gcmd.error("LiDAR: %s" % (e,))
 
     def _saved(self):
         sv = self.printer.lookup_object("save_variables", None)
@@ -3552,18 +3622,32 @@ class Lidar:
         a failed scan), so the print goes on."""
         fallback = gcmd.get_int("FALLBACK", 0)
         if not fallback:
-            self._bed_mesh_cmd(gcmd)
+            try:
+                self._bed_mesh_cmd(gcmd)
+            except self.printer.command_error:
+                raise
+            except Exception as e:
+                # an internal error would shut Klipper down
+                logging.exception("lidar: LIDAR_BED_MESH failed")
+                raise gcmd.error("LiDAR mesh: internal error (%s: %s)" % (
+                    type(e).__name__, e))
             self._report_mesh(gcmd, "lidar")
             return
         try:
             self._bed_mesh_cmd(gcmd)
-        except self.printer.command_error as e:
+        except Exception as e:
+            # anything at all: the print goes on with the probe's mesh
+            why = str(e)
+            if not isinstance(e, self.printer.command_error):
+                logging.exception("lidar: LIDAR_BED_MESH FALLBACK=1 failed")
+                why = "LiDAR mesh: internal error (%s: %s)" % (
+                    type(e).__name__, e)
             adaptive = gcmd.get_int("ADAPTIVE", 0)
             gcmd.respond_info("%s: probe mesh instead (ADAPTIVE=%d)" % (
-                e, adaptive))
+                why, adaptive))
             self.gcode.run_script_from_command(
                 "BED_MESH_CALIBRATE ADAPTIVE=%d" % (adaptive,))
-            self._report_mesh(gcmd, "probe (fallback: %s)" % (e,))
+            self._report_mesh(gcmd, "probe (fallback: %s)" % (why,))
             return
         self._report_mesh(gcmd, "lidar")
 
@@ -3721,6 +3805,32 @@ class Lidar:
         m = self.MESH_MAX_COUNT
         return min(max(nx, 4), m), min(max(ny, 4), m)
 
+    # what is read from the service's mesh replies (L1): the reply holds a
+    # result; an ok result its matrix and range, a fine one (levels 4, 5)
+    # also tilt and seams, and the touch correction and the two-direction
+    # lag when they are there
+    SVC_RESULT = (("result", dict),)
+    MESH_SPEC = (("matrix", list, 1), ("range", lidar_checks.NUMBER))
+    MESH_FINE_SPEC = (("tilt", lidar_checks.NUMBER), ("seams", list))
+    MESH_CORRECTION_SPEC = (
+        ("correction", dict), ("correction.order", int),
+        ("correction.loo_rms", lidar_checks.NUMBER),
+        ("correction.touches", list), ("correction.loo", dict),
+        ("correction.drift_per_min", lidar_checks.NUMBER))
+    MESH_LAG_SPEC = (("lag", dict), ("lag.shift", lidar_checks.NUMBER),
+                     ("lag.rms", lidar_checks.NUMBER))
+
+    def _mesh_result_checked(self, res, fine):
+        """An ok mesh result has what _mesh and MESH_BENCHMARK read, else
+        command_error ("bad reply")."""
+        spec = self.MESH_SPEC + (self.MESH_FINE_SPEC if fine else ())
+        if res.get("correction"):
+            spec += self.MESH_CORRECTION_SPEC
+        if res.get("spread") is not None:
+            spec += (("spread", lidar_checks.NUMBER),)
+        return self._reply_checked("mesh_fine" if fine else "mesh_fast",
+                                   res, spec)
+
     def _mesh(self, gcmd, o):
         """One LiDAR mesh with options o (LIDAR_BED_MESH, MESH_BENCHMARK).
         Returns the service's result plus "seconds"."""
@@ -3753,61 +3863,73 @@ class Lidar:
                 + ("; the touches correct it" if level == 5 else ""))
         bm = self.printer.lookup_object("bed_mesh")
         start = self.reactor.monotonic()
-        # the scan moves must not follow the old mesh
+        # the scan moves must not follow the old mesh; a mesh that fails
+        # leaves the old one active (L10), as before the command
+        old_mesh = bm.get_mesh()
         bm.set_mesh(None)
-        how = name
-        if fine:
-            res = self._mesh_fine(gcmd, o, xs, ys, z, twist, level == 5)
-            how += " (strips, STEP %.1f)" % (o.get("step", 2.0),)
-        elif dwell:
-            # one scan along a path through the grid points (serpentine
-            # by columns), FRAMES frames 1mm apart in Y standing at each
-            frames = o.get("frames", dframes)
-            speed = o.get("speed", dspeed)
-            self._check_reach(gcmd, [(x, y0, x, y1) for x in xs] + [
-                (a, y, b, y) for a, b in zip(xs, xs[1:]) for y in (y0, y1)],
-                z)
-            path = []
-            for i, x in enumerate(xs):
-                for y in (ys if i % 2 == 0 else ys[::-1]):
-                    path += [(x, y + k - (frames - 1) / 2.0)
-                             for k in range(frames)]
-            rows, secs, missed = self._scan_dwell(
-                "mesh_fast", xs[0], y0, y1, 1.0, z, path=path, speed=speed)
-            res = self._svc({"cmd": "mesh_fast", "scan": "mesh_fast",
-                             "xs": xs, "ys": ys, "half_x": o["half_x"],
-                             "half_y": o.get("half_y", 1.5),
-                             "twist": twist}, timeout=60.0)["result"]
-            res["missed"] = missed
-            how += " (dwell, %d frame%s at %.0fmm/s)" % (
-                frames, "s" if frames > 1 else "", speed)
-        else:
-            speed = o.get("speed", cspeed)
-            self._check_reach(gcmd, [(x, y0, x, y1) for x in xs] + [
-                (a, y, b, y) for a, b in zip(xs, xs[1:]) for y in (y0, y1)],
-                z)
-            kept, dropped = self._scan_moving(
-                "mesh_fast", xs, y0, y1, z, speed, o.get("both_ways", 0),
-                gcmd)
-            res = self._svc({"cmd": "mesh_fast", "scan": "mesh_fast",
-                             "xs": xs, "ys": ys, "half_x": o["half_x"],
-                             "half_y": o.get("half_y", 1.5),
-                             "twist": twist}, timeout=60.0)["result"]
-            res.update({"kept": kept, "dropped": dropped})
-            how += " (continuous at %.0fmm/s, %d frames, %d dropped)" % (
-                speed, kept, dropped)
-            lag = res.get("lag")
-            if lag:
-                gcmd.respond_info(
-                    "LiDAR mesh: the two directions agree best shifted by"
-                    " %+.2fmm (%.4fs at %.0fmm/s; rms %.0f -> %.0f um):"
-                    " moving_lag %+.4f" % (
-                        lag["shift"], lag["shift"] / speed, speed,
-                        (lag["rms0"] or 0) * 1000, lag["rms"] * 1000,
-                        self.moving_lag + lag["shift"] / speed))
-        if not res.get("ok"):
-            raise gcmd.error("LiDAR mesh: %s" % (res.get("reason"),))
-        self._load_mesh(gcmd, bm, o["profile"], xs, ys, res["matrix"])
+        loaded = False
+        try:
+            how = name
+            if fine:
+                res = self._mesh_fine(gcmd, o, xs, ys, z, twist, level == 5)
+                how += " (strips, STEP %.1f)" % (o.get("step", 2.0),)
+            elif dwell:
+                # one scan along a path through the grid points (serpentine
+                # by columns), FRAMES frames 1mm apart in Y standing at each
+                frames = o.get("frames", dframes)
+                speed = o.get("speed", dspeed)
+                self._check_reach(gcmd, [(x, y0, x, y1) for x in xs] + [
+                    (a, y, b, y) for a, b in zip(xs, xs[1:])
+                    for y in (y0, y1)], z)
+                path = []
+                for i, x in enumerate(xs):
+                    for y in (ys if i % 2 == 0 else ys[::-1]):
+                        path += [(x, y + k - (frames - 1) / 2.0)
+                                 for k in range(frames)]
+                rows, secs, missed = self._scan_dwell(
+                    "mesh_fast", xs[0], y0, y1, 1.0, z, path=path, speed=speed)
+                res = self._svc_checked(
+                    {"cmd": "mesh_fast", "scan": "mesh_fast", "xs": xs,
+                     "ys": ys, "half_x": o["half_x"],
+                     "half_y": o.get("half_y", 1.5), "twist": twist},
+                    self.SVC_RESULT, timeout=60.0)["result"]
+                res["missed"] = missed
+                how += " (dwell, %d frame%s at %.0fmm/s)" % (
+                    frames, "s" if frames > 1 else "", speed)
+            else:
+                speed = o.get("speed", cspeed)
+                self._check_reach(gcmd, [(x, y0, x, y1) for x in xs] + [
+                    (a, y, b, y) for a, b in zip(xs, xs[1:])
+                    for y in (y0, y1)], z)
+                kept, dropped = self._scan_moving(
+                    "mesh_fast", xs, y0, y1, z, speed, o.get("both_ways", 0),
+                    gcmd)
+                res = self._svc_checked(
+                    {"cmd": "mesh_fast", "scan": "mesh_fast", "xs": xs,
+                     "ys": ys, "half_x": o["half_x"],
+                     "half_y": o.get("half_y", 1.5), "twist": twist},
+                    self.SVC_RESULT, timeout=60.0)["result"]
+                res.update({"kept": kept, "dropped": dropped})
+                how += " (continuous at %.0fmm/s, %d frames, %d dropped)" % (
+                    speed, kept, dropped)
+                lag = res.get("lag")
+                if lag:
+                    self._reply_checked("mesh_fast", res, self.MESH_LAG_SPEC)
+                    gcmd.respond_info(
+                        "LiDAR mesh: the two directions agree best shifted by"
+                        " %+.2fmm (%.4fs at %.0fmm/s; rms %.0f -> %.0f um):"
+                        " moving_lag %+.4f" % (
+                            lag["shift"], lag["shift"] / speed, speed,
+                            (lag["rms0"] or 0) * 1000, lag["rms"] * 1000,
+                            self.moving_lag + lag["shift"] / speed))
+            if not res.get("ok"):
+                raise gcmd.error("LiDAR mesh: %s" % (res.get("reason"),))
+            self._mesh_result_checked(res, fine)
+            self._load_mesh(gcmd, bm, o["profile"], xs, ys, res["matrix"])
+            loaded = True
+        finally:
+            if not loaded:
+                bm.set_mesh(old_mesh)
         secs = self.reactor.monotonic() - start
         res["seconds"] = round(secs, 1)
         self.last_result = res
@@ -3838,6 +3960,15 @@ class Lidar:
                 level, how, nx, ny, x0, x1, y0, y1, res["range"], secs,
                 "" if twist else ", NO twist table", extra))
         return res
+
+    def _wait_nozzle(self, temp):
+        """Set the nozzle to temp and wait until it is there, cooling
+        included (lidar_checks.nozzle_wait_script)."""
+        heater = self.printer.lookup_object("toolhead").get_extruder() \
+            .get_heater()
+        cur = heater.get_temp(self.reactor.monotonic())[0]
+        self.gcode.run_script_from_command(
+            lidar_checks.nozzle_wait_script(cur, temp))
 
     def _mesh_fine(self, gcmd, o, xs, ys, z, twist, touch):
         # strips that use the whole laser line (+-14mm), side by side,
@@ -3877,7 +4008,8 @@ class Lidar:
             tx = self._grid(x0 + m, x1 - m, n)
             ty = self._grid(y0 + m, y1 - m, n)
             run = self.gcode.run_script_from_command
-            run("M109 S%.0f" % (tt,))
+            # (M109 would not wait while the nozzle cools: C2)
+            self._wait_nozzle(tt)
             if o.get("wipe", 1) and self.printer.lookup_object(
                     "gcode_macro _TOUCH_NOZZLE_WIPE", None) is not None:
                 run("_TOUCH_NOZZLE_WIPE")
@@ -3895,12 +4027,12 @@ class Lidar:
                 "filament": sv.get("filament_type"),
                 "file": ps.get_status(self.reactor.monotonic()).get(
                     "filename") if ps is not None else None}
-        return self._svc({"cmd": "mesh_fine", "mesh": "fine", "xs": xs,
-                          "ys": ys, "x_dir": self.x_dir,
-                          "half_x": o["half_x"], "half_y": half_y,
-                          "twist": twist, "meta": meta, "touches": touches,
-                          "max_order": o.get("max_order", 3)},
-                         timeout=180.0)["result"]
+        return self._svc_checked(
+            {"cmd": "mesh_fine", "mesh": "fine", "xs": xs, "ys": ys,
+             "x_dir": self.x_dir, "half_x": o["half_x"], "half_y": half_y,
+             "twist": twist, "meta": meta, "touches": touches,
+             "max_order": o.get("max_order", 3)},
+            self.SVC_RESULT, timeout=180.0)["result"]
 
     def touch_grid(self, gcmd, spots, samples=3, bed_off=1, ref=None,
                    ref_every=6):
@@ -4146,10 +4278,7 @@ class Lidar:
                     self._recv(5.0)
                 except OSError:
                     self._close()
-            try:
-                self._svc({"cmd": "end", "name": name}, timeout=60.0)
-            except self.printer.command_error:
-                pass
+            self._scan_end(name)
             self.gcode.run_script_from_command(
                 "RESTORE_GCODE_STATE NAME=_lidar_scan")
         return count[0], count[1]
@@ -4997,6 +5126,22 @@ class Lidar:
         return ok, ("" if ok else self.FL_FINAL_A2)
 
     def _fl_after(self, gcmd):
+        """FIRST_LAYER_SCAN PHASE=after, inside the print: never raises.
+        Whatever fails (the service, a partial reply, a bug) loses only the
+        check: one console line, the print goes on. The G-code state is
+        restored by _fl_after_run's finally before anything comes here."""
+        try:
+            return self._fl_after_run(gcmd)
+        except Exception as e:
+            logging.exception("lidar: first-layer check (after) failed")
+            self.fl = None
+            try:
+                gcmd.respond_info("first-layer check skipped: %s" % (e,))
+            except Exception:
+                logging.exception("lidar: first-layer check message failed")
+            return None
+
+    def _fl_after_run(self, gcmd):
         fl = self.fl
         if fl is None or not fl.get("armed"):
             return
@@ -5069,9 +5214,12 @@ class Lidar:
             self._fl_scans(gcmd, "after")
             fl["temps_after"] = self._temps()
             res = self._fl_analyze(gcmd)
-        except self.printer.command_error as e:
-            # the print goes on; only the check is lost
-            gcmd.respond_info("First-layer check failed: %s" % (e,))
+        except Exception as e:
+            # the print goes on; only the check is lost (a partial service
+            # reply too: L1)
+            if not isinstance(e, self.printer.command_error):
+                logging.exception("lidar: first-layer check (after) failed")
+            gcmd.respond_info("first-layer check skipped: %s" % (e,))
         finally:
             if fast:
                 run("SET_VELOCITY_LIMIT VELOCITY=%.0f ACCEL=%.0f"
@@ -5243,6 +5391,37 @@ class Lidar:
             return fs.key(name, "")
         return self._filament_key(name) or "unknown"
 
+    # what is read from an ok fl_analyze result (L1): here, and in
+    # _fl_feedback (FL_FEEDBACK_SPEC); every object needs a name and cells
+    FL_RESULT_SPEC = (
+        ("median", lidar_checks.NUMBER), ("error", lidar_checks.NUMBER),
+        ("p05", lidar_checks.NUMBER), ("p95", lidar_checks.NUMBER),
+        ("area_mm2", lidar_checks.NUMBER), ("objects", list),
+        ("tilt_um_per_100mm", (list, type(None)), 2),
+        ("drift", dict), ("drift.plane", list, 3))
+    FL_FEEDBACK_SPEC = (
+        ("cells", lidar_checks.NUMBER), ("height", lidar_checks.NUMBER),
+        ("error", lidar_checks.NUMBER), ("p05", lidar_checks.NUMBER),
+        ("p95", lidar_checks.NUMBER),
+        ("drift.bare_rms", lidar_checks.NUMBER))
+    FL_OBJECT_SPEC = (("name", object), ("cells", lidar_checks.NUMBER))
+
+    def _fl_result_checked(self, res):
+        """An ok fl_analyze result has what is read from it, else
+        command_error ("bad reply")."""
+        spec = self.FL_RESULT_SPEC + self.FL_FEEDBACK_SPEC
+        drift = res.get("drift")
+        if isinstance(drift, dict) and drift.get("surface") == "quadratic":
+            spec += (("drift.bowl", lidar_checks.NUMBER),)
+        self._reply_checked("fl_analyze", res, spec)
+        try:
+            lidar_checks.check_each(res["objects"], self.FL_OBJECT_SPEC,
+                                    "objects")
+        except lidar_checks.BadReply as e:
+            raise self.printer.command_error(
+                "LiDAR service: bad reply to fl_analyze: %s" % (e,))
+        return res
+
     def _fl_analyze(self, gcmd):
         fl = self.fl
         meta = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -5266,13 +5445,18 @@ class Lidar:
         bias = self._fl_bias_for(plate, key)
         plan["bias"] = 0.0 if bias is None else bias
         try:
-            res = self._svc({"cmd": "fl_analyze", "fl": fl["id"],
-                             "plan": plan, "meta": meta},
-                            timeout=60.0)["result"]
+            rep = self._svc({"cmd": "fl_analyze", "fl": fl["id"],
+                             "plan": plan, "meta": meta}, timeout=60.0)
         except self.printer.command_error as e:
             gcmd.respond_info("First-layer check: analysis failed (%s)"
                               % (e,))
             return None
+        # a partial reply raises (command_error, "bad reply"): _fl_after
+        # skips the check, the print goes on
+        res = self._reply_checked("fl_analyze", rep,
+                                  self.SVC_RESULT)["result"]
+        if res.get("ok"):
+            self._fl_result_checked(res)
         self._fl_ramp_store(key, res)
         if not res.get("ok"):
             gcmd.respond_info("First-layer check: no result (%s)"
@@ -5457,6 +5641,9 @@ class Lidar:
             - res["height"], names
 
     def _fl_feedback(self, gcmd, res, applied, skip=()):
+        # (_fl_analyze checked these already; this also holds for callers
+        # that did not)
+        self._reply_checked("fl_analyze", res, self.FL_FEEDBACK_SPEC)
         e, left_out = self._fl_learn_error(res, skip)
         if e is None:
             gcmd.respond_info("  Z offset now %+.3f; nothing to learn from:"
