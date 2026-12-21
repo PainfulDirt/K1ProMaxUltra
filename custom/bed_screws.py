@@ -35,11 +35,42 @@
 # Screws: screw1.. of [bed_screws] (physical positions), else those of
 # [screws_tilt_adjust] when it has use_probe_xy_offsets: True.
 #
+# Feature B (FG24): SCREWS_TILT_TOUCH [BED=] [SOAK=300] [CLEAN=1] [PASSES=]
+# [SAMPLES=] [REF=auto|mean|<screw>] [DIRECTION=CW|CCW] measures the bed at
+# the screws with nozzle touches (load cells, no probe offset). Refused while
+# printing or paused, without [load_cell_probe]/[twist_touch]/[probe], with a
+# screw, the zero reference, the probe spot or the park position outside the
+# travel, or a leg of the route through a [keep_out] zone (check_segment) -
+# all before anything heats or moves; G28 when not homed. BED=: M140/M190,
+# then wait until start_report's bed_stable_since is SOAK s old (error after
+# SOAK + 30 min). CLEAN=1: nozzle to _LOAD_CELL_TOUCH_Z touch_temp (a cooling
+# wait never below 40 C), _TOUCH_NOZZLE_WIPE; the clean check (load cell vs
+# Microprobe at the zero reference, min/max_difference) runs always, CLEAN=1
+# wipes once more when it fails. Mesh off, one discard tap, passes alternate
+# direction, bed heater off for each tap; twist_touch.fit_twist takes the
+# drift out; passes that disagree by more than touch_max_diff get one extra
+# pass and the median, else an error. Report with advice(), stored as
+# bed_tilt touch, nozzle parked at Z50 X153 Y10. Any failure: lift to Z5,
+# mesh, heater targets (only when still what the run set), part fan and
+# G-code state restored, command_error.
+# ITERATE=1: a levelling session of short commands (state in memory, gone on
+# restart, SCREWS_ADJUSTED or after 30 min): each round reports what every
+# advised screw did ("rear left: +0.130 mm (advised +0.140)", inverted
+# direction, did not follow) and opens an action:prompt (Measure again with
+# the first round's BED=, Done = SCREWS_ADJUSTED, Cancel = CANCEL=1). With
+# BED= the bed target stays on between rounds; it goes back on Done, Cancel,
+# a failed or non-iterate run, level, or 10 min unanswered (never during a
+# print, never when someone changed it). Span below TOL: "level within",
+# new baseline, prompt closed. LEARN=<screw>: a quarter turn clockwise
+# between two rounds gives cw_raises and pitch; nothing is written.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import collections
+import importlib
 import logging
 import math
 import re
+import sys
 import time
 
 Fit = collections.namedtuple("Fit", "a b c cx cy rms inv n")
@@ -471,6 +502,51 @@ def entry_class(e):
     return (kind, e[E_PLATE], e[E_TWIST], bed)
 
 
+# --- feature B ---------------------------------------------------------------
+PARK = (153.0, 10.0)        # nozzle parked at the front: the knobs are free
+SOAK_GIVE_UP = 1800.0       # s past SOAK: the bed never settled
+GCODE_STATE = "_bed_screws"
+ITER_AGE = 1800.0           # s: an iterate/LEARN round older than this is gone
+BED_HOLD = 600.0            # s an iterate session keeps the bed target unanswered
+LEARN_MIN = 0.02            # mm: a LEARN change smaller than this tells nothing
+TOUCH_Z_VARS = (("min_difference", -0.03), ("max_difference", 0.15),
+                ("touch_temp", 150.0))
+
+
+def median(values):
+    s = sorted(values)
+    n = len(s)
+    if not n:
+        raise ValueError("no values")
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def temp_words(t):
+    """60.0 -> '60', 60.5 -> '60.5' (heater targets in G-code lines)."""
+    return ("%.1f" % (t,)).rstrip("0").rstrip(".")
+
+
+class _Bed:
+    """The bed heater target during a run: what the run set last, and
+    whether someone else has changed it since (the run then leaves it)."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.ok = owner.printer.lookup_object("heater_bed", None) is not None
+        self.last = self.target() if self.ok else None
+
+    def target(self):
+        return self.owner._target("heater_bed")
+
+    def foreign(self):
+        return self.ok and self.target() != self.last
+
+    def set(self, t, wait=False):
+        words = temp_words(t)
+        self.owner._run("%s S%s" % ("M190" if wait else "M140", words))
+        self.last = float(words)
+
+
 class BedScrews:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -482,9 +558,15 @@ class BedScrews:
         self._cache_src = None
         self._wall = time.time
         self.iter = None            # SCREWS_TILT_TOUCH ITERATE/LEARN state
+        # the bed target an iterate/LEARN session keeps between its rounds:
+        # {orig, set, until}; restored on Done, cancel or BED_HOLD s unanswered
+        self.bed_session = None
+        self._bed_timer = self.reactor.register_timer(self._bed_timeout,
+                                                      self.reactor.NEVER)
         self.printer.register_event_handler("klippy:ready", self._ready)
         for cmd in ("BED_SCREWS_RECORD", "BED_SCREWS_STATUS",
-                    "SCREWS_ADJUSTED", "BED_SCREWS_SHAPE"):
+                    "SCREWS_ADJUSTED", "BED_SCREWS_SHAPE",
+                    "SCREWS_TILT_TOUCH"):
             self.gcode.register_command(
                 cmd, getattr(self, "cmd_" + cmd),
                 desc=getattr(self, "cmd_%s_help" % (cmd,)))
@@ -960,10 +1042,14 @@ class BedScrews:
             base["note"] = clean_text(note)[:40]
         tilt["base"] = base
         tilt["flag"] = None
+        had = self.iter is not None or self.bed_session is not None
         self.iter = None
+        self._end_bed_session(gcmd, "levelling done")
         self._save(tilt)
         gcmd.respond_info("bed screws: new baseline from %s, warning"
                           " cleared" % (base["time"],))
+        if had:
+            gcmd.respond_raw("// action:prompt_end")
 
     cmd_BED_SCREWS_SHAPE_help = (
         "Take the plate's shape map from the active full-bed mesh now")
@@ -990,6 +1076,689 @@ class BedScrews:
         self._save(tilt)
         gcmd.respond_info("bed screws: shape map of plate %s saved (fit rms"
                           " %.0f um)" % (plate, fit.rms * 1000.0))
+
+    # feature B ---------------------------------------------------------------
+    cmd_SCREWS_TILT_TOUCH_help = (
+        "Measure the bed at the screws with nozzle touches and say how far to"
+        " turn them [BED= SOAK= CLEAN= PASSES= SAMPLES= REF= DIRECTION="
+        " ITERATE=1 LEARN=<screw> TOL= CANCEL=1]")
+
+    def cmd_SCREWS_TILT_TOUCH(self, gcmd):
+        try:
+            self._touch(gcmd)
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # everything was restored on the way out of _touch
+            logging.exception("bed_screws: SCREWS_TILT_TOUCH")
+            raise gcmd.error("SCREWS_TILT_TOUCH: internal error: %s" % (e,))
+
+    @staticmethod
+    def _err(gcmd, msg):
+        return gcmd.error("SCREWS_TILT_TOUCH: %s" % (msg,))
+
+    def _run(self, script):
+        self.gcode.run_script_from_command(script)
+
+    def _target(self, name):
+        obj = self.printer.lookup_object(name, None)
+        if obj is None:
+            return None
+        st = obj.get_status(self.reactor.monotonic())
+        return float(st.get("target") or 0.0)
+
+    def _temperature(self, name):
+        obj = self.printer.lookup_object(name, None)
+        if obj is None:
+            return None
+        st = obj.get_status(self.reactor.monotonic())
+        t = st.get("temperature")
+        return float(t) if _num_ok(t) else None
+
+    def _fan_speed(self):
+        fan = self.printer.lookup_object("fan", None)
+        if fan is None:
+            return None
+        try:
+            return float(fan.get_status(self.reactor.monotonic())
+                         .get("speed") or 0.0)
+        except Exception:
+            return None
+
+    def _touch_var(self, name, default):
+        """A variable of gcode_macro _LOAD_CELL_TOUCH_Z, as a float."""
+        macro = self.printer.lookup_object(
+            "gcode_macro _LOAD_CELL_TOUCH_Z", None)
+        try:
+            return float(getattr(macro, "variables", {}).get(name, default))
+        except (TypeError, ValueError, AttributeError):
+            return default
+
+    def _twist_module(self):
+        """The twist_touch module (fit_twist, load_cell_probe), found through
+        the loaded object, or None."""
+        tt = self.printer.lookup_object("twist_touch", None)
+        if tt is None:
+            return None
+        name = type(tt).__module__
+        mod = sys.modules.get(name)
+        if mod is None:
+            try:
+                mod = importlib.import_module(name)
+            except Exception:
+                return None
+        if not (hasattr(mod, "fit_twist") and
+                hasattr(mod, "load_cell_probe")):
+            return None
+        return mod
+
+    def _touch_params(self, gcmd):
+        bed = gcmd.get_float("BED", 0.0, minval=0.0, maxval=130.0)
+        return {
+            "bed": bed if bed > 0.0 else None,
+            "soak": gcmd.get_float("SOAK", 300.0, minval=0.0, maxval=3600.0),
+            "clean": gcmd.get_int("CLEAN", 1, minval=0, maxval=1),
+            "passes": gcmd.get_int("PASSES", self.touch_passes, minval=1,
+                                   maxval=10),
+            "samples": gcmd.get_int("SAMPLES", self.touch_samples, minval=1,
+                                    maxval=10),
+            "ref": gcmd.get("REF", None),
+            "direction": gcmd.get("DIRECTION", None),
+            "iterate": gcmd.get_int("ITERATE", 0, minval=0, maxval=1),
+            "learn": self._learn_param(gcmd),
+            "tol": gcmd.get_float("TOL", self.touch_tol, above=0.0),
+            "cancel": gcmd.get_int("CANCEL", 0, minval=0, maxval=1),
+        }
+
+    def _learn_param(self, gcmd):
+        s = gcmd.get("LEARN", None)
+        if s is None or not s.strip():
+            return None
+        i = screw_index(s, self.names)
+        if i is None:
+            raise self._err(gcmd, "no screw %s" % (s,))
+        if gcmd.get_int("ITERATE", 0):
+            raise self._err(gcmd, "LEARN and ITERATE are separate sessions")
+        return i
+
+    def _check_leg(self, gcmd, a, b):
+        """keep_out check of the XY move from a to b ((label, (x, y)))."""
+        ko = self.printer.lookup_object("keep_out", None)
+        if ko is None:
+            return
+        try:
+            ko.check_segment(a[1], b[1])
+        except self.printer.command_error as e:
+            raise self._err(gcmd, "the move from %s to %s is refused: %s"
+                            % (a[0], b[0], e))
+
+    def _precheck(self, gcmd, p):
+        """Everything that can be checked before anything moves or heats.
+        Returns the zero reference and the probe spot."""
+        now = self.reactor.monotonic()
+        ps = self.printer.lookup_object("print_stats", None)
+        if ps is not None:
+            state = ps.get_status(now).get("state")
+            if state in ("printing", "paused"):
+                raise self._err(gcmd, "not while %s" % (state,))
+        mod = self._twist_module()
+        lc = mod.load_cell_probe(self.printer) if mod is not None else None
+        if lc is None:
+            raise self._err(gcmd, "needs [load_cell_probe] and [twist_touch]")
+        probe = self.printer.lookup_object("probe", None)
+        if probe is None:
+            raise self._err(gcmd, "needs [probe] for the clean check")
+        try:
+            advice([0.0] * len(self.screws), self.names, self.pitch,
+                   self.cw_raises, self.deadband, p["ref"] or "auto",
+                   p["direction"])
+        except ValueError as e:
+            raise self._err(gcmd, str(e))
+        ref = self._ref()
+        x_off, y_off = probe.get_offsets()[:2]
+        pin = (ref[0] - x_off, ref[1] - y_off)
+        r, pn, pk = ("the zero reference", ref), ("the probe spot", pin), \
+            ("the park position", PARK)
+        sc = list(zip(self.names, self.screws))
+        st = self.printer.lookup_object("toolhead").get_status(now)
+        lo, hi = st.get("axis_minimum"), st.get("axis_maximum")
+        if lo is not None and hi is not None:
+            for name, (x, y) in sc + [r, pn, pk]:
+                if not (lo[0] <= x <= hi[0] and lo[1] <= y <= hi[1]):
+                    raise self._err(gcmd, "%s (X%.1f Y%.1f) is outside the"
+                                    " travel" % (name, x, y))
+        legs = [(r, sc[0])] + list(zip(sc, sc[1:])) + [
+            (sc[-1], r), (r, pn), (pn, r), (r, pk), (sc[0], pk), (sc[-1], pk)]
+        for a, b in legs:
+            self._check_leg(gcmd, a, b)
+        return ref, pin
+
+    def _soak(self, gcmd, soak):
+        """Wait until start_report's bed_stable_since is soak s old (without
+        start_report: soak s); an error after soak + 30 min."""
+        if soak <= 0.0:
+            return
+        start = now = self.reactor.monotonic()
+        sr = self.printer.lookup_object("start_report", None)
+        if sr is None or not hasattr(sr, "bed_stable_since"):
+            gcmd.respond_info("SCREWS_TILT_TOUCH: waiting %.0f s for the bed"
+                              " to settle" % (soak,))
+            while now - start < soak:
+                now = self.reactor.pause(min(now + 5.0, start + soak))
+            return
+        gcmd.respond_info("SCREWS_TILT_TOUCH: waiting until the bed has been"
+                          " stable for %.0f s" % (soak,))
+        while True:
+            since = sr.bed_stable_since
+            if since is not None and now - since >= soak:
+                return
+            if now - start > soak + SOAK_GIVE_UP or self.printer.is_shutdown():
+                raise self._err(gcmd, "bed not stable for %.0f s after %.0f s"
+                                % (soak, now - start))
+            now = self.reactor.pause(now + 5.0)
+
+    def _nozzle_temp(self, temp):
+        """Nozzle to temp: M109 when heating, a cooling wait never below
+        40 C (as NozzleWipe._temp), heater off for 0."""
+        if temp <= 0.0:
+            self._run("M104 S0")
+            return
+        cur = self._temperature("extruder")
+        if cur is not None and cur > temp + 5.0:
+            self._run("M104 S%.0f\nTEMPERATURE_WAIT SENSOR=extruder"
+                      " MAXIMUM=%.0f" % (temp, max(temp + 5.0, 40.0)))
+        else:
+            self._run("M109 S%.0f" % (temp,))
+
+    def _clean_check(self, gcmd, lc, ref, clean):
+        """The nozzle touches at the zero reference, the Microprobe on the
+        same spot: diff = probe - nozzle - z_offset within the limits of
+        _LOAD_CELL_TOUCH_Z. With clean: one more wipe when it is out."""
+        probe = self.printer.lookup_object("probe")
+        x_off, y_off, z_off = probe.get_offsets()[:3]
+        lo = self._touch_var("min_difference", -0.03)
+        hi = self._touch_var("max_difference", 0.15)
+        cmd = ("PROBE_RETRY" if self.printer.lookup_object(
+            "probe_retry", None) is not None else "PROBE")
+        diff = 0.0
+        for k in range(2 if clean else 1):
+            if k:
+                gcmd.respond_info("SCREWS_TILT_TOUCH: clean check %+.3f mm,"
+                                  " wiping once more" % (diff,))
+                self._run("_TOUCH_NOZZLE_WIPE")
+            try:
+                self._run("G90\nG0 Z5 F900\nG0 X%.2f Y%.2f F9000\n"
+                          "G0 Z%.2f F900\nLOAD_CELL_PROBE SAMPLES=1\n"
+                          "G0 Z5 F900" % (ref[0], ref[1], self.touch_z))
+                z_lc = lc.last_z_result
+                self._run("G0 X%.2f Y%.2f F9000\n%s SAMPLES=3"
+                          " SAMPLES_RESULT=median\nG0 Z5 F900"
+                          % (ref[0] - x_off, ref[1] - y_off, cmd))
+            except self.printer.command_error as e:
+                self._lift()
+                raise self._err(gcmd, "clean check failed: %s" % (e,))
+            diff = probe.last_z_result - z_lc - z_off
+            if lo <= diff <= hi:
+                return diff
+        raise self._err(gcmd, "nozzle not clean (diff %+.3f)" % (diff,))
+
+    def _lift(self):
+        """Off the bed after a failure; a failing lift must not hide it."""
+        try:
+            self._run("G0 Z5 F900")
+        except Exception:
+            logging.exception("bed_screws: lift")
+
+    def _tap(self, xy, samples, bed, lc, median_of=True):
+        """One visit: above the spot, down to touch_z, bed heater off for
+        the tap (back on only if nobody set it meanwhile), up again."""
+        self._run("G0 Z5 F900\nG0 X%.2f Y%.2f F9000\nG0 Z%.2f F900"
+                  % (xy[0], xy[1], self.touch_z))
+        on = None
+        if bed.ok and not bed.foreign():
+            t = bed.target()
+            if t > 0.0:
+                bed.set(0.0)
+                self._run("G4 P300")
+                on = t
+        try:
+            self._run("LOAD_CELL_PROBE SAMPLES=%d%s" % (
+                samples, " SAMPLES_RESULT=median" if median_of else ""))
+        finally:
+            if on is not None and bed.target() == 0.0:
+                bed.set(on)
+        self._run("G0 Z5 F900")
+        return lc.last_z_result
+
+    def _pass(self, gcmd, k, samples, bed, lc, meas):
+        n = len(self.screws)
+        for i in (range(n) if k % 2 == 0 else range(n - 1, -1, -1)):
+            try:
+                z = self._tap(self.screws[i], samples, bed, lc)
+            except self.printer.command_error as e:
+                self._lift()
+                raise self._err(gcmd, "tap failed at %s: %s"
+                                % (self.names[i], e))
+            meas.append((i, k, self.reactor.monotonic(), z))
+
+    def _fit_touches(self, gcmd, mod, meas, passes, samples, bed, lc):
+        n = len(self.screws)
+        try:
+            h, offsets, drift, res = mod.fit_twist(meas, n, passes)
+        except ValueError as e:
+            raise self._err(gcmd, "the touches can't be fitted (%s)" % (e,))
+        spread = [max(r) - min(r) if r else 0.0 for r in res]
+        bad = [i for i in range(n) if spread[i] > self.touch_max_diff]
+        if not bad:
+            return list(h), {"passes": passes, "spread": max(spread),
+                             "drift": drift, "extra": False}
+        gcmd.respond_info(
+            "SCREWS_TILT_TOUCH: the passes disagree at %s (%.3f mm), one"
+            " extra pass" % (", ".join(self.names[i] for i in bad),
+                             max(spread)))
+        self._pass(gcmd, passes, samples, bed, lc, meas)
+        passes += 1
+        try:
+            h, offsets, drift, res = mod.fit_twist(meas, n, passes)
+        except ValueError as e:
+            raise self._err(gcmd, "the touches can't be fitted (%s)" % (e,))
+        t0 = meas[0][2]
+        vals = [[] for _ in range(n)]
+        for i, k, t, d in meas:
+            vals[i].append(d - offsets[k] - drift * (t - t0))
+        for i, v in enumerate(vals):
+            if not any(abs(a - b) <= self.touch_max_diff
+                       for j, a in enumerate(v) for b in v[j + 1:]):
+                raise self._err(gcmd, "%s: touches disagree by %.3f mm -"
+                                " dirty nozzle or plate not seated"
+                                % (self.names[i], max(v) - min(v)))
+        # refit without the touches far from their screw's median (an
+        # outlier also pulls the pass offsets); the medians if that fails
+        med = [median(v) for v in vals]
+        kept = [m for m in meas if abs(m[3] - offsets[m[1]] - drift * (
+            m[2] - t0) - med[m[0]]) <= self.touch_max_diff]
+        try:
+            h, _, drift, res = mod.fit_twist(kept, n, passes)
+            h = list(h)
+            spread = max(max(r) - min(r) for r in res if r)
+        except (ValueError, IndexError, ZeroDivisionError):
+            h = med
+            spread = max(max(v) - min(v) for v in vals)
+        return h, {"passes": passes, "drift": drift, "extra": True,
+                   "spread": spread}
+
+    def measure(self, gcmd, passes=None, samples=None, clean=1, bed=None):
+        """Screw heights by nozzle touch (mm, + = that corner high). With
+        clean: nozzle to touch_temp and _TOUCH_NOZZLE_WIPE first; the clean
+        check runs always. Mesh off for the taps (restored in finally), one
+        discard tap at the zero reference, passes alternating direction, the
+        bed heater off just for each tap. Raises command_error; the caller
+        restores heaters, fan and G-code state. Returns (heights, info:
+        passes, spread, drift mm/s, extra)."""
+        passes = passes or self.touch_passes
+        samples = samples or self.touch_samples
+        mod = self._twist_module()
+        lc = mod.load_cell_probe(self.printer) if mod is not None else None
+        if lc is None:
+            raise self._err(gcmd, "needs [load_cell_probe] and [twist_touch]")
+        if bed is None:
+            bed = _Bed(self)
+        ref = self._ref()
+        if clean:
+            self._nozzle_temp(self._touch_var("touch_temp", 150.0))
+            self._run("_TOUCH_NOZZLE_WIPE")
+        self._clean_check(gcmd, lc, ref, clean)
+        bm = self.printer.lookup_object("bed_mesh", None)
+        old = bm.get_mesh() if bm is not None else None
+        meas = []   # (screw, pass, time, z)
+        if bm is not None:
+            bm.set_mesh(None)
+        try:
+            self._run("G90\nG0 Z5 F900")
+            # the first tap after a wipe reads off: thrown away
+            try:
+                self._tap(ref, 1, bed, lc, median_of=False)
+            except self.printer.command_error as e:
+                self._lift()
+                raise self._err(gcmd, "tap failed at the zero reference: %s"
+                                % (e,))
+            for k in range(passes):
+                self._pass(gcmd, k, samples, bed, lc, meas)
+            return self._fit_touches(gcmd, mod, meas, passes, samples, bed,
+                                     lc)
+        finally:
+            if bm is not None:
+                bm.set_mesh(old)
+
+    def _touch(self, gcmd):
+        p = self._touch_params(gcmd)
+        if p["cancel"]:
+            self._cancel(gcmd)
+            return
+        if (self.iter is not None and
+                self.reactor.monotonic() - self.iter["time"] > ITER_AGE):
+            self.iter = None
+        mode = ("learn" if p["learn"] is not None else
+                "iterate" if p["iterate"] else None)
+        prev = self.iter
+        if prev is not None and (prev["mode"] != mode or
+                                 prev["learn"] != p["learn"]):
+            prev = None
+        if (mode == "iterate" and prev is not None and p["ref"] is None
+                and p["direction"] is None):
+            p["ref"], p["direction"] = prev["ref"], prev["direction"]
+        ref, pin = self._precheck(gcmd, p)
+        toolhead = self.printer.lookup_object("toolhead")
+        # the bed target a session kept from its last round: this run owns
+        # it now (no timer meanwhile) and restores the session's original
+        sess, self.bed_session = self.bed_session, None
+        self.reactor.update_timer(self._bed_timer, self.reactor.NEVER)
+        bed = _Bed(self)
+        bed0 = bed.last
+        if sess is not None and bed.last == sess["set"]:
+            bed0 = sess["orig"]
+        carry = p["bed"] if p["bed"] is not None else \
+            (prev or {}).get("bed")
+        ext0 = self._target("extruder")
+        fan0 = self._fan_speed()
+        touch_temp = self._touch_var("touch_temp", 150.0)
+        self._touching = False
+        keep = False
+        self._run("SAVE_GCODE_STATE NAME=%s\nG90" % (GCODE_STATE,))
+        try:
+            homed = toolhead.get_status(self.reactor.monotonic()).get(
+                "homed_axes", "")
+            if not all(a in homed for a in "xyz"):
+                self._run("G28")
+                homed = toolhead.get_status(self.reactor.monotonic()).get(
+                    "homed_axes", "")
+                if not all(a in homed for a in "xyz"):
+                    raise self._err(gcmd, "X, Y and Z must be homed")
+            start = tuple(toolhead.get_position()[:2])
+            self._check_leg(gcmd, ("the current position", start),
+                            ("the zero reference", ref))
+            if p["bed"] is not None:
+                bed.set(p["bed"])
+                bed.set(p["bed"], wait=True)
+                self._soak(gcmd, p["soak"])
+            self._touching = True
+            h, info = self.measure(gcmd, p["passes"], p["samples"],
+                                   p["clean"], bed)
+            bed_c = p["bed"] if p["bed"] is not None else \
+                self._temperature("heater_bed")
+            adv = self._touch_report(gcmd, p, h, info, bed_c)
+            if mode == "iterate":
+                keep = self._iterate_round(gcmd, p, prev, h, info, bed_c,
+                                           adv, carry)
+            elif mode == "learn":
+                keep = self._learn_round(gcmd, p, prev, h, info, bed_c,
+                                         carry)
+            else:
+                self._store_touch(gcmd, h, info, bed_c)
+                self._park()
+        except Exception:
+            if self._touching:
+                self._lift()
+            raise
+        finally:
+            keep_bed = (keep and bed.ok and not bed.foreign()
+                        and bed.target() != bed0)
+            self._touch_restore(gcmd, bed, bed0, ext0, fan0, touch_temp,
+                                p["clean"], keep_bed)
+            if keep_bed:
+                until = self.reactor.monotonic() + BED_HOLD
+                self.bed_session = {"orig": bed0, "set": bed.target(),
+                                    "until": until}
+                self.reactor.update_timer(self._bed_timer, until)
+
+    def _park(self):
+        self._run("G0 Z50 F900\nG0 X%.2f Y%.2f F9000" % PARK)
+
+    # iterate mode and LEARN --------------------------------------------------
+    def _advised(self, adv):
+        return [0.0 if i == adv["base"] or abs(m) < self.deadband else m
+                for i, m in enumerate(adv["moves"])]
+
+    def _followup(self, prev, h):
+        """What each advised screw did since the last round, the base's (or
+        the mean's) change taken out."""
+        old, ob, n = prev["heights"], prev["base"], len(h)
+        if ob is None:
+            dbase = (sum(h) - sum(old)) / n
+        else:
+            dbase = h[ob] - old[ob]
+        out = []
+        for i, a in enumerate(prev["moves"]):
+            if not a:
+                continue
+            c = (h[i] - old[i]) - dbase
+            line = "%s: %+.3f mm (advised %+.3f)" % (self.names[i], c, a)
+            if c * a < 0.0 and abs(c) > 0.03:
+                line += (", direction looks inverted: set cw_raises: %s"
+                         % (not self.cw_raises,))
+            elif c * a < 0.5 * a * a:
+                line += ", did not follow, check that screw"
+            out.append(line)
+        return out
+
+    def _prompt(self, gcmd, texts, buttons):
+        gcmd.respond_raw("// action:prompt_begin Bed screws")
+        for t in texts:
+            gcmd.respond_raw("// action:prompt_text %s" % (t,))
+        for label, cmd in buttons:
+            gcmd.respond_raw("// action:prompt_footer_button %s|%s"
+                             % (label, cmd))
+        gcmd.respond_raw("// action:prompt_show")
+
+    @staticmethod
+    def _bed_arg(carry):
+        return " BED=%s" % (temp_words(carry),) if carry else ""
+
+    def _iterate_round(self, gcmd, p, prev, h, info, bed_c, adv, carry):
+        """Returns whether the session goes on (the bed target is kept)."""
+        rnd = prev["round"] + 1 if prev is not None else 1
+        lines = []
+        if prev is not None:
+            lines.append("Bed screws round %d, changes since round %d:"
+                         % (rnd, prev["round"]))
+            lines += self._followup(prev, h)
+        if adv["span"] < p["tol"]:
+            moved = prev is not None
+            lines.append("level within %.2f mm" % (p["tol"],))
+            if moved:
+                lines.append("Z zero has moved with the screws: the next"
+                             " print's True Zero takes care of it; G28 Z"
+                             " before moving Z by hand")
+            self._store_touch(gcmd, h, info, bed_c, base=moved)
+            self.iter = None
+            self._park()
+            gcmd.respond_info("\n".join(lines))
+            gcmd.respond_raw("// action:prompt_end")
+            return False
+        self._store_touch(gcmd, h, info, bed_c)
+        moves = self._advised(adv)
+        self.iter = {"mode": "iterate", "round": rnd,
+                     "time": self.reactor.monotonic(), "heights": list(h),
+                     "moves": moves, "base": adv["base"], "learn": None,
+                     "ref": p["ref"], "direction": p["direction"],
+                     "bed": carry}
+        self._park()
+        again = "SCREWS_TILT_TOUCH ITERATE=1 CLEAN=0" + self._bed_arg(carry)
+        lines.append("Bed screws round %d: turn the screws as advised, then"
+                     " %s (Measure again), SCREWS_ADJUSTED (Done) or"
+                     " SCREWS_TILT_TOUCH CANCEL=1" % (rnd, again))
+        gcmd.respond_info("\n".join(lines))
+        texts = ["Round %d, span %.3f mm (level below %.2f mm):"
+                 % (rnd, adv["span"], p["tol"])]
+        texts += ["%s: %s" % (self.names[i],
+                              turn_words(m, self.pitch, self.cw_raises))
+                  for i, m in enumerate(moves) if m]
+        texts.append("Turn the screws, then Measure again")
+        self._prompt(gcmd, texts, [
+            ("Measure again", again), ("Done", "SCREWS_ADJUSTED"),
+            ("Cancel", "SCREWS_TILT_TOUCH CANCEL=1")])
+        return True
+
+    def _learn_round(self, gcmd, p, prev, h, info, bed_c, carry):
+        """LEARN=<screw>: round 1 asks for a quarter turn clockwise, round 2
+        says which way clockwise moves that corner and how far. Returns
+        whether the session goes on."""
+        i = p["learn"]
+        name = self.names[i]
+        self._store_touch(gcmd, h, info, bed_c)
+        self._park()
+        again = "SCREWS_TILT_TOUCH LEARN=%s CLEAN=0%s" % (
+            name.replace(" ", "_"), self._bed_arg(carry))
+        ask = ("Turn %s a quarter turn clockwise (seen from the side you"
+               " turn it), then Measure again" % (name,))
+        buttons = [("Measure again", again),
+                   ("Cancel", "SCREWS_TILT_TOUCH CANCEL=1")]
+        if prev is None:
+            self.iter = {"mode": "learn", "round": 1,
+                         "time": self.reactor.monotonic(),
+                         "heights": list(h), "moves": [0.0] * len(h),
+                         "base": None, "learn": i, "ref": None,
+                         "direction": None, "bed": carry}
+            gcmd.respond_info("bed screws: %s (%s)" % (ask, again))
+            self._prompt(gcmd, [ask], buttons)
+            return True
+        old = prev["heights"]
+        c = (h[i] - old[i]) - median([h[k] - old[k] for k in range(len(h))
+                                      if k != i])
+        if abs(c) < LEARN_MIN:
+            prev["time"] = self.reactor.monotonic()
+            msg = ("%s did not change (%+.3f mm): did the screw turn? %s"
+                   % (name, c, ask))
+            gcmd.respond_info("bed screws: %s (%s)" % (msg, again))
+            self._prompt(gcmd, [msg], buttons)
+            return True
+        self.iter = None
+        gcmd.respond_info(
+            "%s: %+.3f mm per quarter turn clockwise: cw_raises %s, pitch"
+            " %.2f\nNothing was written: set cw_raises and pitch in"
+            " [bed_screws] by hand. %s was turned: turn it back, or run"
+            " SCREWS_ADJUSTED" % (name, c, c > 0.0, 4.0 * abs(c), name))
+        gcmd.respond_raw("// action:prompt_end")
+        return False
+
+    def _printing(self):
+        ps = self.printer.lookup_object("print_stats", None)
+        if ps is None:
+            return False
+        state = ps.get_status(self.reactor.monotonic()).get("state")
+        return state in ("printing", "paused")
+
+    def _end_bed_session(self, gcmd, why, from_timer=False):
+        """The bed target back to what it was before the session, if it is
+        still what the session set and no print owns the bed."""
+        s, self.bed_session = self.bed_session, None
+        if not from_timer:
+            self.reactor.update_timer(self._bed_timer, self.reactor.NEVER)
+        if s is None:
+            return
+        try:
+            if self._printing() or self._target("heater_bed") != s["set"]:
+                return
+            script = "M140 S%s" % (temp_words(s["orig"]),)
+            msg = "bed screws: %s, bed heater back to %s C" % (
+                why, temp_words(s["orig"]))
+            if from_timer:
+                self.gcode.run_script(script)
+                self.gcode.respond_info(msg)
+            else:
+                self._run(script)
+                gcmd.respond_info(msg)
+        except Exception:
+            logging.exception("bed_screws: bed heater restore")
+
+    def _bed_timeout(self, eventtime):
+        s = self.bed_session
+        if s is None:
+            return self.reactor.NEVER
+        if eventtime < s["until"]:
+            return s["until"]
+        self._end_bed_session(None, "no answer for %d minutes"
+                              % (int(BED_HOLD / 60.0),), from_timer=True)
+        return self.reactor.NEVER
+
+    def _cancel(self, gcmd):
+        had = self.iter is not None or self.bed_session is not None
+        self.iter = None
+        self._end_bed_session(gcmd, "levelling cancelled")
+        gcmd.respond_info("bed screws: levelling session cancelled" if had
+                          else "bed screws: no levelling session open")
+        gcmd.respond_raw("// action:prompt_end")
+
+    def _touch_restore(self, gcmd, bed, bed0, ext0, fan0, touch_temp,
+                       clean, keep_bed=False):
+        """Heaters and fan back to how they were (a heater only when its
+        target is still what this run set; keep_bed: the bed's stays for the
+        session), then the G-code state."""
+        try:
+            if bed.ok and not keep_bed:
+                if bed.foreign():
+                    gcmd.respond_info(
+                        "SCREWS_TILT_TOUCH: the bed target was changed during"
+                        " the run (now %s C), left as it is"
+                        % (temp_words(bed.target()),))
+                elif bed0 is not None and bed.target() != bed0:
+                    bed.set(bed0)
+        except Exception:
+            logging.exception("bed_screws: bed heater restore")
+        try:
+            if (clean and ext0 is not None and ext0 != touch_temp
+                    and self._target("extruder") == touch_temp):
+                self._run("M104 S%.0f" % (ext0,))
+        except Exception:
+            logging.exception("bed_screws: extruder restore")
+        try:
+            fan = self._fan_speed()
+            if fan0 is not None and fan is not None and \
+                    abs(fan - fan0) > 0.004:
+                self._run("M106 S%d" % (int(round(fan0 * 255.0)),))
+        except Exception:
+            logging.exception("bed_screws: fan restore")
+        try:
+            self._run("RESTORE_GCODE_STATE NAME=%s" % (GCODE_STATE,))
+        except Exception:
+            logging.exception("bed_screws: G-code state restore")
+
+    def _touch_report(self, gcmd, p, h, info, bed_c):
+        adv = advice(h, self.names, self.pitch, self.cw_raises,
+                     self.deadband, p["ref"] or "auto", p["direction"])
+        lines = ["Bed screws by nozzle touch (bed %s C, %d passes%s, spread"
+                 " %d um, drift %+d um/min):" % (
+                     temp_words(bed_c) if bed_c is not None else "?",
+                     info["passes"], ", one extra" if info["extra"] else "",
+                     int(round(info["spread"] * 1000.0)),
+                     int(round(info["drift"] * 60000.0)))]
+        lines += ["  " + l for l in adv["lines"]]
+        tw = self._twist4(h)
+        line = "  span %.3f mm" % (adv["span"],)
+        if tw is not None:
+            line += ", of which twist %.3f mm" % (abs(tw),)
+        lines.append(line)
+        if p["bed"] is None:
+            lines.append("  measured at %s C; the tilt at print temperature"
+                         " can differ" % (temp_words(bed_c)
+                                          if bed_c is not None else "?",))
+        lines.append("  (directions for cw_raises %s, pitch %.2f mm)"
+                     % (self.cw_raises, self.pitch))
+        gcmd.respond_info("\n".join(lines))
+        return adv
+
+    def _store_touch(self, gcmd, h, info, bed_c, base=False):
+        tilt, _ = self._load(gcmd)
+        stamp = self._stamp()
+        tilt["touch"] = {"time": stamp,
+                         "bed": int(round(bed_c)) if bed_c is not None
+                         else None,
+                         "h": [round(v, 6) for v in h],
+                         "spread": round(info["spread"], 4)}
+        if base:
+            tilt["base"] = {"time": stamp, "reason": "SCREWS_TILT_TOUCH"}
+            tilt["flag"] = None
+        self._save(tilt)
 
 
 def load_config(config):
