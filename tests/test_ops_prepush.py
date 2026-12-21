@@ -90,6 +90,51 @@ class TestRules(PrepushTest):
         self.assertIn("assignment m.conf:1", res.stdout)
         self.assertNotIn("hunter2", res.stdout + res.stderr)
 
+    def test_assignment_non_literal_values_ignored(self):
+        # identifiers, attribute access and calls are code, not secrets
+        self.commit("pi/k1pi/config.py", "".join([
+            '            telegram_token=env_str(\n',
+            '            telegram_token=env_str(environ, "K1PI_TELEGRAM_TOKEN",'
+            ' d.telegram_token),\n',
+            '            x_token=env_str(environ, "K1PI_X_TOKEN", d.x_token),\n',
+            '            api_key=env_str(environ, "K1PI_MOONRAKER_API_KEY",'
+            ' d.api_key),\n',
+            '    tok' + 'en = cfg.token\n',
+            '    secret = self.settings.get_secret(name)\n',
+            '    tok' + 'en = cfg_token_value\n',
+            '    f(tok' + 'en=default_token_value, x=1)\n',
+        ]))
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_assignment_quoted_literal_blocked(self):
+        self.commit("c.py", "".join([
+            "x = 1\n",
+            "    api" + "_key = 'hunter2hunter2'\n",
+            "    f(tok" + 'en="hunter3hunter3", x=1)\n',
+            '    telegram_tok' + 'en = "hunter4hunter4"\n',
+        ]))
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 1)
+        for n in (2, 3, 4):
+            self.assertIn("assignment c.py:%d" % n, res.stdout)
+        self.assertNotIn("assignment c.py:1", res.stdout)
+        self.assertNotIn("hunter", res.stdout + res.stderr)
+
+    def test_assignment_unquoted_literal_in_config_blocked(self):
+        self.commit("m.cfg", "[x]\ntok" + "en: hunter2hunter2\n")
+        self.commit("s.sh", "TOK" + "EN=hunter2hunter2\n")
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("assignment m.cfg:2", res.stdout)
+        self.assertIn("assignment s.sh:1", res.stdout)
+
+    def test_assignment_placeholder_and_expansion_ignored(self):
+        self.commit("t.py", "n(settings(tok" + 'en="tk_placeholder"), x)\n'
+                    "TOK" + 'EN="$K1PI_TOKEN_VALUE"\n')
+        res = self.scan_new()
+        self.assertEqual(res.returncode, 0, res.stdout)
+
     def test_moonraker_placeholder_allowed(self):
         self.commit("notifier.conf", "url: {secrets.k1max_notify.url}\n"
                     "api" + "_key: {secrets.x.y}\n")

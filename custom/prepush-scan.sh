@@ -19,7 +19,8 @@ TAB=$(printf '\t')
 FOUND=0
 
 # rule|flags|ERE, matched against "<path>:<line>:<added text>"; every rule but
-# wifi-psk is anchored to the text part, so a path never matches
+# wifi-psk is anchored to the text part, so a path never matches. Flag "a":
+# case-insensitive, and a hit counts only when literal_assign keeps it
 rules() {
     cat << EOF
 private-key||-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----
@@ -31,7 +32,7 @@ google-api-key||AIza[0-9A-Za-z_-]{35}
 telegram-bot-token||[0-9]{8,10}:[A-Za-z0-9_-]{35}
 ntfy-token||tk_[a-z0-9]{29}
 jwt||eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}
-assignment|-i|(password|passwd|secret|token|api_?key)[ $TAB]*[:=][ $TAB]*['"]?[^ $TAB'"{}]{8,}
+assignment|a|(password|passwd|secret|token|api_?key)[ $TAB]*[:=][ $TAB]*['"]?[^ $TAB'"{}]{8,}
 wifi-psk|^|^[^:]*:[0-9]+:[ $TAB]*psk=
 EOF
 }
@@ -72,17 +73,62 @@ added_lines() {
     '
 }
 
+# stdin: "<path>:<line>:<text>" lines that matched the assignment rule ->
+# only those where a key is given a literal: a quoted string, or an unquoted
+# value in a non-Python file. Not literals: calls (x_token=env_str(...)),
+# attribute access (token = cfg.token), bare identifiers in .py files,
+# shell expansions ("$TOKEN_VAR") and placeholders ("tk_placeholder").
+literal_assign() {
+    awk '
+        function literal(v, py,    q, id, c, val) {
+            q = substr(v, 1, 1)
+            if (q == "\"" || q == "\047") {
+                v = substr(v, 2)
+            } else {
+                q = ""
+                if (match(v, /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*/)) {
+                    id = substr(v, 1, RLENGTH)
+                    c = substr(v, RLENGTH + 1, 1)
+                    if (c == "(") return 0                       # call
+                    if (c == "" || c ~ /[] \t,);#]/) {
+                        if (index(id, ".")) return 0             # attribute
+                        if (py) return 0                         # identifier
+                    }
+                }
+            }
+            if (substr(v, 1, 1) == "$") return 0                 # expansion
+            match(v, /^[^ \t\047"{}]*/)
+            val = substr(v, 1, RLENGTH)
+            if (length(val) < 8) return 0
+            if (val ~ /placeholder|example|changeme|dummy|redacted/) return 0
+            return 1
+        }
+        {
+            if (!match($0, /^[^:]*:[0-9]+:/)) next
+            path = substr($0, 1, RLENGTH)
+            t = tolower(substr($0, RLENGTH + 1))
+            py = (path ~ /\.py:[0-9]+:$/)
+            while (match(t, /(password|passwd|secret|token|api_?key)[ \t]*[:=][ \t]*/)) {
+                t = substr(t, RSTART + RLENGTH)
+                if (literal(t, py)) { print; next }
+            }
+        }
+    '
+}
+
 # check the added lines in $TMPD/added and the names in $TMPD/names
 check() {
     rules > "$TMPD/rules"
     while IFS='|' read -r rule flags pat; do
         [ -n "$rule" ] || continue
+        filter="cat"
         case "$flags" in
             ^) flags= ;;
+            a) flags=-i filter=literal_assign pat="^[^:]*:[0-9]+:.*($pat)" ;;
             *) pat="^[^:]*:[0-9]+:.*($pat)" ;;
         esac
         # shellcheck disable=SC2086
-        grep -E $flags -e "$pat" "$TMPD/added" 2> /dev/null |
+        grep -E $flags -e "$pat" "$TMPD/added" 2> /dev/null | $filter |
             grep -v 'prepush-scan:allow' | cut -d: -f1,2 | sort -u > "$TMPD/hits"
         while IFS= read -r hit; do
             echo "prepush-scan: $rule $hit"
