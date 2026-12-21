@@ -19,6 +19,8 @@ ZIP_NAME = "K1Max-Tuned-OrcaSlicer-profiles.zip"
 KINDS = ("machine", "process", "filament")
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 
+# Moonraker upload target of every printer; for another printer change it here
+PRINT_HOST = "10.0.1.28:7125"
 VERSION = "2.3.2.75"          # preset format version of the user's existing presets
 BRAND = "K1 Max Tuned"
 
@@ -95,42 +97,42 @@ MATERIALS = {
     # Kalico MPC feed-forward uses density/heat capacity; M141 sets the
     # temperature at which the chamber fan starts (pellcorp temperature_fan)
     "PLA":  dict(parent="Creality Generic PLA @K1-all", nozzle=220, bed=60, density=1.25, heat=1.8,
-                 vol=20, pa=0.04, chamber=35, aux=70, fan=(100, 100), flow=0.98),
+                 vol=20, pa=0.04, chamber=35, aux=70, fan=(100, 100)),
     "PETG": dict(parent="Creality Generic PETG @K1-all", nozzle=250, bed=70, density=1.27, heat=1.8,
-                 vol=12, pa=0.046, chamber=40, aux=0, fan=(30, 80), flow=0.99),
+                 vol=12, pa=0.046, chamber=40, aux=0, fan=(30, 80)),
     # PLA variants
     "PLA Rapid": dict(parent="Creality Generic PLA High Speed @K1-all", nozzle=225, bed=60, density=1.24, heat=1.8,
-                 vol=23, pa=0.04, chamber=35, aux=70, fan=(100, 100), flow=0.98),
+                 vol=23, pa=0.04, chamber=35, aux=70, fan=(100, 100)),
     "PLA Silk": dict(parent="Creality Generic PLA Silk @K1-all", nozzle=220, bed=60, density=1.24, heat=1.8,
-                 vol=8, pa=0.04, chamber=35, aux=70, fan=(100, 100), flow=0.98),
+                 vol=8, pa=0.04, chamber=35, aux=70, fan=(100, 100)),
     "PLA+":     dict(parent="Creality Generic PLA @K1-all", nozzle=225, bed=60, density=1.24, heat=1.8,
-                 vol=18, pa=0.04, chamber=35, aux=70, fan=(100, 100), flow=0.98),
+                 vol=18, pa=0.04, chamber=35, aux=70, fan=(100, 100)),
     "PLA Matte": dict(parent="Creality Generic PLA Matte @K1-all", nozzle=220, bed=60, density=1.24, heat=1.8,
-                 vol=18, pa=0.04, chamber=35, aux=70, fan=(100, 100), flow=0.98),
+                 vol=18, pa=0.04, chamber=35, aux=70, fan=(100, 100)),
     # PETG variants (Creality has none; Rapid = the Elegoo Rapid PETG that printed the Benchy).
     # Max flow: the stock hotend can't melt PETG at 18mm3/s (large solid layers
     # got gaps on layer 2, 2026-09-29), so these are safe values; measure yours
     # with Orca's max volumetric speed test
     # PA 0.046: Orca PA test on PETG Rapid, 0.4 nozzle, 2026-09-28 (0.040-0.052 all looked good)
     "PETG Rapid": dict(parent="Creality Generic PETG @K1-all", nozzle=250, bed=70, density=1.27, heat=1.8,
-                 vol=14, pa=0.046, chamber=40, aux=0, fan=(30, 80), flow=0.99),
+                 vol=14, pa=0.046, chamber=40, aux=0, fan=(30, 80)),
     "PETG Silk": dict(parent="Creality Generic PETG @K1-all", nozzle=245, bed=70, density=1.27, heat=1.8,
-                 vol=8, pa=0.046, chamber=40, aux=0, fan=(30, 60), flow=0.99),
+                 vol=8, pa=0.046, chamber=40, aux=0, fan=(30, 60)),
     "PETG+":    dict(parent="Creality Generic PETG @K1-all", nozzle=245, bed=70, density=1.27, heat=1.8,
-                 vol=12, pa=0.046, chamber=40, aux=0, fan=(30, 80), flow=0.99),
+                 vol=12, pa=0.046, chamber=40, aux=0, fan=(30, 80)),
     "PETG Matte": dict(parent="Creality Generic PETG @K1-all", nozzle=245, bed=70, density=1.27, heat=1.8,
-                 vol=11, pa=0.046, chamber=40, aux=0, fan=(30, 70), flow=0.99),
+                 vol=11, pa=0.046, chamber=40, aux=0, fan=(30, 70)),
     # for the Speed Benchy processes: fast PLA pushed to the stock K1 hotend's
     # rated maximum (32mm3/s, needs 255C), every fan flat out, 1s layer time
     "PLA Speed Benchy": dict(parent="Creality Generic PLA High Speed @K1-all", nozzle=255, bed=60, density=1.24, heat=1.8,
-                 vol=32, pa=0.03, chamber=35, aux=100, fan=(100, 100), flow=0.98,
+                 vol=32, pa=0.03, chamber=35, aux=100, fan=(100, 100),
                  printers=[printer_name(0.4), printer_name(0.8), printer_name(1.0)],
                  extra={"nozzle_temperature_initial_layer": ["250"], "slow_down_layer_time": ["1"],
                         "slow_down_min_speed": ["20"], "close_fan_the_first_x_layers": ["1"]}),
     "ABS":  dict(parent="Creality Generic ABS @K1-all", nozzle=260, bed=100, density=1.04, heat=1.6,
-                 vol=16, pa=0.04, chamber=60, aux=0, fan=(0, 30), flow=0.98, chamber_soak=45),
+                 vol=16, pa=0.04, chamber=60, aux=0, fan=(0, 30), chamber_soak=45),
     "ASA":  dict(parent="Creality Generic ASA @K1-all", nozzle=260, bed=100, density=1.07, heat=1.6,
-                 vol=16, pa=0.04, chamber=60, aux=0, fan=(0, 30), flow=0.98, chamber_soak=45),
+                 vol=16, pa=0.04, chamber=60, aux=0, fan=(0, 30), chamber_soak=45),
 }
 
 def tier_makes_sense(n, h, tier, nozzle):
@@ -176,7 +178,7 @@ BED_EXCLUDE = ["130x293", "170x293", "170x300", "130x300"]
 # Creality parent in the base snapshot, which must not contain these keys.
 MACHINE_OVERRIDE_KEYS = (
     "type", "name", "inherits", "from", "instantiation", "version",
-    "printer_settings_id", "print_host", "printer_agent", "printer_extruder_id",
+    "printer_settings_id", "printer_variant", "print_host", "printer_agent", "printer_extruder_id",
     "printer_extruder_variant", "nozzle_diameter", "min_layer_height",
     "max_layer_height", "retraction_length", "retraction_speed",
     "deretraction_speed", "z_hop", "printable_area", "bed_exclude_area",
@@ -197,7 +199,7 @@ def load_base(path=BASE_FILE):
 
 # ---------------------------------------------------------------- machines
 user_host = {
-    "print_host": "10.0.1.129:7125",
+    "print_host": PRINT_HOST,
     "printer_agent": "moonraker",
     "printer_extruder_id": ["1"],
     "printer_extruder_variant": ["Direct Drive Standard"],
@@ -216,6 +218,9 @@ def build_machines(base):
             "instantiation": "true",
             "version": VERSION,
             "printer_settings_id": name,
+            # Orca matches nozzle-specific presets on this; the parents carry
+            # the parent's nozzle (0.4 on the 0.2 printer, 0.8 on the 1.0)
+            "printer_variant": "%.1f" % n,
             **user_host,
             "nozzle_diameter": [fmt(n)],
             "min_layer_height": [fmt(p["layers"][0])],
@@ -402,7 +407,9 @@ def build_filaments():
             "supertack_plate_temp": [bed], "supertack_plate_temp_initial_layer": [bed],
             "filament_density": [fmt(m["density"])],
             "filament_max_volumetric_speed": [str(m["vol"])],
-            "filament_flow_ratio": [fmt(m["flow"])],
+            # 1: the printer applies the flow measured by LIDAR_FLOW_CALIBRATION
+            # itself (M221 at START_PRINT); a ratio here would correct twice
+            "filament_flow_ratio": ["1"],
             "enable_pressure_advance": ["1"],
             "pressure_advance": [fmt(m["pa"])],
             "fan_min_speed": [str(m["fan"][0])],

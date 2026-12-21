@@ -71,7 +71,6 @@
             "extruder_clearance_radius": "65",
             "extruder_clearance_height_to_rod": "45",
             "extruder_clearance_height_to_lid": "101",
-            "printer_variant": "0.4",
             "retraction_minimum_travel": [
                 "1"
             ],
@@ -210,7 +209,6 @@
             "extruder_clearance_radius": "65",
             "extruder_clearance_height_to_rod": "45",
             "extruder_clearance_height_to_lid": "101",
-            "printer_variant": "0.6",
             "retraction_minimum_travel": [
                 "2"
             ],
@@ -357,7 +355,6 @@
             "extruder_clearance_radius": "65",
             "extruder_clearance_height_to_rod": "45",
             "extruder_clearance_height_to_lid": "101",
-            "printer_variant": "0.8",
             "retraction_minimum_travel": [
                 "2"
             ],

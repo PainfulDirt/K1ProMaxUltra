@@ -8,7 +8,7 @@ In OrcaSlicer: **File → Import → Import Configs…**, then choose `K1Max-Tun
 
 Then select the printer **K1 Max Tuned (0.4 nozzle)** (or the nozzle you have fitted). Only the processes and filaments that match that nozzle are shown.
 
-The printers are **standalone**: they contain the full *Creality K1 Max* base settings (bed shape, thumbnails, limits) and the Moonraker upload to `10.0.1.129:7125`, but don't link to Creality's presets. So only these profiles appear in their dropdowns, not Creality's own ones (the 0.2 printer used to offer Creality's 0.4-nozzle presets).
+The printers are **standalone**: they contain the full *Creality K1 Max* base settings (bed shape, thumbnails, limits) and the Moonraker upload to `10.0.1.28:7125` (for another printer, change `PRINT_HOST` in `make_profiles.py` and regenerate), but don't link to Creality's presets. So only these profiles appear in their dropdowns, not Creality's own ones (the 0.2 printer used to offer Creality's 0.4-nozzle presets).
 
 ## Bed keep-out zones
 
@@ -89,14 +89,15 @@ For fun and bragging rights. Use them with the **`PLA Speed Benchy @K1 Max Tuned
 - **Filament start G-code:**
   - `MPC_SET` gives Kalico's MPC hotend control the material's density and heat capacity.
   - `M141` sets the temperature at which the chamber fan kicks in: PLA 35 °C, PETG 40 °C, ABS/ASA 60 °C (so the chamber stays warm).
-- **PETG** uses what printed your good Benchy: 250 °C nozzle, 70 °C bed, flow 0.99. PA is 0.046, from your PA test.
+- **PETG** uses what printed your good Benchy: 250 °C nozzle, 70 °C bed. PA is 0.046, from your PA test.
+- **Flow ratio is 1.0 for every filament.** The printer applies the flow measured by `LIDAR_FLOW_CALIBRATION` itself, as M221 at print start (tuning.cfg:507-511), so a ratio in Orca would correct the flow twice.
 - **0.2 nozzle:** Arachne walls, and gap fill only on top and bottom surfaces. Orca 2.4.2's gap fill between walls fails on some models at 0.06 and 0.08 mm layers with this nozzle.
 
 ## Still needs calibrating (Orca → Calibration menu)
 
 - **Pressure advance for each nozzle size.** The PA values are for the 0.4 nozzle. The other nozzles need their own values.
 - **Max volumetric speed.** The starting values are PLA 20, PETG 12 (Rapid 14), ABS/ASA 16 mm³/s. PETG Rapid at 18 mm³/s left gaps on the second layer of big flat parts (the first layer is slow, so it looks perfect), so PETG was lowered to safe values. These, not the speed settings, are what limit the 0.8 and 1.0 nozzles, so the Orca max-flow test is worth doing if you use those nozzles a lot.
-- **Flow ratio** for each filament brand.
+- **Flow** for each filament brand: measure it on the printer (`LIDAR_FLOW_CALIBRATION`), not with Orca's flow calibration. Orca's flow ratio stays 1.0.
 
 ## Testing
 

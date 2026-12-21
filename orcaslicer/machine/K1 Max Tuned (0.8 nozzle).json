@@ -68,7 +68,6 @@
     "extruder_clearance_radius": "65",
     "extruder_clearance_height_to_rod": "45",
     "extruder_clearance_height_to_lid": "101",
-    "printer_variant": "0.8",
     "retraction_minimum_travel": [
         "2"
     ],
@@ -151,7 +150,8 @@
     "instantiation": "true",
     "version": "2.3.2.75",
     "printer_settings_id": "K1 Max Tuned (0.8 nozzle)",
-    "print_host": "10.0.1.129:7125",
+    "printer_variant": "0.8",
+    "print_host": "10.0.1.28:7125",
     "printer_agent": "moonraker",
     "printer_extruder_id": [
         "1"
