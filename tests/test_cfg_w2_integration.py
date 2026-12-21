@@ -71,6 +71,12 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(secs[-1], "hotend_guard")
         self.assertEqual(secs[-2], "start_report")
 
+    def test_bed_screws_plugin_may_override_stock_module(self):
+        # Klipper ships klippy/extras/bed_screws.py; Kalico refuses a plugin
+        # of the same name unless allow_plugin_override is set
+        self.assertEqual(section("danger_options")["allow_plugin_override"],
+                         "True")
+
     def test_keep_out_comment(self):
         self.assertNotIn("# Every G-code move into or through a zone is "
                          "refused before anything moves.\n", TUNING)
