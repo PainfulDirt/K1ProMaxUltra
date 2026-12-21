@@ -15,8 +15,11 @@
 # gets a "!!" line, and when a print is running it is paused (pause_resume,
 # PAUSE, heater off again, _NOTIFY LEVEL=error when that macro exists). The
 # count then starts again, but one incident trips once: a check that tripped
-# trips again only after a good reading or after the extruder was heated again
-# (RESUME). The sensor names are fixed; a missing fan or sensor switches its
+# trips again only after a good reading, or after the extruder was heated
+# again once the print has paused and resumed (RESUME) or outside a print.
+# Heated again while the print still runs (START_PRINT holds the G-code mutex
+# the PAUSE waits for): the heater is switched off again at every poll. The
+# sensor names are fixed; a missing fan or sensor switches its
 # check off with one console line. A fan whose rpm is None at ready (no
 # tachometer) starts with the fan check off (one line) and switches it on
 # (one line) when it reports an rpm.
@@ -76,6 +79,8 @@ class HotendGuard:
         # run); it trips again only after a good reading, or ("off") once the
         # extruder is heated again
         self.latched = dict((c, None) for c in CHECKS)
+        # an "off" latch saw the print paused (its RESUME may clear it)
+        self.saw_pause = dict((c, False) for c in CHECKS)
         self.readings = {"rpm": None, "fan_speed": None,
                          "nozzle_mcu_temp": None, "mcu_temp": None}
         self.peaks = {"nozzle_mcu_temp": None, "mcu_temp": None}
@@ -148,13 +153,54 @@ class HotendGuard:
             logging.exception("hotend_guard: no extruder target")
             return None
 
+    def _print_state(self, eventtime):
+        """(print_stats state or None, paused)."""
+        state = None
+        try:
+            ps = self.printer.lookup_object("print_stats", None)
+            if ps is not None:
+                state = ps.get_status(eventtime).get("state")
+        except Exception:
+            logging.exception("hotend_guard: no print state")
+        paused = state == "paused"
+        try:
+            pr = self.printer.lookup_object("pause_resume", None)
+            if pr is not None and pr.get_status(eventtime).get("is_paused"):
+                paused = True
+        except Exception:
+            logging.exception("hotend_guard: no pause state")
+        return state, paused
+
+    def _unlatch(self, check):
+        self.latched[check] = None
+        self.saw_pause[check] = False
+
     def _check_all(self, eventtime):
         target = self._heater_target(eventtime)
-        for c in CHECKS:
-            if self.latched[c] == "off" and target is not None and target > 0:
-                # heated again (RESUME): a new incident may trip
-                self.latched[c] = None
+        if any(self.latched[c] == "off" for c in CHECKS):
+            state, paused = self._print_state(eventtime)
+            reoff = False
+            for c in CHECKS:
+                if self.latched[c] != "off":
+                    continue
+                if paused:
+                    self.saw_pause[c] = True
+                    continue
+                if target is None or target <= 0:
+                    continue
+                if state == "printing" and not self.saw_pause[c]:
+                    # heated again before the pause ran: still the same
+                    # incident, the heater stays off
+                    reoff = True
+                    continue
+                # heated again after RESUME or outside a print: a new
+                # incident may trip
+                self._unlatch(c)
                 self.bad[c] = 0
+            if reoff:
+                logging.warning("hotend_guard: extruder heated again before"
+                                " the pause, switched off again")
+                self._heater_off()
         if self._rpm_pending:
             self._rpm_appeared(eventtime)
         if self.active["rpm"]:
@@ -214,7 +260,7 @@ class HotendGuard:
     def _count(self, eventtime, check, is_bad, what, value):
         if not is_bad:
             self.bad[check] = 0
-            self.latched[check] = None
+            self._unlatch(check)
             return
         self.bad[check] += 1
         if self.bad[check] < self.bad_readings:
@@ -312,6 +358,7 @@ class HotendGuard:
                 self.overrides = {}
                 self.act = True
                 self.latched = dict((c, None) for c in CHECKS)
+                self.saw_pause = dict((c, False) for c in CHECKS)
                 gcmd.respond_info("Hotend guard: test limits cleared")
                 return
             ov = dict(self.overrides)
@@ -333,6 +380,7 @@ class HotendGuard:
         self.act = bool(act)
         self.bad = dict((c, 0) for c in CHECKS)
         self.latched = dict((c, None) for c in CHECKS)
+        self.saw_pause = dict((c, False) for c in CHECKS)
         gcmd.respond_info(
             "Hotend guard (test): min %.0f rpm, toolhead MCU max %.0f C, main"
             " MCU max %.0f C, %s, until CLEAR=1 or a restart" % (
