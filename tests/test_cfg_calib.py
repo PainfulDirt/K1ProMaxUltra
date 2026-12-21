@@ -259,6 +259,18 @@ class SaveTests(unittest.TestCase):
                                     "backing up printer.cfg, then saving "
                                     "(Klipper restarts)'"), arm)
 
+    def test_commit_armed_before_belt_graph(self):
+        # review fix: RUN_SHELL_COMMAND can raise (a missing script), which
+        # ends the rest of the script. The commit timer and the backup come
+        # first, so a failing belt graph can't keep the results unsaved
+        p = merged(self.idle_pending(extra=BACKUP), {"save_variables": {
+            "variables": {"cal_belts_pending": 1}}})
+        L = lines("delayed_gcode _CALIB_SAVE", p)
+        arm = index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT")
+        backup = index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg")
+        graph = index_of(L, "RUN_SHELL_COMMAND CMD=k1_graph_belts")
+        self.assertTrue(0 <= arm < backup < graph, L)
+
     def test_save_without_backup_section(self):
         # tuning.cfg has the section since W4 Task 11: drop it to test the guard
         p = self.idle_pending()
