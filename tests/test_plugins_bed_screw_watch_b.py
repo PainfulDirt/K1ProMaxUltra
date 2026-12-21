@@ -254,6 +254,34 @@ class HappyPathTest(unittest.TestCase):
         self.assertLess(i, env.gcode.lines.index("PROBE_RETRY SAMPLES=3"
                                                  " SAMPLES_RESULT=median"))
 
+    def test_clean_restores_extruder_after_failed_wipe(self):
+        # M4 finding 5: a wipe that failed hot leaves another target than
+        # touch_temp; the run still turns the heater back to what it found
+        env = Env()
+
+        def wipe(line):
+            env.wipes += 1
+            env.extruder.heater.set_temp(240.0)
+        env.gcode.handlers = [(k, f) for k, f in env.gcode.handlers
+                              if k != "_TOUCH_NOZZLE_WIPE"]
+        env.gcode.on("_TOUCH_NOZZLE_WIPE", wipe)
+        env.touch(CLEAN=1)
+        self.assertEqual(env.extruder.heater.target_temp, 0.0)
+
+    def test_tripped_heater_not_turned_back_on(self):
+        # a heater someone turned off (hotend_guard) stays off
+        env = Env()
+        env.extruder.heater.set_temp(200.0)
+
+        def wipe(line):
+            env.wipes += 1
+            env.extruder.heater.set_temp(0.0)
+        env.gcode.handlers = [(k, f) for k, f in env.gcode.handlers
+                              if k != "_TOUCH_NOZZLE_WIPE"]
+        env.gcode.on("_TOUCH_NOZZLE_WIPE", wipe)
+        env.touch(CLEAN=1)
+        self.assertEqual(env.extruder.heater.target_temp, 0.0)
+
     def test_clean_hot_nozzle_cools_with_floor(self):
         env = Env()
         env.extruder.heater.temp = 230.0

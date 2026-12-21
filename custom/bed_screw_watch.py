@@ -1812,8 +1812,12 @@ class BedScrews:
         except Exception:
             logging.exception("bed_screw_watch: bed heater restore")
         try:
-            if (clean and ext0 is not None and ext0 != touch_temp
-                    and self._target("extruder") == touch_temp):
+            # with clean the wipe sets its own temperatures (a failed one
+            # may leave the wipe or cool temperature): back to ext0, but a
+            # heater turned off meanwhile (hotend_guard) is not turned on
+            cur = self._target("extruder")
+            if (clean and ext0 is not None and cur is not None
+                    and cur != ext0 and (cur > 0.0 or ext0 <= 0.0)):
                 self._run("M104 S%.0f" % (ext0,))
         except Exception:
             logging.exception("bed_screw_watch: extruder restore")

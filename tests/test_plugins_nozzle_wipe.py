@@ -77,6 +77,45 @@ class TestTemp(unittest.TestCase):
         self.assertEqual(r.temp_lines()[-1], "M104 S0")
 
 
+class TestWipeFailure(unittest.TestCase):
+    """M4 finding 5: a wipe failing after the heat step leaves the hotend at
+    AFTER_TEMP, not at the wipe or cool temperature."""
+
+    def test_failure_after_heat_sets_after_temp(self):
+        r = Rig()
+
+        def boom(line):
+            raise command_error("extruder jammed")
+        r.gcode.on("G1 E", boom)
+        r.cmd("NOZZLE_WIPE", TEMP="240", AFTER_TEMP="150")
+        self.assertTrue(any(m.startswith("Nozzle wipe skipped")
+                            for m in r.gcode.responses))
+        fail_at = max(i for i, l in enumerate(r.gcode.lines)
+                      if l.startswith("G1 E"))
+        after = [l for l in r.gcode.lines[fail_at + 1:]
+                 if l.startswith(("M104", "M109", "TEMPERATURE_WAIT"))]
+        self.assertEqual(after, ["M109 S150"])
+
+    def test_failing_temp_on_error_path_is_reported(self):
+        r = Rig()
+        failed = []
+
+        def boom(line):
+            failed.append(line)
+            raise command_error("extruder jammed")
+
+        def heater(line):
+            if failed:
+                raise command_error("heater extruder not heating")
+        r.gcode.on("G1 E", boom)
+        r.gcode.on("M109 S150", heater)
+        r.cmd("NOZZLE_WIPE", TEMP="240", AFTER_TEMP="150")
+        self.assertTrue(any("extruder jammed" in m
+                            for m in r.gcode.responses), r.gcode.responses)
+        self.assertTrue(any("not heating" in m for m in r.gcode.responses),
+                        r.gcode.responses)
+
+
 class TestPress(unittest.TestCase):
     def test_press_subtracts_gcode_offset(self):
         r = Rig(z_offset=0.15)

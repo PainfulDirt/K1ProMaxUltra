@@ -257,6 +257,13 @@ class NozzleWipe:
         except self.printer.command_error as e:
             gcmd.respond_info("Nozzle wipe skipped: %s" % (e,))
             self._run("G90\nG0 Z5 F900\nM106 S0")
+            # it may have failed hot (wipe or cool temperature): the next
+            # step (the True Zero touch) expects AFTER_TEMP
+            try:
+                self._temp(gcmd.get_float("AFTER_TEMP", self.touch_temp))
+            except self.printer.command_error as e2:
+                gcmd.respond_info("Nozzle wipe: AFTER_TEMP not reached: %s"
+                                  % (e2,))
 
     cmd_NOZZLE_PREWIPE_DATA_help = (
         "Data only: touch X Y with the load cells (not homing), then the"
