@@ -54,7 +54,8 @@ if command -v shellcheck >/dev/null 2>&1; then
     : > "$TMP/sc"
     while IFS= read -r f; do
         # file:line:col: severity: message [SCxxxx] -> file: severity: ...
-        shellcheck -s sh -f gcc "$f" 2>&1 |
+        # -x: follow "# shellcheck source=custom/k1max-lib.sh" (paths from the repo root)
+        shellcheck -x -s sh -f gcc "$f" 2>&1 |
             sed 's/^\([^:]*\):[0-9][0-9]*:[0-9][0-9]*: /\1: /' >> "$TMP/sc"
     done < "$TMP/sh"
     if [ -f "$BASELINE" ]; then
