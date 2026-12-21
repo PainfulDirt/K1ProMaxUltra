@@ -172,6 +172,23 @@ class TestCleanup(CleanupTest):
         self.assertLess(out.index("older.gcode"), out.index("0.2mm.gcode"))
         self.assertIn("free now 10 MB", out)
 
+    def test_gcode_thumbs_of_other_files_kept(self):
+        # review finding 10: benchy.gcode's thumbnails only
+        self.put(GC + "/benchy.gcode", days=40)
+        own = [self.put(GC + "/.thumbs/benchy-%s.png" % s, days=40)
+               for s in ("32x32", "300x300")]
+        others = [self.put(GC + "/.thumbs/benchy-v2-300x300.png", days=40),
+                  self.put(GC + "/.thumbs/benchy-2-v2-300x300.png", days=40),
+                  self.put(GC + "/.thumbs/benchy-1x2x3.png", days=40)]
+        self.put(GC + "/benchy-v2.gcode", days=5)
+        self.put(GC + "/benchy-2-v2.gcode", days=5)
+        res = self.run_clean(K1MAX_FREE_MB="10")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for p in own:
+            self.assertFalse(self.fr.exists(p), p)
+        for p in others:
+            self.assertTrue(self.fr.exists(p), p)
+
     def test_dry_run_deletes_nothing(self):
         paths = [self.put(LOGS + "/klippy.log.2026-12-10", days=10),
                  self.put(GC + "/old.gcode", days=40)]

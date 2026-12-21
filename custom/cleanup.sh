@@ -129,8 +129,15 @@ clean_gcodes() {
         remove "$f"
         d=$(dirname "$f")
         b=$(basename "$f" .gcode)
-        for t in "$d/.thumbs/$b"-*.png; do
-            [ -f "$t" ] && remove "$t"
+        # only <name>-<W>x<H>.png: not the thumbnails of <name>-v2.gcode
+        for t in "$d/.thumbs/$b"-[0-9]*x[0-9]*.png; do
+            [ -f "$t" ] || continue
+            wh=${t#"$d/.thumbs/$b-"}
+            wh=${wh%.png}
+            case $wh in
+                *[!0-9x]*|*x*x*) continue ;;
+            esac
+            remove "$t"
         done
         space_low || break
     done < "$TMPF"
