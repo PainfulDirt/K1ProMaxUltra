@@ -34,7 +34,7 @@ import time
 import lidar   # the shared reduction / analysis code (lidar.py)
 # (lidar.py put its own directory, lidar_checks', on sys.path)
 from lidar_checks import safe_name, BadName, corrmap_migrate, \
-    plate_debris  # noqa: E402
+    plate_debris, surface_height, layer_verdict  # noqa: E402
 
 ETX = b"\x03"
 NAN = float("nan")
@@ -249,7 +249,9 @@ class Service:
     def handle(self, req):
         try:
             for k in NAME_KEYS:
-                if k in req:
+                # (trend_page's "mesh" is the mesh itself, not a name)
+                if k in req and not (k == "mesh" and
+                                     req.get("cmd") == "trend_page"):
                     req[k] = safe_name(req[k], k)
             return self._handle(req)
         except BadName as e:
@@ -584,6 +586,10 @@ class Service:
             return self.plate_check(req)
         if cmd == "purge_analyze":
             return self.purge_analyze(req)
+        if cmd == "layer_analyze":
+            return self.layer_analyze(req)
+        if cmd == "trend_page":
+            return self.trend_page(req)
         if cmd == "benchmark_save":
             # MESH_BENCHMARK: the run as JSON + an HTML page, kept per run
             d = os.path.join(self.data_dir, "benchmarks")
@@ -723,6 +729,47 @@ class Service:
                 "coverage": cov if _finite(cov) else None,
                 "cells": res.get("cells"), "reason": res.get("reason")}
 
+    # layer_analyze (FL5): the layer check's strips, one per object
+    LAYER_SCANS = re.compile(r"layer_s\d+\Z")
+    LAYER_MAX_OBJECTS = 64
+
+    def layer_analyze(self, req):
+        """The layer check: per object (req["objects"]: [{"name", "scan"}],
+        a strip along Y through its middle) the surface heights along the
+        line centre (lidar_checks.surface_height with req["nozzle_z"], the
+        nozzle's height in the scan, and req["zero"], the LiDAR distance
+        with the nozzle on the plate) and lidar_checks.layer_verdict
+        against req["top"]. A scan that is not here or not ended gives
+        "no_data". -> {"ok": True, "job", "objects": [{"name", "verdict",
+        "median", "rows"}]}"""
+        objs = req.get("objects")
+        if not isinstance(objs, list) or len(objs) > self.LAYER_MAX_OBJECTS \
+                or not all(isinstance(o, dict) for o in objs):
+            return {"ok": False, "error": "layer_analyze: objects must be a"
+                    " list of objects (at most %d)" % (
+                        self.LAYER_MAX_OBJECTS,)}
+        for k in ("nozzle_z", "zero", "top"):
+            if not _finite(req.get(k)):
+                return {"ok": False, "error": "layer_analyze: bad %s %r"
+                        % (k, req.get(k))}
+        nz, zero, top = (float(req[k]) for k in ("nozzle_z", "zero", "top"))
+        out = []
+        for o in objs:
+            name, scan = o.get("name"), o.get("scan")
+            s = self.scans.get(scan) if isinstance(scan, str) and \
+                self.LAYER_SCANS.match(scan) else None
+            heights = []
+            if s is not None and s.get("raw") is None:
+                for h in lidar.strip_column(s["rows"]):
+                    lidar._tick()
+                    if h == h:       # -distance; NaN: nothing seen
+                        heights.append(surface_height(-h, nz, zero))
+            verdict, med = layer_verdict(heights, top)
+            out.append({"name": str(name), "verdict": verdict,
+                        "median": None if med is None else round(med, 4),
+                        "rows": len(heights)})
+        return {"ok": True, "job": req.get("job"), "objects": out}
+
     # trend_log (FL6/FL7): one JSON line per record in trend/<kind>.jsonl
     TREND_KINDS = ("preflight", "soak", "plate", "purge", "layer", "vars")
     TREND_MAX_REC = 16 * 1024
@@ -757,6 +804,59 @@ class Service:
                 f.write(data[cut + 1:] if cut >= 0 else b"")
             os.replace(tmp, path)
         return {"ok": True}
+
+    # trend_page (FL6): the page, made on the Pi only
+    TREND_PAGE = "trend.html"
+    TREND_PAGE_MODE = 0o640       # group k1lidar (the service's) reads it
+    TREND_MESH_MAX = 100          # points per mesh axis
+    TREND_READ_MAX = 2000         # newest records per kind read
+
+    def trend_page(self, req):
+        """FL6: req["vars"] (the saved lidar_* / fl_* variables; optional)
+        appended as a snapshot to trend/vars.jsonl (lidar_trend.snapshot_vars:
+        the drawn ones and small others, within TREND_MAX_REC), req["mesh"]
+        ({"xs", "ys", "matrix"}; optional, else the last one sent) kept in
+        trend/mesh.json, and the page (lidar_trend.render) written to
+        <data>/trend.html (mode 0640) through a temp file and os.replace.
+        Refused in the k1 profile."""
+        if self.profile == "k1":
+            return {"ok": False, "error": "trend page needs the Pi"}
+        variables, mesh = req.get("vars"), req.get("mesh")
+        if variables is not None and not isinstance(variables, dict):
+            return {"ok": False, "error": "trend_page: vars must be an"
+                    " object"}
+        if mesh is not None:
+            mesh = trend_mesh(mesh, self.TREND_MESH_MAX)
+            if mesh is None:
+                return {"ok": False, "error": "trend_page: bad mesh (xs, ys:"
+                        " numbers, matrix: len(ys) rows of len(xs))"}
+        import lidar_trend       # the Pi's own module (not on the K1)
+        d = os.path.join(self.data_dir, "trend")
+        os.makedirs(d, exist_ok=True)
+        if variables is not None:
+            snap = lidar_trend.snapshot_vars(variables,
+                                             self.TREND_MAX_REC - 256)
+            r = self.trend_log("vars", {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"), "vars": snap})
+            if not r.get("ok"):
+                return r
+        mesh_path = os.path.join(d, "mesh.json")
+        if mesh is not None:
+            write_atomic(mesh_path, json.dumps(mesh).encode())
+        else:
+            try:
+                with open(mesh_path) as f:
+                    mesh = trend_mesh(json.load(f), self.TREND_MESH_MAX)
+            except (OSError, ValueError):
+                mesh = None
+        logs = dict((k, read_jsonl(os.path.join(d, k + ".jsonl"),
+                                   self.TREND_READ_MAX))
+                    for k in self.TREND_KINDS)
+        snapshots = logs.pop("vars")
+        page = lidar_trend.render(snapshots, logs, mesh, heat_svg=_heat_svg)
+        path = os.path.join(self.data_dir, self.TREND_PAGE)
+        write_atomic(path, page.encode(), self.TREND_PAGE_MODE)
+        return {"ok": True, "path": path, "snapshots": len(snapshots)}
 
     EXPOSURES = (1000, 2000, 4000, 8000)
     FULL_LINE = 1520          # level 0 points of a fully seen line
@@ -1121,6 +1221,61 @@ def _heat_svg(vals, x0, y0, step, lim, title, dots=()):
                        h - ((y - y0) / step * cw + cw / 2), col(v), v * 1000))
     out.append('</svg><figcaption>%s</figcaption></figure>' % (title,))
     return "".join(out)
+
+
+def write_atomic(path, data, mode=0o644):
+    """data (bytes) to path through path.tmp and os.replace, the file
+    with this mode (whatever the umask)."""
+    tmp = path + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_jsonl(path, limit):
+    """The JSON object lines of path (the newest `limit`), unreadable
+    lines skipped; [] without the file."""
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        return []
+    return out[-limit:]
+
+
+def trend_mesh(m, max_points=100):
+    """A mesh for the trend page, checked: {"xs", "ys", "matrix"} with
+    xs, ys of 1..max_points finite numbers and matrix len(ys) rows of
+    len(xs) numbers or None; None when it is not one."""
+    if not isinstance(m, dict):
+        return None
+    xs, ys, mat = m.get("xs"), m.get("ys"), m.get("matrix")
+    if not all(isinstance(a, list) and 1 <= len(a) <= max_points
+               and all(_finite(v) for v in a) for a in (xs, ys)):
+        return None
+    if not isinstance(mat, list) or len(mat) != len(ys) or not all(
+            isinstance(r, list) and len(r) == len(xs) and all(
+                v is None or _finite(v) for v in r) for r in mat):
+        return None
+    return {"xs": [float(v) for v in xs], "ys": [float(v) for v in ys],
+            "matrix": [[None if v is None else float(v) for v in r]
+                       for r in mat]}
 
 
 def _finite(v):
