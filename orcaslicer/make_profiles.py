@@ -261,6 +261,35 @@ def learned_input(path=LEARNED_FILE):
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from None
 
+def fmt_pa(x):
+    return ("%.4f" % x).rstrip("0").rstrip(".")
+
+def pa_gcode(default_pa, by_nozzle):
+    """The filament's one SET_PRESSURE_ADVANCE line: default_pa, with an Orca
+    {if} branch for each nozzle in by_nozzle ({nozzle: pa}) whose PA differs
+    from it, in nozzle order."""
+    d = fmt_pa(default_pa)
+    branches = [(n, fmt_pa(pa)) for n, pa in sorted(by_nozzle.items()) if fmt_pa(pa) != d]
+    if not branches:
+        return "SET_PRESSURE_ADVANCE ADVANCE=" + d
+    g = "".join("{%s nozzle_diameter[0]==%.1f}%s" % ("if" if i == 0 else "elsif", n, pa)
+                for i, (n, pa) in enumerate(branches))
+    return "SET_PRESSURE_ADVANCE ADVANCE=" + g + "{else}" + d + "{endif}"
+
+def notes_text(by_nozzle, exported):
+    """The filament's notes on what the printer learned ({nozzle: {"pa",
+    "flow"}}); the flow is shown only, the printer applies it itself."""
+    lines = ["Learned on the printer (filament_store export%s):" % (" " + exported if exported else "")]
+    for n, v in sorted(by_nozzle.items()):
+        parts = []
+        if v.get("pa") is not None:
+            parts.append("PA " + fmt_pa(v["pa"]))
+        if v.get("flow") is not None:
+            parts.append("flow %s (printer applies M221 S%.1f)" % (fmt_pa(v["flow"]), 100.0 / v["flow"]))
+        if parts:
+            lines.append("%.1f nozzle: %s" % (n, ", ".join(parts)))
+    return "\n".join(lines)
+
 def tier_makes_sense(n, h, tier, nozzle):
     """As few profiles as possible: a tier only where it changes the print.
     Fast: only where it makes the main extrusion (inner walls + infill) at least
@@ -547,12 +576,25 @@ def build_speed_benchy(processes):
     return out
 
 # ---------------------------------------------------------------- filaments
-def build_filaments():
+def build_filaments(learned=None, warnings=None):
+    """The filament presets, with what the printer learned (Learned or a
+    plain {store name: {nozzle: {"pa", "flow"}}}) merged in: PA per nozzle in
+    the start G-code, flow only as notes. Learned names that match no preset
+    are reported in warnings and never become presets."""
+    learned = learned or {}
+    exported = getattr(learned, "exported", "")
     out = {}
     all_printers = [printer_name(n) for n in NOZZLES]
+    names = {store_key(f"{mat} @{BRAND}") for mat in MATERIALS}
+    if warnings is not None:
+        warnings.extend(f"{k}: no generated preset, not merged" for k in sorted(learned) if k not in names)
     for mat, m in MATERIALS.items():
         name = f"{mat} @{BRAND}"
         bed = str(m["bed"])
+        mine = {n: v for n, v in learned.get(store_key(name), {}).items()
+                if v.get("pa") is not None or v.get("flow") is not None}
+        pa = {n: v["pa"] for n, v in mine.items() if v.get("pa") is not None}
+        default_pa = pa.pop(0.4, m["pa"])
         out[f"filament/{name}.json"] = {
             "type": "filament",
             "name": name,
@@ -575,8 +617,10 @@ def build_filaments():
             # 1: the printer applies the flow measured by LIDAR_FLOW_CALIBRATION
             # itself (M221 at START_PRINT); a ratio here would correct twice
             "filament_flow_ratio": ["1"],
-            "enable_pressure_advance": ["1"],
-            "pressure_advance": [fmt(m["pa"])],
+            # one PA source: Orca emits none of its own, the filament start
+            # G-code sets it per nozzle (pressure_advance is for display only)
+            "enable_pressure_advance": ["0"],
+            "pressure_advance": [fmt_pa(default_pa)],
             "fan_min_speed": [str(m["fan"][0])],
             "fan_max_speed": [str(m["fan"][1])],
             "additional_cooling_fan_speed": [str(m["aux"])],
@@ -585,26 +629,30 @@ def build_filaments():
             **m.get("extra", {}),
             "filament_start_gcode": ["; filament start gcode\n"
                                      f"MPC_SET HEATER=extruder FILAMENT_DENSITY={fmt(m['density'])} FILAMENT_HEAT_CAPACITY={fmt(m['heat'])}\n"
-                                     f"M141 S{m['chamber']}"],
+                                     f"M141 S{m['chamber']}\n"
+                                     + pa_gcode(default_pa, pa)],
         }
+        if mine:
+            out[f"filament/{name}.json"]["filament_notes"] = [notes_text(mine, exported)]
     return out
 
 # ---------------------------------------------------------------- output
-def build_profiles(base, learned=None):
+def build_profiles(base, learned=None, warnings=None):
     """Every preset: {"machine/<name>.json": dict, "process/...", "filament/..."}.
-    base is load_base(); learned is not used yet."""
+    base is load_base(); learned is parse_export()'s result or None. Warnings
+    are appended to warnings when it is a list."""
     out = {}
     out.update(build_machines(base))
     out.update(build_processes())
-    out.update(build_filaments())
+    out.update(build_filaments(learned, warnings))
     return out
 
 def render_json(data):
     """The bytes of one preset file: 4-space indent, ASCII, no final newline."""
     return json.dumps(data, indent=4).encode("ascii")
 
-def build_files(base, learned=None):
-    return {rel: render_json(d) for rel, d in build_profiles(base, learned).items()}
+def build_files(base, learned=None, warnings=None):
+    return {rel: render_json(d) for rel, d in build_profiles(base, learned, warnings).items()}
 
 def write_tree(out_dir, files):
     """Write files ({"<kind>/<name>.json": bytes}) under out_dir. JSON files in
@@ -651,10 +699,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate the K1 Max Tuned OrcaSlicer presets and zip.")
     ap.add_argument("out_dir", nargs="?", default=HERE, metavar="OUT_DIR",
                     help="where machine/, process/, filament/ and the zip go (default: %(default)s)")
+    ap.add_argument("--learned", default=LEARNED_FILE, metavar="PATH",
+                    help="the printer's FILAMENT_STORE_EXPORT file, used if it exists (default: %(default)s)")
     args = ap.parse_args(argv)
     # everything is built in memory before anything is written
-    learned, _ = learned_input()
-    files = build_files(load_base(), learned)
+    try:
+        learned, warnings = learned_input(args.learned)
+    except ValueError as e:
+        print("error:", e, "- nothing written", file=sys.stderr)
+        return 1
+    files = build_files(load_base(), learned, warnings)
+    for w in warnings:
+        print("warning:", w, file=sys.stderr)
+    names = {store_key(f"{mat} @{BRAND}") for mat in MATERIALS}
+    merged = [v for k, by_nozzle in (learned or {}).items() if k in names
+              for v in by_nozzle.values()]
+    print("learned: %d values merged into %d presets" % (
+        sum((v["pa"] is not None) + (v["flow"] is not None) for v in merged),
+        sum(1 for k in (learned or {}) if k in names)))
     write_tree(args.out_dir, files)
     write_zip(os.path.join(args.out_dir, ZIP_NAME), files)
     print("written to", args.out_dir)

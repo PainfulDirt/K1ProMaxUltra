@@ -7,13 +7,18 @@ The export format is the master plan's contract: {"version": 1, "exported":
 "<ISO date>", "filaments": {"<store key>|<nozzle %.1f>": {"pa", "flow",
 "z_offset", "shrink_pct"}}}; old keys without "|" mean the 0.4 nozzle.
 """
+import contextlib
+import io
 import os
 import shutil
 import tempfile
 import unittest
 
 from tests import klippy_stub
-from tests.orca_util import ROOT, mp
+from tests.orca_util import ROOT, filaments, mp, preset
+
+BASE = mp.load_base()
+PLAIN = mp.build_profiles(BASE, None)
 
 KEY = "PETG_Rapid_@K1_Max_Tuned"
 
@@ -168,6 +173,152 @@ class TestLoadLearned(unittest.TestCase):
     def test_default_path(self):
         self.assertEqual(mp.LEARNED_FILE,
                          os.path.join(ROOT, "orcaslicer", "learned", "filament_store_export.json"))
+
+
+
+class TestPaGcode(unittest.TestCase):
+    def test_pa_gcode_plain(self):
+        self.assertEqual(mp.pa_gcode(0.046, {}), "SET_PRESSURE_ADVANCE ADVANCE=0.046")
+
+    def test_pa_gcode_per_nozzle(self):
+        self.assertEqual(mp.pa_gcode(0.046, {0.8: 0.03, 0.6: 0.052}),
+                         "SET_PRESSURE_ADVANCE ADVANCE={if nozzle_diameter[0]==0.6}0.052"
+                         "{elsif nozzle_diameter[0]==0.8}0.03{else}0.046{endif}")
+
+    def test_pa_gcode_skips_the_default(self):
+        self.assertEqual(mp.pa_gcode(0.046, {0.6: 0.046, 1.0: 0.02}),
+                         "SET_PRESSURE_ADVANCE ADVANCE={if nozzle_diameter[0]==1.0}0.02{else}0.046{endif}")
+
+    def test_fmt_pa(self):
+        self.assertEqual(mp.fmt_pa(0.0465), "0.0465")
+        self.assertEqual(mp.fmt_pa(0.04), "0.04")
+        self.assertEqual(mp.fmt_pa(0.1), "0.1")
+        self.assertEqual(mp.fmt_pa(0.0), "0")
+
+    def test_notes_text(self):
+        t = mp.notes_text({0.6: {"pa": None, "flow": 0.9615}, 0.4: {"pa": 0.05, "flow": 0.96}},
+                          "2026-12-20T18:00:00")
+        self.assertEqual(t, "Learned on the printer (filament_store export 2026-12-20T18:00:00):\n"
+                            "0.4 nozzle: PA 0.05, flow 0.96 (printer applies M221 S104.2)\n"
+                            "0.6 nozzle: flow 0.9615 (printer applies M221 S104.0)")
+
+
+class TestMerge(unittest.TestCase):
+    def test_without_export_one_pa_source(self):
+        for rel, d in filaments(PLAIN):
+            self.assertEqual(d["enable_pressure_advance"], ["0"], rel)
+            g = d["filament_start_gcode"][0]
+            self.assertEqual(g.count("SET_PRESSURE_ADVANCE"), 1, rel)
+            self.assertTrue(g.endswith("\nSET_PRESSURE_ADVANCE ADVANCE=" + d["pressure_advance"][0]), rel)
+            self.assertNotIn("filament_notes", d, rel)
+            self.assertEqual(d["filament_flow_ratio"], ["1"], rel)
+        d = preset(PLAIN, "PETG Rapid @K1 Max Tuned")
+        self.assertEqual(d["pressure_advance"], ["0.046"])
+
+    def test_merge_pa_and_flow(self):
+        L = {"PETG_Rapid_@K1_Max_Tuned": {0.4: {"pa": 0.05, "flow": 0.96}, 0.6: {"pa": 0.06, "flow": None}}}
+        d = preset(mp.build_profiles(BASE, L), "PETG Rapid @K1 Max Tuned")
+        self.assertEqual(d["pressure_advance"], ["0.05"])
+        self.assertEqual(d["enable_pressure_advance"], ["0"])
+        g = d["filament_start_gcode"][0]
+        self.assertTrue(g.endswith(
+            "\nSET_PRESSURE_ADVANCE ADVANCE={if nozzle_diameter[0]==0.6}0.06{else}0.05{endif}"))
+        self.assertEqual(g.count("SET_PRESSURE_ADVANCE"), 1)
+        self.assertEqual(d["filament_flow_ratio"], ["1"])
+        self.assertEqual(len(d["filament_notes"]), 1)
+        self.assertIn("0.4 nozzle: PA 0.05, flow 0.96 (printer applies M221 S104.2)", d["filament_notes"][0])
+        self.assertIn("0.6 nozzle: PA 0.06\n", d["filament_notes"][0] + "\n")
+
+    def test_merge_without_0_4_keeps_the_table_pa(self):
+        L = {"PLA_@K1_Max_Tuned": {0.8: {"pa": 0.02, "flow": None}}}
+        d = preset(mp.build_profiles(BASE, L), "PLA @K1 Max Tuned")
+        self.assertEqual(d["pressure_advance"], ["0.04"])
+        self.assertTrue(d["filament_start_gcode"][0].endswith(
+            "SET_PRESSURE_ADVANCE ADVANCE={if nozzle_diameter[0]==0.8}0.02{else}0.04{endif}"))
+
+    def test_merge_flow_only(self):
+        L = {"PLA_@K1_Max_Tuned": {0.4: {"pa": None, "flow": 1.02}}}
+        d = preset(mp.build_profiles(BASE, L), "PLA @K1 Max Tuned")
+        self.assertTrue(d["filament_start_gcode"][0].endswith("SET_PRESSURE_ADVANCE ADVANCE=0.04"))
+        self.assertEqual(d["filament_flow_ratio"], ["1"])
+        self.assertIn("0.4 nozzle: flow 1.02 (printer applies M221 S98.0)", d["filament_notes"][0])
+
+    def test_merge_uses_the_export_date(self):
+        l, _ = mp.parse_export({"version": 1, "exported": "2026-12-20T18:00:00",
+                                "filaments": {"PLA_@K1_Max_Tuned|0.4": {"pa": 0.035}}})
+        d = preset(mp.build_profiles(BASE, l), "PLA @K1 Max Tuned")
+        self.assertTrue(d["filament_notes"][0].startswith(
+            "Learned on the printer (filament_store export 2026-12-20T18:00:00):\n"))
+
+    def test_merge_leaves_other_presets_alone(self):
+        L = {"PETG_Rapid_@K1_Max_Tuned": {0.4: {"pa": 0.05, "flow": 0.96}}}
+        merged = mp.build_profiles(BASE, L)
+        self.assertEqual(sorted(merged), sorted(PLAIN))
+        for rel in PLAIN:
+            if rel != "filament/PETG Rapid @K1 Max Tuned.json":
+                self.assertEqual(merged[rel], PLAIN[rel], rel)
+        self.assertNotEqual(merged["filament/PETG Rapid @K1 Max Tuned.json"],
+                            PLAIN["filament/PETG Rapid @K1 Max Tuned.json"])
+
+    def test_unmatched_name_warns(self):
+        w = []
+        got = mp.build_profiles(BASE, {"PLA+_Lithophane_@K1_Max_Tuned": {0.4: {"pa": 0.03, "flow": None}},
+                                       "PLA+_@K1_Max_Tuned": {0.4: {"pa": 0.03, "flow": None}}}, w)
+        self.assertEqual(w, ["PLA+_Lithophane_@K1_Max_Tuned: no generated preset, not merged"])
+        self.assertEqual(sorted(got), sorted(PLAIN))
+        self.assertEqual(preset(got, "PLA+ @K1 Max Tuned")["pressure_advance"], ["0.03"])
+
+    def test_build_does_not_change_the_tables(self):
+        before = repr(mp.MATERIALS)
+        mp.build_profiles(BASE, {"PLA_@K1_Max_Tuned": {0.4: {"pa": 0.01, "flow": 0.9}}})
+        self.assertEqual(repr(mp.MATERIALS), before)
+
+
+class TestMain(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.out = os.path.join(self.tmp, "out")
+        os.mkdir(self.out)
+
+    def run_main(self, *argv):
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = mp.main(list(argv))
+        return rc, o.getvalue(), e.getvalue()
+
+    def learned(self, text):
+        p = os.path.join(self.tmp, "export.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_main_bad_export_writes_nothing(self):
+        for text in ("{", "[]", '{"version": 2, "filaments": {}}'):
+            rc, out, err = self.run_main("--learned", self.learned(text), self.out)
+            self.assertEqual(rc, 1, text)
+            self.assertEqual(os.listdir(self.out), [], text)
+            self.assertIn("export.json", err)
+
+    def test_main_merges_and_reports(self):
+        p = self.learned('{"version": 1, "exported": "2026-12-20", "filaments": {'
+                         '"PETG_Rapid_@K1_Max_Tuned|0.4": {"pa": 0.05, "flow": 0.96},'
+                         '"PETG_Rapid_@K1_Max_Tuned|0.6": {"pa": 0.5},'
+                         '"Mine|0.4": {"pa": 0.03}}}')
+        rc, out, err = self.run_main("--learned", p, self.out)
+        self.assertEqual(rc, 0)
+        self.assertIn("PETG_Rapid_@K1_Max_Tuned|0.6: pa", err)
+        self.assertIn("Mine: no generated preset, not merged", err)
+        self.assertIn("learned: 2 values merged into 1 presets", out)
+        path = os.path.join(self.out, "filament", "PETG Rapid @K1 Max Tuned.json")
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("M221 S104.2", f.read())
+
+    def test_main_without_export(self):
+        rc, out, err = self.run_main("--learned", os.path.join(self.tmp, "none.json"), self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("learned: 0 values merged into 0 presets", out)
 
 
 if __name__ == "__main__":

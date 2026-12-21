@@ -97,13 +97,34 @@ For fun and bragging rights. Use them with the **`PLA Speed Benchy @K1 Max Tuned
 - **Filament start G-code:**
   - `MPC_SET` gives Kalico's MPC hotend control the material's density and heat capacity.
   - `M141` sets the temperature at which the chamber fan kicks in: PLA 35 °C, PETG 40 °C, ABS/ASA 60 °C (so the chamber stays warm).
+  - `SET_PRESSURE_ADVANCE`, the file's only PA command, per nozzle when the printer has learned one (see below). Orca's own *Pressure advance* switch is off on purpose, so Orca adds no second PA command.
 - **PETG** uses what printed your good Benchy: 250 °C nozzle, 70 °C bed. PA is 0.046, from your PA test.
 - **Flow ratio is 1.0 for every filament.** The printer applies the flow measured by `LIDAR_FLOW_CALIBRATION` itself, as M221 at print start (tuning.cfg:507-511), so a ratio in Orca would correct the flow twice.
 - **0.2 nozzle:** Arachne walls, and gap fill only on top and bottom surfaces. Orca 2.4.2's gap fill between walls fails on some models at 0.06 and 0.08 mm layers with this nozzle.
 
+## Learned PA and flow from the printer
+
+The printer keeps the PA and flow it has measured per filament and nozzle. The generator can merge them into the presets; it reads them from a file, never from the network:
+
+1. In Fluidd's console, with the printer in standby: `FILAMENT_STORE_EXPORT`. It writes `filament_store_export.json` into the config folder.
+2. Download it to `orcaslicer/learned/filament_store_export.json`, either in Fluidd (*Configuration* → right-click the file → *Download*) or with
+   `curl -fsS --create-dirs -o orcaslicer/learned/filament_store_export.json http://10.0.1.28:7125/server/files/config/filament_store_export.json`
+   (that works because the PC is a Moonraker trusted client; if logins are enforced later, add `-H "X-Api-Key: $MOONRAKER_API_KEY"` with the key from your environment, and never write the key into a file in the repo).
+3. `python3 make_profiles.py`, then re-import the zip in Orca.
+4. Commit the export file with the regenerated presets. It holds only PA and flow numbers, and the regeneration test needs it.
+
+What the generator does with it:
+
+- **PA per nozzle** goes into the filament start G-code: one `SET_PRESSURE_ADVANCE` line, e.g. `SET_PRESSURE_ADVANCE ADVANCE={if nozzle_diameter[0]==0.6}0.052{else}0.046{endif}`. The `else` value is the learned 0.4 PA, or the table value when there is none; the filament's *Pressure advance* field shows the same value. That's why Orca's PA switch is off: PA comes only from this line.
+- **Flow stays 1.0** in Orca. The learned flow is shown in the filament's notes (e.g. `0.4 nozzle: PA 0.05, flow 0.96 (printer applies M221 S104.2)`), because the printer already applies it as M221 at print start.
+- The printer still applies its own saved PA and flow at START_PRINT (`FILAMENT_APPLY`), so the presets are the fallback and the record.
+- Values outside PA 0–0.2 or flow 0.8–1.2, unknown nozzles and broken entries are skipped with a warning. A file that isn't an export at all stops the generator before it writes anything.
+- Filaments in the export that have no preset here (e.g. your own `PLA+ Lithophane`) are listed and skipped; the generator never creates presets from the export.
+- If you make your own filament from these presets and replace its filament start G-code, keep the `SET_PRESSURE_ADVANCE` line.
+
 ## Still needs calibrating (Orca → Calibration menu)
 
-- **Pressure advance for each nozzle size.** The PA values are for the 0.4 nozzle. The other nozzles need their own values.
+- **Pressure advance for each nozzle size.** The table PAs are for the 0.4 nozzle. Calibrate the other nozzles on the printer and merge them with the export above; until then every nozzle uses the 0.4 value.
 - **Max volumetric speed.** The starting values are PLA 20, PETG 12 (Rapid 14), ABS/ASA 16 mm³/s. PETG Rapid at 18 mm³/s left gaps on the second layer of big flat parts (the first layer is slow, so it looks perfect), so PETG was lowered to safe values. These, not the speed settings, are what limit the 0.8 and 1.0 nozzles, so the Orca max-flow test is worth doing if you use those nozzles a lot.
 - **Flow** for each filament brand: measure it on the printer (`LIDAR_FLOW_CALIBRATION`), not with Orca's flow calibration. Orca's flow ratio stays 1.0.
 

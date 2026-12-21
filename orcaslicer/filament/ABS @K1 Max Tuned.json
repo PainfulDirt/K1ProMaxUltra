@@ -62,7 +62,7 @@
         "1"
     ],
     "enable_pressure_advance": [
-        "1"
+        "0"
     ],
     "pressure_advance": [
         "0.04"
@@ -80,6 +80,6 @@
         "45"
     ],
     "filament_start_gcode": [
-        "; filament start gcode\nMPC_SET HEATER=extruder FILAMENT_DENSITY=1.04 FILAMENT_HEAT_CAPACITY=1.6\nM141 S60"
+        "; filament start gcode\nMPC_SET HEATER=extruder FILAMENT_DENSITY=1.04 FILAMENT_HEAT_CAPACITY=1.6\nM141 S60\nSET_PRESSURE_ADVANCE ADVANCE=0.04"
     ]
 }
