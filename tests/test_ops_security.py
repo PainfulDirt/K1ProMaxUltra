@@ -4,10 +4,12 @@
     python3 -I -m unittest discover -s tests -t . -p 'test_ops_security.py'
 """
 import os
+import subprocess
 import tempfile
 import unittest
 
-from tests.ops_fixture import FakeMoonraker, FakeRoot, file_mode, run_sh
+from tests.ops_fixture import (SHELL, FakeMoonraker, FakeRoot, file_mode,
+                               run_sh)
 
 KEY_A = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaaaaaaaaaaaaaaaaaa a@pc"
 KEY_B = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYbbbbbbbbbb b@pi"
@@ -181,6 +183,50 @@ class TestKeysOnly(SecTest):
         self.fr.write(SRC, "# no keys yet\n")
         self.ssh()
         self.assert_refused("no key in ")
+
+    # review finding 3: the restart survives the SSH session it runs from
+    def run_detached(self, args):
+        # own process group, so `kill -HUP 0` in a stub reaches only it
+        return subprocess.run([SHELL, self.fr.custom("k1max-boot.sh")] + args,
+                              env=self.fr.env(), cwd=self.fr.tmp,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=30,
+                              start_new_session=True)
+
+    def test_restart_survives_session_hangup(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        done = self.fr.path("/fake/restart_done")
+        # like S50dropbear's killall ending the SSH session: the caller's
+        # process group gets SIGHUP in the middle of the restart
+        self.fr.stub("S50dropbear", path="/etc/init.d/S50dropbear",
+                     body='# dropbear $DROPBEAR_ARGS\n'
+                     'case "$1" in restart) kill -HUP 0; sleep 1; '
+                     'echo ok > "%s" ;; esac\nexit 0' % done)
+        self.fr.write("/fake/netstat",
+                      "tcp 0 0 0.0.0.0:22 0.0.0.0:* LISTEN\n")
+        self.run_detached(["ssh"])
+        for _ in range(50):
+            if os.path.exists(done):
+                break
+            subprocess.run(["sleep", "0.1"])
+        self.assertTrue(os.path.exists(done), "restart was killed")
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart"])
+
+    def test_restart_retries_start_when_not_listening(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        self.ssh()
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart", "start"])
+
+    def test_restart_no_retry_when_listening(self):
+        self.fr.write(MARKER, "")
+        self.fr.write(SRC, KEY_B + "\n")
+        self.fr.write("/fake/netstat",
+                      "Proto Recv-Q Send-Q Local Address Foreign Address State\n"
+                      "tcp 0 0 :::22 :::* LISTEN\n")
+        self.ssh()
+        self.assertEqual(self.fr.calls("S50dropbear"), ["restart"])
 
     def test_unmanaged_defaults_untouched(self):
         self.fr.write(DEFAULTS, 'DROPBEAR_ARGS="-p 2222"\n')

@@ -173,6 +173,20 @@ has_usable_key() {
     grep -Eq "^($2)[[:space:]]+[A-Za-z0-9+/]" "$1" 2> /dev/null
 }
 
+# Restart dropbear in its own session with SIGHUP ignored: run from an SSH
+# session (README checklist), S50dropbear may end that session too, and the
+# restart must still finish. If nothing listens on port 22 a moment later
+# (start-stop-daemon may still have seen the old pid), start it once more.
+restart_dropbear() {
+    # shellcheck disable=SC2016  # $1 and $2 expand in the inner shell
+    setsid sh -c 'trap "" HUP INT
+        sh "$1" restart
+        sleep "$2"
+        netstat -ltn 2> /dev/null | grep -Eq ":22[[:space:]].*LISTEN" ||
+            sh "$1" start' _ "$INIT" "$POLL" < /dev/null > /dev/null 2>&1 &
+    wait $!
+}
+
 # O1/O2: root's authorized_keys gets every key of $K1DIR/authorized_keys (a
 # union: no key is ever removed). Keys-only (dropbear -s) applies only with
 # the marker, at least one key in $K1DIR/authorized_keys of a type this
@@ -247,8 +261,7 @@ do_ssh() {
             log "ssh: $DEF is not managed by k1max-boot.sh, left alone"
         fi
     fi
-    # restarts only the listener; open sessions survive
-    [ "$changed" = yes ] && sh "$INIT" restart > /dev/null 2>&1
+    [ "$changed" = yes ] && restart_dropbear
     return 0
 }
 
