@@ -14,5 +14,3 @@ custom/lidar-start.sh: note: Double quote to prevent globbing and word splitting
 custom/lidar-start.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
 custom/lidar-start.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
 custom/lidar-start.sh: note: Double quote to prevent globbing and word splitting. [SC2086]
-custom/update.sh: note: Note that A && B || C is not if-then-else. C may run when A is true. [SC2015]
-custom/update.sh: warning: i appears unused. Verify use (or export if used externally). [SC2034]

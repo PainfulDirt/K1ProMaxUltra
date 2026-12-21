@@ -320,3 +320,68 @@ def sh_snippet(fr, code, env=None, timeout=60, stdin=None):
 
 def file_mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
+
+
+class UpdateFixture:
+    """A fake root prepared for custom/update.sh: Pellcorp and Kalico
+    checkouts with file:// origins, and stubs for config-overrides.sh, the
+    installer, S55klipper_service and k1max-boot.sh.
+
+    The installer stub exits $FAKE_RC (default 0), prints "please power
+    cycle" with FAKE_FW=1, writes $FAKE_PRINT_STATE to fake/print_state, and
+    runs the shell code in fake/installer_extra (cwd = the Pellcorp dir).
+    The S55 stub copies fake/klippy_state_after_<n> to fake/klippy_state on
+    its n-th start or restart. k1max-boot.sh `check` exits $FAKE_CHECK_RC."""
+
+    LOG = "/usr/data/printer_data/logs/k1max_update.log"
+
+    def __init__(self, tmpdir):
+        fr = self.fr = FakeRoot(tmpdir)
+        fr.custom_copy(["update.sh"])
+        fr.git_tracking_repo("/usr/data/pellcorp", behind=1)
+        fr.git_tracking_repo("/usr/data/klipper")
+        fake = fr.path("/fake")
+        fr.stub("config-overrides",
+                path="/usr/data/pellcorp/tools/config-overrides.sh")
+        fr.stub("installer", path="/usr/data/pellcorp/installer.sh", body="""
+[ -n "$FAKE_PRINT_STATE" ] && echo "$FAKE_PRINT_STATE" > '%(fake)s/print_state'
+[ -f '%(fake)s/installer_extra' ] && . '%(fake)s/installer_extra'
+[ -n "$FAKE_FW" ] && echo "MCU firmware changed, please power cycle"
+echo "installer done"
+exit "${FAKE_RC:-0}"
+""" % {"fake": fake})
+        fr.stub("S55", path="/etc/init.d/S55klipper_service", body="""
+case "$1" in
+    start|restart)
+        n=$(grep -c -E '^(start|restart)' '%(calls)s/S55')
+        [ -f '%(fake)s/klippy_state_after_'$n ] &&
+            cp '%(fake)s/klippy_state_after_'$n '%(fake)s/klippy_state'
+        ;;
+esac
+exit 0
+""" % {"fake": fake, "calls": fr.calls_dir})
+        fr.stub("boot", path="/usr/data/pellcorp-overrides/custom/k1max-boot.sh",
+                body='[ "$1" = check ] && exit "${FAKE_CHECK_RC:-0}"\nexit 0')
+        # a git-ignored part of the checkouts that the update rewrites
+        fr.write("/usr/data/klipper/klippy/chelper/c_helper.so", "old-so")
+        fr.write("/usr/data/printer_data/config/printer.cfg", "[printer]\n")
+        self.mr = FakeMoonraker(fr)
+
+    def __enter__(self):
+        self.mr.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self.mr.__exit__(*exc)
+
+    def run(self, args, timeout=60, **env):
+        env.setdefault("K1MAX_CHECK_UPDATES", "true")
+        env.setdefault("K1MAX_FREE_MB", "1000")
+        return run_sh(self.fr.custom("update.sh"), args, self.fr.env(**env),
+                      timeout=timeout, cwd=self.fr.tmp)
+
+    def log(self):
+        return self.fr.read(self.LOG) if self.fr.exists(self.LOG) else ""
+
+    def said(self):
+        return "\n".join(self.mr.scripts)
