@@ -13,12 +13,12 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 | `lidar.py` | `[lidar]`: LiDAR scans, meshes, calibrations and the LiDAR checks (`LIDAR_PREFLIGHT`, `LIDAR_SOAK`, `LIDAR_PLATE_CHECK`, ...) |
 | `lidar_serial.py` | the module's serial protocol; refuses the unsafe commands (flash writes, IR type 0, watchdog). No config section: `lidar.py` and `lidar-direct.py` import it |
 | `lidar_checks.py` | pure checks shared by `lidar.py` and the Pi service; imported by `lidar.py` |
-| `nozzle_wipe.py` | `NOZZLE_WIPE` / `NOZZLE_SCRUB`: the Nozzle Deep Clean on the rear edge of the bed |
+| `nozzle_wipe.py` | `NOZZLE_WIPE` / `NOZZLE_SCRUB`: the Nozzle Deep Clean on the rear edge of the bed. `NOZZLE_SCRUB` uses only a strip height from the same Z frame: Z homing, `LOAD_CELL_PROBE HOME=`, `SET_KINEMATIC_POSITION`, a restart and the bed-screw commands drop it, and the scrub then refuses |
 | `probe_retry.py` | `PROBE` that retries the Microprobe's rare deploy glitch |
 | `filament_store.py` | per-filament, per-nozzle saved values (`FILAMENT_APPLY`, `FILAMENT_STATUS`, `FILAMENT_STORE_EXPORT`, `NOZZLE_HOURS_ADD`) |
 | `start_report.py` | START_PRINT's step report and the bed/soak tracker |
-| `bed_screw_watch.py` | how far to turn each bed screw (`BED_SCREWS_*`, `SCREWS_TILT_TOUCH`). Not called `bed_screws`: Klipper ships `extras/bed_screws.py` and `extras/bed_tilt.py` |
-| `hotend_guard.py` | hotend fan rpm and MCU temperatures; heater off and pause when they go bad |
+| `bed_screw_watch.py` | how far to turn each bed screw (`BED_SCREWS_*`, `SCREWS_TILT_TOUCH`); a tilt jump names the screw that moved (or both of two opposite ones). Not called `bed_screws`: Klipper ships `extras/bed_screws.py` and `extras/bed_tilt.py` |
+| `hotend_guard.py` | hotend fan rpm and MCU temperatures; heater off and pause when they go bad, and kept off until the print has paused and resumed |
 | `flush_monitor.py` | step-flush timing monitor (diagnostic, changes nothing) |
 
 `phase_correction.cfg` is linked to `/usr/data/k1max/` only when klipper-phase-correction and Kalico's `motion_queuing` are installed.
@@ -38,13 +38,13 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 
 | File | What it does |
 |---|---|
-| `k1max-boot.sh` | `all` (default): plugin links, pre-push hook, eth0, SSH keys, cron, background jobs; `links`, `ssh` or `check` (changes nothing, exit 1 on a FAIL) for one part |
+| `k1max-boot.sh` | `all` (default): plugin links, pre-push hook, eth0, SSH keys, cron, background jobs; `links`, `ssh` or `check` (changes nothing, exit 1 on a FAIL) for one part. Keys-only SSH needs a key in `/usr/data/k1max/authorized_keys` of a type the running dropbear accepts (ECDSA or RSA on 2019.78) |
 | `S54k1max` | the init script (copied to `/etc/init.d/`) |
 | `k1max-lib.sh` | shared functions of the shell scripts (BusyBox sh) |
 | `crontab` | update check at 4:00, cleanup at 3:30; merged into root's crontab, other entries kept |
 | `check-updates.sh` | checks Pellcorp and Kalico for new commits and writes `UPDATES.md` (installs nothing); `--bg`, `--boot` (waits for the clock) |
-| `update.sh` | snapshot, update Pellcorp or Kalico, re-link, check Klipper, roll back on failure; used by the `PRINTER_UPDATE_*` macros |
-| `cleanup.sh` | disk cleanup (logs, old backups, old G-code when space is low); `--dry-run` only lists |
-| `security-check.sh` | read-only security summary (`SECURITY_STATUS`, and the `## Security` part of `UPDATES.md`) |
-| `prepush-scan.sh` | secret scan of what a push would publish; pre-push hook on the PC, and on the printer before the overrides are pushed |
+| `update.sh` | snapshot, update Pellcorp or Kalico, re-link, check Klipper, roll back on failure; used by the `PRINTER_UPDATE_*` macros. Refuses without a set clock; never stops Klipper for a rollback while a print runs or is paused; a manual `--rollback` saves the current config folder into the snapshot first |
+| `cleanup.sh` | disk cleanup (logs, old backups, old G-code and only its own thumbnails when space is low); keeps the oldest `deploy-backup-*` and any marked `.keep`; `--dry-run` only lists |
+| `security-check.sh` | read-only security summary, including IPv4 and IPv6 wildcard listeners (`SECURITY_STATUS`, and the `## Security` part of `UPDATES.md`) |
+| `prepush-scan.sh` | secret scan of what a push would publish (also blocks dropbear key files by name: `*_ecdsa`, `*_rsa`, `*_ed25519`, `*_dss`); pre-push hook on the PC, and on the printer before the overrides are pushed |
 | `backup-printer-cfg.sh` | copies `printer.cfg` and `variables.cfg` locally and to the Pi before an automatic SAVE_CONFIG |

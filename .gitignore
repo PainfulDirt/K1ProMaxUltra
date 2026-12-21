@@ -4,6 +4,7 @@
 # root files that are pushed
 !/.gitignore
 !/README.md
+!/FOLLOWUPS.md
 !/*.cfg
 !/printer.cfg.save_config
 !/grumpyscreen.ini
