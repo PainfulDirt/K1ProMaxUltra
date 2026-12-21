@@ -14,6 +14,8 @@ PLUG = "/usr/data/klipper/klippy/plugins"
 CT = "/etc/crontabs/root"
 OUR_CRON = ("0 4 * * * /usr/data/pellcorp-overrides/custom/check-updates.sh"
             " > /dev/null 2>&1")
+CLEANUP_CRON = ("30 3 * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
+                " > /dev/null 2>&1")
 PLUGINS = ("twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor"
            " probe_retry filament_store start_report bed_screws hotend_guard"
            " lidar_checks").split()
@@ -226,7 +228,7 @@ class TestCron(BootTest):
         lines = first.splitlines()
         self.assertEqual(lines.count("15 3 * * * /usr/bin/foreign"), 1)
         self.assertEqual([l for l in lines if "pellcorp-overrides" in l],
-                         [OUR_CRON])
+                         [OUR_CRON, CLEANUP_CRON])
         self.assertNotIn("#", first)
         self.fn("do_cron")
         self.assertEqual(self.fr.read(CT), first)
@@ -239,6 +241,7 @@ class TestCron(BootTest):
         self.assertTrue(text.startswith(
             "# K1 Max jobs, merged into root's crontab by k1max-boot.sh\n"))
         self.assertIn(OUR_CRON + "\n", text)
+        self.assertIn(CLEANUP_CRON + "\n", text)
 
 
 class TestEth0(BootTest):
