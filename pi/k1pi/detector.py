@@ -10,11 +10,18 @@ K1PI_DETECT_PAUSE=1 an alert also pauses the print (POST /printer/print/pause,
 once). The service refuses to start unless the model's sha256 equals
 K1PI_DETECT_MODEL_SHA256.
 
+Memory: the model (a few hundred MB once loaded) is loaded only when a print
+reaches layer 2, checked against K1PI_DETECT_MODEL_SHA256 again, and dropped
+when the print ends (complete, cancelled, error, standby), so it is never in
+memory while the timelapse renders (that runs only when no print runs).
+
 This module is stdlib only. The ONNX backend (numpy, PIL, onnxruntime) lives
 in detector_onnx.py and is imported only when a model is loaded, inside the
 detector venv (/opt/k1-pi/venv-detector).
 """
 import argparse
+import ctypes
+import gc
 import hashlib
 import logging
 import os
@@ -61,6 +68,27 @@ def _onnx_backend(model_path: str) -> Backend:
 
 
 BACKEND_FACTORY: Callable[[str], Backend] = _onnx_backend
+
+
+def verified_loader(model: str, sha256: str,
+                    factory: Callable[[str], Backend]) -> Callable[[], Backend]:
+    """A loader that checks the model's sha256 before each load: the file
+    may have changed since the service started."""
+    def load() -> Backend:
+        if file_sha256(model) != sha256.lower():
+            raise ValueError("model sha256 does not match")
+        return factory(model)
+    return load
+
+
+def free_memory() -> None:
+    """Hand the dropped model's memory back to the system (best effort:
+    glibc keeps freed heap pages until malloc_trim)."""
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError, TypeError):
+        pass
 
 
 # --- scoring --------------------------------------------------------------------
@@ -159,10 +187,16 @@ def _job(filename: str) -> str:
 
 
 class Loop:
-    def __init__(self, cfg: DetectConfig, backend: Backend, client, notifier,
-                 fetch: Callable[[], bytes], frame_dir: Optional[Path] = None):
+    """`load` gives the backend; it is called when a print reaches layer 2
+    and the backend is dropped (then `release`) when the print ends."""
+
+    def __init__(self, cfg: DetectConfig, load: Callable[[], Backend], client,
+                 notifier, fetch: Callable[[], bytes],
+                 frame_dir: Optional[Path] = None):
         self.cfg = cfg
-        self.backend = backend
+        self.load = load
+        self.release: Callable[[], None] = free_memory
+        self.backend: Optional[Backend] = None
         self.client = client
         self.notifier = notifier
         self.fetch = fetch
@@ -176,6 +210,27 @@ class Loop:
         self.tracker.reset()
         self.last_frame: Optional[float] = None
         self.warned = self.alerted = self.paused = False
+        self.load_failed = False
+
+    def _unload(self) -> None:
+        if self.backend is not None:
+            self.backend = None
+            self.release()
+            log.info("model unloaded")
+
+    def _ensure_backend(self) -> bool:
+        if self.backend is not None:
+            return True
+        if self.load_failed:
+            return False
+        try:
+            self.backend = self.load()
+        except Exception as e:  # retried at the next print
+            self.load_failed = True
+            log.warning("model load failed: %s", type(e).__name__)
+            return False
+        log.info("model loaded")
+        return True
 
     def tick(self, now: float, print_state: str, layer: int,
              filename: str) -> List[str]:
@@ -185,12 +240,16 @@ class Loop:
             self.filename = filename
             self._new_print()
         self.last_state = print_state
+        if print_state not in PRINTING:
+            self._unload()
         if print_state != "printing" or layer < 2:
             return []
         if self.last_frame is not None and \
                 now - self.last_frame < self.cfg.interval_s:
             return []
         self.last_frame = now
+        if not self._ensure_backend():
+            return []
         try:
             jpeg = self.fetch()
         except (OSError, ValueError) as e:
@@ -316,9 +375,10 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None) -> int:
               "K1PI_DETECT_MODEL_SHA256; not starting", file=sys.stderr)
         return 1
 
-    backend = BACKEND_FACTORY(cfg.model)
     client = Moonraker(settings.printer_url, settings.api_key)
-    loop = Loop(cfg, backend, client, Notifier(settings),
+    loop = Loop(cfg, verified_loader(cfg.model, cfg.model_sha256,
+                                     BACKEND_FACTORY),
+                client, Notifier(settings),
                 lambda: camera.fetch_jpeg(settings.snapshot_url),
                 frame_dir=Path(settings.state_dir) / "detector")
     log.info("k1-detector started (every %.0f s, pause %s)", cfg.interval_s,

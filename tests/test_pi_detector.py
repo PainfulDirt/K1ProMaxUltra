@@ -134,12 +134,22 @@ class LoopCase(unittest.TestCase):
         self.client = FakeClient(client_error)
         self.notifier = FakeNotifier()
         self.fetched = 0
+        self.loads = 0
+        self.unloads = 0
 
         def fetch():
             self.fetched += 1
             return JPEG
-        self.loop = detector.Loop(cfg(**env), self.backend, self.client,
+
+        def load():
+            self.loads += 1
+            return self.backend
+        self.loop = detector.Loop(cfg(**env), load, self.client,
                                   self.notifier, fetch, frame_dir=self.frame_dir)
+        self.loop.release = self._release
+
+    def _release(self):
+        self.unloads += 1
 
     def run_frames(self, n, t0=0, layer=5, filename="cube.gcode", state="printing"):
         events = []
@@ -155,7 +165,47 @@ class TestLoop(LoopCase):
             self.assertEqual(self.run_frames(8, layer=layer), [])
         self.assertEqual(self.backend.calls, 0)
         self.assertEqual(self.fetched, 0)
+        self.assertEqual(self.loads, 0)  # no model in memory before layer 2
         self.run_frames(1, t0=1000, layer=2)
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual(self.loads, 1)
+
+    def test_model_loaded_only_while_a_print_runs(self):
+        # I3: the model holds ~300 MB; it must not stay resident between
+        # prints, when the timelapse render runs
+        self.make()
+        for state in ("standby", "complete", "cancelled", "error", ""):
+            self.loop.tick(0, state, 5, "cube.gcode")
+        self.assertEqual((self.loads, self.unloads), (0, 0))
+        self.run_frames(5)
+        self.assertEqual(self.loads, 1)  # once per print, not per frame
+        self.assertIsNotNone(self.loop.backend)
+        # a pause keeps it: the print goes on
+        self.loop.tick(200, "paused", 5, "cube.gcode")
+        self.assertEqual((self.loads, self.unloads), (1, 0))
+        self.run_frames(2, t0=300)
+        self.loop.tick(400, "complete", 5, "cube.gcode")
+        self.assertEqual((self.loads, self.unloads), (1, 1))
+        self.assertIsNone(self.loop.backend)
+        self.loop.tick(420, "standby", 0, "")
+        self.assertEqual(self.unloads, 1)
+        # the next print loads it again
+        self.run_frames(2, t0=1000, filename="b.gcode")
+        self.assertEqual((self.loads, self.unloads), (2, 1))
+
+    def test_load_failure_not_retried_in_the_same_print(self):
+        self.make()
+
+        def bad_load():
+            self.loads += 1
+            raise RuntimeError("onnx")
+        self.loop.load = bad_load
+        with self.assertLogs("k1pi.detector", "WARNING"):
+            self.assertEqual(self.run_frames(5), [])
+        self.assertEqual(self.loads, 1)
+        self.loop.tick(200, "complete", 5, "cube.gcode")
+        self.loop.load = lambda: self.backend
+        self.run_frames(1, t0=1000)
         self.assertEqual(self.backend.calls, 1)
 
     def test_not_while_paused(self):
@@ -318,7 +368,35 @@ class TestMain(unittest.TestCase):
             rc, out, err, factory = self.run_main(
                 ["--duration", "0"], K1PI_DETECT_MODEL_SHA256=self.sha.upper())
         self.assertEqual(rc, 0, err)
+        # no print runs: the model is not loaded
+        factory.assert_not_called()
+
+    def test_model_loaded_when_a_print_reaches_layer_2(self):
+        sleeps = []
+        replies = [{"print_stats": {"state": "printing", "filename": "a.gcode",
+                                    "info": {"current_layer": 2}}}] * 3 + \
+                  [{"print_stats": {"state": "complete", "filename": "a.gcode",
+                                    "info": {"current_layer": 9}}}]
+        with mock.patch.object(detector, "_sleep", sleeps.append), \
+                mock.patch.object(detector, "_monotonic",
+                                  mock.Mock(side_effect=[0, 0, 30, 60, 90])), \
+                mock.patch.object(detector, "Moonraker") as mr, \
+                mock.patch.object(detector.camera, "fetch_jpeg",
+                                  return_value=JPEG):
+            mr.return_value.query.side_effect = replies
+            rc, out, err, factory = self.run_main(
+                ["--duration", "90"], K1PI_DETECT_MODEL_SHA256=self.sha)
+        self.assertEqual(rc, 0, err)
         factory.assert_called_once_with(self.model)
+
+    def test_model_changed_after_start_is_not_loaded(self):
+        loop_load = detector.verified_loader(self.model, self.sha,
+                                             mock.Mock(return_value="backend"))
+        self.assertEqual(loop_load(), "backend")
+        with open(self.model, "wb") as f:
+            f.write(b"another model")
+        with self.assertRaises(ValueError):
+            loop_load()
 
     def test_image_mode_prints_scores(self):
         img = os.path.join(self._tmp.name, "a.jpg")
