@@ -1,0 +1,112 @@
+"""Tests of the Moonraker snippets in pi/moonraker/ and the secret scan of the
+whole pi/ tree.
+
+Run from the repo root:
+    python3 -I -m unittest discover -s tests -t . -p 'test_pi_moonraker_conf.py' -v
+"""
+import configparser
+import os
+import re
+import unittest
+
+from tests.pi_util import PI_DIR
+
+MOONRAKER_DIR = os.path.join(PI_DIR, "moonraker")
+
+SECRET_PATTERNS = [re.compile(p) for p in (
+    r"ntfys?://[A-Za-z0-9_-]{6,}",
+    r"ntfy\.sh/[A-Za-z0-9_-]{6,}",
+    r"bot\d{6,}:[A-Za-z0-9_-]{20,}",
+    r"tgram://\d",
+    r"tskey-",
+    r"X-Api-Key:\s*\S{8,}",
+)]
+# placeholders such as <topic> or <bot_token> are allowed
+PLACEHOLDER = re.compile(r"<[^<>\n]*>")
+
+
+def load(name):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    with open(os.path.join(MOONRAKER_DIR, name), encoding="utf-8") as f:
+        cp.read_file(f)
+    return cp
+
+
+def events(cp, section):
+    return {e.strip() for e in cp.get(section, "events").split(",") if e.strip()}
+
+
+class TestNotifierConf(unittest.TestCase):
+    def setUp(self):
+        self.cp = load("notifier.conf")
+
+    def test_notifier_sections(self):
+        self.assertEqual(self.cp.sections(),
+                         ["notifier k1max", "notifier k1max_alert"])
+
+    def test_urls_from_secrets(self):
+        for section in self.cp.sections():
+            self.assertRegex(self.cp.get(section, "url"),
+                             r"^\{secrets\.k1max_notify\.(url|alert_url)\}$")
+        self.assertEqual(self.cp.get("notifier k1max", "url"),
+                         "{secrets.k1max_notify.url}")
+        self.assertEqual(self.cp.get("notifier k1max_alert", "url"),
+                         "{secrets.k1max_notify.alert_url}")
+
+    def test_events(self):
+        self.assertEqual(events(self.cp, "notifier k1max"), {"complete", "cancelled"})
+        self.assertEqual(events(self.cp, "notifier k1max_alert"), {"error", "paused"})
+
+    def test_body_uses_event_message(self):
+        for section in self.cp.sections():
+            self.assertIn("{event_message}", self.cp.get(section, "body"))
+
+
+class TestPowerConf(unittest.TestCase):
+    def test_power_conf(self):
+        cp = load("power.conf")
+        self.assertEqual(cp.sections(), ["power printer_plug"])
+        sec = cp["power printer_plug"]
+        self.assertEqual(sec.get("type"), "tasmota")
+        self.assertEqual(sec.get("address"), "{secrets.k1max_plug.address}")
+        self.assertIs(cp.getboolean("power printer_plug", "locked_while_printing"),
+                      True)
+        self.assertIs(cp.getboolean("power printer_plug", "off_when_shutdown"),
+                      False)
+        self.assertIs(cp.getboolean("power printer_plug",
+                                    "restart_klipper_when_powered"), False)
+
+
+class TestSecretScan(unittest.TestCase):
+    def test_no_secret_literals_in_pi_tree(self):
+        scanned = 0
+        hits = []
+        for dirpath, dirnames, filenames in os.walk(PI_DIR):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                with open(path, "rb") as f:
+                    text = f.read().decode("utf-8", "replace")
+                scanned += 1
+                text = PLACEHOLDER.sub("<>", text)
+                for pat in SECRET_PATTERNS:
+                    if pat.search(text):
+                        # name the file and the pattern, never the match
+                        hits.append("%s: %s" % (os.path.relpath(path, PI_DIR),
+                                                pat.pattern))
+        self.assertGreater(scanned, 0)
+        self.assertEqual(hits, [])
+
+    def test_scan_patterns_catch_examples(self):
+        # made-up shapes, built at run time so this file holds no literal
+        samples = ["ntfys://" + "abcdef12", "https://ntfy.sh/" + "mytopic9",
+                   "bot" + "1234567:" + "A" * 24, "tgram://" + "1",
+                   "tskey" + "-auth", "X-Api-Key: " + "x" * 10]
+        for sample in samples:
+            self.assertTrue(any(p.search(sample) for p in SECRET_PATTERNS), sample)
+        self.assertFalse(any(p.search(PLACEHOLDER.sub("<>", "ntfys://<topic>"))
+                             for p in SECRET_PATTERNS))
+
+
+if __name__ == "__main__":
+    unittest.main()

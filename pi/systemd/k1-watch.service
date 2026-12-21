@@ -1,0 +1,33 @@
+# k1-watch: printer watchdog, "part ready" and opt-in auto power-off of the
+# K1 Max (pi/k1pi/watch.py). Installed by: sudo sh pi/install.sh common watch
+# Settings: /etc/k1-pi/k1-pi.env. Runs below the LiDAR service (k1-lidar).
+[Unit]
+Description=K1 Max watchdog and notifications (k1pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=k1pi
+Group=k1pi
+WorkingDirectory=/opt/k1-pi
+EnvironmentFile=/etc/k1-pi/k1-pi.env
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m k1pi.watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryMax=64M
+OOMScoreAdjust=300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=k1-pi
+RuntimeDirectory=k1-pi
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target
