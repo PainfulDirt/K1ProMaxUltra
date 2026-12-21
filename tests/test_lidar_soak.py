@@ -170,6 +170,19 @@ class TestSoakCommand(unittest.TestCase):
                                        (235.0, 30.0), (235.0, 270.0),
                                        (35.0, 270.0)])
 
+    def test_default_home_spot_is_where_the_probe_reads(self):
+        # review fix: _HOMING_PARAMS home_x/home_y is the nozzle's position;
+        # the probe (and the spot START_PRINT passes) is at + its offset
+        class Probe:
+            def get_offsets(self):
+                return (0.0, 20.3, 0.5)
+        rig = SoakRig(bed=converging)
+        rig.printer.add_object("probe", Probe())
+        rig.run()
+        self.assertEqual(rig.spots()[0], (150.0, 170.3))
+        self.assertEqual(rig.spots()[1:], [(35.0, 30.0), (235.0, 30.0),
+                                           (235.0, 270.0), (35.0, 270.0)])
+
     def test_soak_runs_until_settled(self):
         rig = SoakRig(bed=converging)
         reports = []
@@ -246,6 +259,30 @@ class TestSoakCommand(unittest.TestCase):
         self.assertTrue(any(s.startswith("RESTORE_GCODE_STATE NAME=_lidar_"
                                          "soak")
                             for s in rig.gcode.scripts[:i]))
+
+    def test_fallback_0_reports_failure_runs_nothing(self):
+        # review fix: called from inside _GLASS_SOAK (FALLBACK=0) the probe
+        # soak must not be started from here: _GLASS_SOAK calling itself is
+        # refused by Klipper as recursive. The status says it failed and
+        # _GLASS_SOAK_PROBE IF_LIDAR_FAILED=1 runs the probe soak
+        rig = SoakRig(bed=lambda c, s: command_error("x"))
+        self.assertIsNone(rig.lidar.get_status(0.0)["soak_failed"])
+        rig.run(FALLBACK="0")
+        self.assertNotIn("_GLASS_SOAK", rig.scripts())
+        self.assertIs(rig.lidar.get_status(0.0)["soak_failed"], True)
+        self.assertIn("the probe soak runs instead", rig.said())
+
+    def test_success_clears_soak_failed(self):
+        rig = SoakRig(bed=lambda c, s: command_error("x"))
+        rig.run(FALLBACK="0")
+        rig.bed = converging
+        rig.run(FALLBACK="0")
+        self.assertIs(rig.lidar.get_status(0.0)["soak_failed"], False)
+
+    def test_switch_off_is_not_a_failure(self):
+        rig = SoakRig(switch=0)
+        rig.run(FALLBACK="0")
+        self.assertIs(rig.lidar.get_status(0.0)["soak_failed"], False)
 
     def test_laser_on_failure_switches_off(self):
         rig = SoakRig(bed=converging)

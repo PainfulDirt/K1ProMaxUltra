@@ -235,7 +235,8 @@ class PendingTests(unittest.TestCase):
 
 BACKUP = {"configfile": {"config": {
     "gcode_shell_command backup_printer_cfg": {"command": "x"}}}}
-SAVES = ("delayed_gcode _CALIB_SAVE", "delayed_gcode _CALIB_SAVE_COMMIT")
+COMMIT = "gcode_macro _CALIB_SAVE_DO"
+SAVES = ("delayed_gcode _CALIB_SAVE", COMMIT)
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
@@ -258,6 +259,18 @@ class SaveTests(unittest.TestCase):
                                     "backing up printer.cfg, then saving "
                                     "(Klipper restarts)'"), arm)
 
+    def test_commit_armed_before_belt_graph(self):
+        # review fix: RUN_SHELL_COMMAND can raise (a missing script), which
+        # ends the rest of the script. The commit timer and the backup come
+        # first, so a failing belt graph can't keep the results unsaved
+        p = merged(self.idle_pending(extra=BACKUP), {"save_variables": {
+            "variables": {"cal_belts_pending": 1}}})
+        L = lines("delayed_gcode _CALIB_SAVE", p)
+        arm = index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT")
+        backup = index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg")
+        graph = index_of(L, "RUN_SHELL_COMMAND CMD=k1_graph_belts")
+        self.assertTrue(0 <= arm < backup < graph, L)
+
     def test_save_without_backup_section(self):
         # tuning.cfg has the section since W4 Task 11: drop it to test the guard
         p = self.idle_pending()
@@ -279,10 +292,22 @@ class SaveTests(unittest.TestCase):
                     for l in L))
 
     def test_commit_rearms_retry_then_saves(self):
-        L = lines("delayed_gcode _CALIB_SAVE_COMMIT", self.idle_pending())
+        L = lines(COMMIT, self.idle_pending())
         self.assertEqual(L[-1], "SAVE_CONFIG")
         self.assertIn("UPDATE_DELAYED_GCODE ID=_CALIB_SAVE DURATION=1800",
                       L[:-1])
+
+    def test_commit_checks_busy_under_the_mutex(self):
+        # review fix: a delayed_gcode renders its template before it takes
+        # the G-code mutex, so its busy check would be stale (a print started
+        # meanwhile runs first). The timer only calls a macro, which is
+        # rendered when it runs, under the mutex
+        for ov in ({}, {"print_stats": {"state": "printing"}},
+                   {"heater_bed": {"target": 60.0}}):
+            p = merged(self.idle_pending(), ov)
+            self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p),
+                             ["_CALIB_SAVE_DO"])
+        self.assertIn(COMMIT, cfg.sections())
 
     def test_commit_has_no_initial_duration(self):
         self.assertFalse(cfg.has_option("delayed_gcode _CALIB_SAVE_COMMIT",
@@ -307,8 +332,7 @@ class SaveTests(unittest.TestCase):
     def test_ready_is_idle(self):
         p = self.idle_pending(extra={"idle_timeout": {"state": "Ready"},
                                      "extruder": {"temperature": 60.0}})
-        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p)[-1],
-                         "SAVE_CONFIG")
+        self.assertEqual(lines(COMMIT, p)[-1], "SAVE_CONFIG")
 
     def test_no_ram_pending_no_save(self):
         p = self.idle_pending(pending={}, extra=BACKUP)
@@ -316,7 +340,7 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(index_of(L, "SAVE_CONFIG"), -1)
         self.assertEqual(index_of(L, "UPDATE_DELAYED_GCODE ID=_CALIB_SAVE_COMMIT"), -1)
         self.assertEqual(index_of(L, "RUN_SHELL_COMMAND CMD=backup_printer_cfg"), -1)
-        self.assertEqual(lines("delayed_gcode _CALIB_SAVE_COMMIT", p), [])
+        self.assertEqual(lines(COMMIT, p), [])
 
     def test_belts_graph_kept(self):
         p = self.idle_pending(pending={}, extra={"save_variables": {
@@ -397,6 +421,39 @@ class BootTests(unittest.TestCase):
         self.assertIn("SAVE_VARIABLE VARIABLE=cal_shaper_hours VALUE=400.0", L)
         self.assertFalse(any(l.startswith("RESPOND TYPE=error") for l in L))
         self.assert_flags_cleared(L)
+
+    def test_boot_option_names_case_insensitive(self):
+        # review fix: Klipper's PID_CALIBRATE pends "pid_Kp" (configfile.set
+        # keeps the case), configfile.config holds what configparser read
+        # back: "pid_kp". The keys compare case-insensitively
+        items = {"heater_bed": {"pid_Kp": "70.1", "pid_Ki": "1.2",
+                                "pid_Kd": "900.0"}}
+        p = make_printer(cfg, {"configfile": {
+            "save_config_pending_items": items}})
+        M = lines("gcode_macro _CALIB_MARK_PENDING", p,
+                  {"KIND": "heater", "HOURS": "390"})
+        cp = literal_of(M[index_of(M, "SAVE_VARIABLE VARIABLE=cal_pending ")])
+        loaded = {"heater_bed": {"pid_kp": "70.1", "pid_ki": "1.2",
+                                 "pid_kd": "900.0"}}
+        for rec in (cp, {"heater": {"hours": 390.0, "expect": {
+                "heater_bed|pid_Kp": "70.1"}}}):
+            p = make_printer(cfg, {"save_variables": {"variables": {
+                "cal_pending_save": 1, "cal_pending": rec}}})
+            p["configfile"]["config"].pop("heater_bed", None)
+            p = merged(p, {"configfile": {"config": loaded}})
+            L = lines(BOOT, p)
+            self.assertIn(
+                "SAVE_VARIABLE VARIABLE=cal_heater_hours VALUE=390.0", L)
+            self.assertFalse(any(l.startswith("RESPOND TYPE=error")
+                                 for l in L), L)
+        # a different value is still caught
+        p = make_printer(cfg, {"save_variables": {"variables": {
+            "cal_pending_save": 1, "cal_pending": cp}}})
+        p["configfile"]["config"].pop("heater_bed", None)
+        p = merged(p, {"configfile": {"config": {"heater_bed": {
+            "pid_kp": "71.0", "pid_ki": "1.2", "pid_kd": "900.0"}}}})
+        self.assertFalse(any("cal_heater_hours" in l
+                             for l in lines(BOOT, p)))
 
     def test_boot_value_trimmed(self):
         L = lines(BOOT, self.boot_printer(config={"input_shaper": {

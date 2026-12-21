@@ -313,6 +313,31 @@ class TestPlateCommand(unittest.TestCase):
         self.assertIn("Plate check: something on the plate at X121 Y70"
                       " (+0.31mm) - clear it and resume", rig.said())
 
+    def test_abort_debris_raises_no_pause(self):
+        # review fix: inside START_PRINT (ABORT=1) debris stops START_PRINT
+        # with an error instead of a PAUSE the rest of START_PRINT runs past
+        rig = PlateRig(reply={"ok": True, "rows": 40, "debris": [
+            [120.2, 70.4, 0.21], [121.0, 70.4, 0.31]]}, state="printing")
+        trend = []
+        rig.lidar._trend_log = lambda kind, rec: trend.append((kind, rec))
+        with self.assertRaises(command_error) as cm:
+            rig.run(ABORT="1")
+        self.assertNotIn("PAUSE", rig.gcode.scripts)
+        self.assertIs(rig.lidar.plate_clear, False)
+        self.assertIn("X121 Y70 (+0.31mm)", str(cm.exception))
+        self.assertIn("START_PRINT stopped", str(cm.exception))
+        self.assertEqual(trend[0][0], "plate")
+
+    def test_abort_clear_or_failed_never_raises(self):
+        rig = PlateRig(state="printing")
+        self.assertIs(rig.run(ABORT="1"), True)
+        rig = PlateRig(reply={"ok": False, "error": "boom"},
+                       state="printing")
+        self.assertIsNone(rig.run(ABORT="1"))
+        rig = PlateRig(state="printing")
+        rig.lidar._svc = Recorder(raises=RuntimeError("bug"))
+        self.assertIsNone(rig.run(ABORT="1"))
+
     def test_debris_outside_print_no_pause(self):
         rig = PlateRig(reply={"ok": True, "rows": 40, "debris": [
             [120.2, 70.4, 0.21]]})

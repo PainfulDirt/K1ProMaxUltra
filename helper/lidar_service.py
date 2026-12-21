@@ -34,7 +34,8 @@ import time
 import lidar   # the shared reduction / analysis code (lidar.py)
 # (lidar.py put its own directory, lidar_checks', on sys.path)
 from lidar_checks import safe_name, BadName, corrmap_migrate, \
-    plate_debris, surface_height, layer_verdict  # noqa: E402
+    corrmap_grid, corrmap_at, plate_debris, surface_height, \
+    layer_verdict  # noqa: E402
 
 ETX = b"\x03"
 NAN = float("nan")
@@ -1374,9 +1375,20 @@ def fl_report(data_dir, fid, plan, fl, meta):
     with open(html, "w") as f:
         f.write(fl_html(meta, plan, res, tmap))
     # learned correction map, per plate (FL1): per 10mm cell a running
-    # mean of (thickness - median) over the prints, newest weighted 0.3
-    cm = corrmap_fold(corrmap_load(data_dir), res["coarse"],
-                      str(meta.get("plate") or "unknown"))
+    # mean of (thickness - median) over the prints, newest weighted 0.3.
+    # When this print's mesh had the map taken off (meta corrmap_applied),
+    # what was measured is the error left after it: the map as applied
+    # (corrmap_grid, unchanged since the mesh) is added back first,
+    # otherwise the map settles at half the error
+    plate = str(meta.get("plate") or "unknown")
+    cm = corrmap_load(data_dir)
+    coarse = res["coarse"]
+    if meta.get("corrmap_applied") is True:
+        cell = float(cm.get("cell") or 10.0)
+        grid = corrmap_grid(cm["plates"].get(plate))
+        coarse = [(x, y, v + corrmap_at(grid, x, y, cell), n)
+                  for x, y, v, n in coarse]
+    cm = corrmap_fold(cm, coarse, plate)
     cm["updated"] = meta.get("time")
     cf = os.path.join(d, "corrmap.json")
     with open(cf + ".tmp", "w") as f:

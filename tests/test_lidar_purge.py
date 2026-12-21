@@ -292,6 +292,19 @@ class TestPurgeCommand(unittest.TestCase):
         rig.run(APPLY="1")
         self.assertIn("SET_GCODE_OFFSET Z_ADJUST=-0.050", rig.gcode.scripts)
 
+    def test_bias_looked_up_under_lidar_plate(self):
+        # review fix: FIRST_LAYER_BIAS keeps the bias under the LIDAR_PLATE
+        # name (as the first-layer check reads it), not the slicer's PLATE
+        rig = PurgeRig(reply={"ok": True, "median_raw": 0.27,
+                              "coverage": 0.97})
+        rig.lidar._saved = lambda: {"lidar_plate": "satin"}
+        rig.lidar.job_ctx = {"plate": "Textured PEI Plate"}
+        rig.lidar.job_ctx_time = rig.lidar.reactor.monotonic()
+        rig.lidar._fl_bias_for = Recorder(result=0.02)
+        rig.run(APPLY="1")
+        self.assertEqual(rig.lidar._fl_bias_for.calls[0][0][0], "satin")
+        self.assertIn("SET_GCODE_OFFSET Z_ADJUST=-0.050", rig.gcode.scripts)
+
     def test_wild_reading_not_applied(self):
         rig = PurgeRig(reply={"ok": True, "median_raw": 0.5,
                               "coverage": 0.97})

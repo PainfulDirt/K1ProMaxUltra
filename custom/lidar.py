@@ -2356,6 +2356,11 @@ class Lidar:
         # this job ({"key": job key, "names": [...]}, _note_scan)
         self.plate_clear = None
         self.plate_scans = None
+        # LIDAR_SOAK: None until it runs, True when the LiDAR could not soak
+        # (_GLASS_SOAK_PROBE IF_LIDAR_FAILED=1 then runs the probe soak)
+        self.soak_failed = None
+        # (job key, plate) of the last mesh the learned map was taken off
+        self.corrmap_applied = None
         for cmd in ("LIDAR_STATUS", "LIDAR_SCAN", "LIDAR_PA_CREALITY",
                     "LIDAR_OFFSET_CALIBRATE", "LIDAR_TIMING",
                     "LIDAR_BED_MESH", "LIDAR_TWIST_CALIBRATE",
@@ -2387,6 +2392,7 @@ class Lidar:
                 "preflight_reason": "" if pf is None or pf["ok"]
                 else str(pf.get("reason") or ""),
                 "plate_clear": self.plate_clear,
+                "soak_failed": self.soak_failed,
                 "module_temp": self.module_temp}
 
     OFFSET_VARS = (("x_offset", "lidar_x_offset"),
@@ -3009,7 +3015,14 @@ class Lidar:
                 return
             if level not in self.NOTIFY_LEVELS:
                 level = "info"
-            msg = " ".join(str(msg).replace('"', "'").split())
+            # quotes, and what an older G-code parser cuts the line at
+            # (; # *: the LEVEL= after it would be lost), a backslash
+            # (would escape the closing quote)
+            msg = str(msg).replace('"', "'").replace(";", ",").replace(
+                "\\", "/")
+            for c in "#*":
+                msg = msg.replace(c, " ")
+            msg = " ".join(msg.split())
             self.gcode.run_script_from_command(
                 '_NOTIFY MSG="%s" LEVEL=%s' % (msg, level))
         except Exception:
@@ -3291,14 +3304,19 @@ class Lidar:
     desc_LIDAR_PLATE_CHECK = (
         "Debris on the plate from this job's LiDAR mesh and bare-plate scans"
         " (THRESHOLD=0.10 mm): pauses a print when something lies there,"
-        " says when the plate looks different (PLATE=); never fails, sets"
-        " lidar.plate_clear")
+        " says when the plate looks different (PLATE=); ABORT=1 (START_PRINT):"
+        " debris stops with an error instead of a pause; otherwise never"
+        " fails; sets lidar.plate_clear")
 
     def cmd_LIDAR_PLATE_CHECK(self, gcmd):
-        # never raises (START_PRINT goes on; the status says what happened)
+        # never raises (START_PRINT goes on; the status says what happened),
+        # except ABORT=1 with debris found: a PAUSE from inside START_PRINT
+        # only takes effect after the rest of START_PRINT (heating, purge)
+        # has run, so START_PRINT is stopped with an error instead
         self.plate_clear = None
+        abort = None
         try:
-            self._plate_check(gcmd)
+            abort = self._plate_check(gcmd)
         except Exception as e:
             logging.exception("LIDAR_PLATE_CHECK")
             self.plate_clear = None
@@ -3306,8 +3324,13 @@ class Lidar:
                 gcmd.respond_info("Plate check: failed (%s), skipped" % (e,))
             except Exception:
                 logging.exception("LIDAR_PLATE_CHECK: console")
+        if abort:
+            raise self.printer.command_error(abort)
 
     def _plate_check(self, gcmd):
+        """The check; with ABORT=1 and debris found, the error message that
+        stops START_PRINT (no pause), else None."""
+        abort = None
         thr = self._job_param(gcmd, "THRESHOLD", float)
         if thr is None:
             thr = self.PLATE_THRESHOLD
@@ -3360,8 +3383,16 @@ class Lidar:
             self.plate_clear = False
             msg = ("Plate check: something on the plate at X%.0f Y%.0f"
                    " (+%.2fmm) - clear it and resume" % worst)
-            self._notify(msg, "warn")
-            self._fl_pause(gcmd, msg)
+            if str(gcmd.get("ABORT", "0")).strip() == "1":
+                abort = ("Plate check: something on the plate at X%.0f"
+                         " Y%.0f (+%.2fmm) - START_PRINT stopped, heaters"
+                         " off; clear the plate and start the print"
+                         " again" % worst)
+                msg = abort
+                self._notify(msg, "warn")
+            else:
+                self._notify(msg, "warn")
+                self._fl_pause(gcmd, msg)
         else:
             self.plate_clear = True
             msg = "Plate check: clear (%d rows, threshold %.2fmm)" % (
@@ -3394,6 +3425,7 @@ class Lidar:
         self._trend_log("plate", rec)
         self._report("plate", msg, clear=self.plate_clear,
                      debris=len(debris), mismatch=mismatch)
+        return abort
 
     # ---------------------------------------------------- LiDAR soak (FL3)
     # _GLASS_SOAK's variables (tuning.cfg) and their defaults
@@ -3423,7 +3455,8 @@ class Lidar:
 
     def _soak_spots(self, gcmd):
         """The laser spots (bed X, Y): SPOTS="x,y;x,y;..." (the first one
-        the Z home spot), else the home spot of _HOMING_PARAMS and the
+        the Z home spot), else the home spot of _HOMING_PARAMS (a nozzle
+        position: plus the probe's offset, where the probe reads) and the
         corners of the mesh area inset SOAK_INSET (front-left, front-right,
         back-right, back-left). ValueError when there are none."""
         raw = self._job_param(gcmd, "SPOTS")
@@ -3444,6 +3477,13 @@ class Lidar:
             home = (float(hp["home_x"]), float(hp["home_y"]))
         except (KeyError, TypeError, ValueError):
             raise ValueError("no Z home spot (_HOMING_PARAMS home_x/home_y)")
+        probe = self.printer.lookup_object("probe", None)
+        try:
+            po = [float(v) for v in probe.get_offsets()[:2]]
+            if all(math.isfinite(v) for v in po):
+                home = (round(home[0] + po[0], 3), round(home[1] + po[1], 3))
+        except Exception:
+            pass        # no probe (or no offsets): the nozzle's spot
         bm = self.printer.lookup_object("bed_mesh", None)
         cfg = getattr(getattr(bm, "bmc", None), "orig_config", None) or {}
         try:
@@ -3527,15 +3567,22 @@ class Lidar:
         "Glass soak with the LiDAR: the home spot and the print-area corners"
         " every 40 s until the bed stops moving (BED_TEMP= heats first,"
         " SPOTS=\"x,y;...\", FORCE=1 with the switch off); on a LiDAR"
-        " failure the probe soak runs; never fails")
+        " failure the probe soak runs (FALLBACK=0: only lidar.soak_failed is"
+        " set, the caller runs it); never fails")
 
     def cmd_LIDAR_SOAK(self, gcmd):
-        # never raises: a LiDAR failure becomes the probe soak
+        # never raises: a LiDAR failure becomes the probe soak. FALLBACK=0
+        # (from inside _GLASS_SOAK): only soak_failed is set and the caller
+        # runs the probe soak; _GLASS_SOAK run from here would be refused by
+        # Klipper as a recursive macro call
+        self.soak_failed = None
+        fallback = str(gcmd.get("FALLBACK", "1")).strip() != "0"
         try:
             reason = self._soak(gcmd)
         except Exception as e:
             logging.exception("LIDAR_SOAK")
             reason = "error: %s" % (e,)
+        self.soak_failed = reason is not None
         if reason is None:
             return
         if self.printer.is_shutdown():
@@ -3548,7 +3595,8 @@ class Lidar:
             self._trend_log("soak", {
                 "date": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "method": "probe", "reason": reason})
-            self.gcode.run_script_from_command(self.SOAK_FALLBACK)
+            if fallback:
+                self.gcode.run_script_from_command(self.SOAK_FALLBACK)
         except Exception as e:
             logging.exception("LIDAR_SOAK: probe soak")
             try:
@@ -3793,7 +3841,9 @@ class Lidar:
             {"cmd": "purge_analyze", "job": self._safe_job(self._job_key()),
              "patch": [px, py, w, d], "plan": plan}, self.PURGE_SPEC, 60.0)
         plate = self._job_plate()
-        bias = self._fl_bias_for(plate, key) or 0.0
+        # the bias table is kept under the LIDAR_PLATE name (FIRST_LAYER_BIAS,
+        # as _fl_analyze reads it), not the slicer's plate type
+        bias = self._fl_bias_for(self._saved().get("lidar_plate"), key) or 0.0
         cov = rep["coverage"]
         adj, t = lidar_checks.purge_offset(rep["median_raw"], height, bias)
         rec = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "method": "patch",
@@ -5876,6 +5926,9 @@ class Lidar:
                     for x, v in zip(xs, row)] for y, row in zip(ys, matrix)]
             gcmd.respond_info("First-layer correction map: %d cells, plate %s"
                               % (len(grid), plate))
+            # this job's mesh has the map taken off: its first-layer check
+            # measures what is left (meta corrmap_applied, _fl_analyze)
+            self.corrmap_applied = (self._job_key(), plate)
             return out
         except Exception as e:
             logging.exception("LiDAR: first-layer correction map")
@@ -6798,6 +6851,10 @@ class Lidar:
                 "z_offset": round(self._fl_z_offset(), 5),
                 # the learned correction map is kept per plate (FL1)
                 "plate": self._job_plate()}
+        # the mesh of this job had the plate's map taken off: the service
+        # folds residual + map (the residual alone settles at half the error)
+        meta["corrmap_applied"] = self.corrmap_applied == (
+            self._job_key(), meta["plate"])
         plan = {"strips": fl["strips"], "y0": fl["y0"], "y1": fl["y1"],
                 "step": fl["step"], "x_dir": self.x_dir,
                 "z_before": fl["z_before"], "z_after": fl["z_after"],

@@ -68,7 +68,7 @@ tests/                   unit tests: python3 -I -m unittest discover -s tests -t
 | `First_Layer_Learn` | off | on: the Z offset learned per filament from those checks is applied after the nozzle touch |
 | `First_Layer_Action` | on | after the first-layer check, objects with no plastic at all are excluded, and the print is paused when none would be left. Off: the verdicts are only reported. A thin white part on black PEI can be missed: switch off if it excludes wrongly |
 | `LiDAR_Soak` | off | on: START_PRINT soaks the glass with the LiDAR (`LIDAR_SOAK`) instead of probe touches |
-| `Plate_Check` | off | on: after the mesh, this job's LiDAR scans are checked for debris (`LIDAR_PLATE_CHECK`, pauses) |
+| `Plate_Check` | off | on: after the mesh, this job's LiDAR scans are checked for debris (`LIDAR_PLATE_CHECK`); debris stops START_PRINT with an error, heaters off |
 | `Purge_Check` | off | on: the purge is a solid patch measured by the LiDAR (`LIDAR_PURGE_CHECK`, report only) |
 | `LiDAR_Mesh` | off (here on, since 2026-11-01) | on: START_PRINT meshes with the LiDAR instead of the Microprobe, ~12 min faster, same first layer (see *LiDAR bed mesh*); the Microprobe takes over when the LiDAR can't |
 | `LiDAR_Camera` | off | on: the LiDAR's IR camera is a second webcam in Fluidd (see *LiDAR status, camera and stream mode*); off hides it and keeps the fill light off |
