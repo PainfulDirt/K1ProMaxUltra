@@ -284,6 +284,18 @@ class TestSecurityCheck(SecTest):
                       res.stdout)
         self.assertNotIn("*.local", res.stdout)
 
+    def test_check_lists_ipv6_wildcard_listeners(self):
+        # review finding 11: :::port also accepts IPv4 (dual stack)
+        self.fr.write("/fake/netstat",
+                      "Proto Recv-Q Send-Q Local Address  Foreign Address State\n"
+                      "tcp 0 0 0.0.0.0:7125 0.0.0.0:* LISTEN\n"
+                      "tcp 0 0 :::4408 :::* LISTEN\n"
+                      "tcp 0 0 ::1:7200 :::* LISTEN\n")
+        res = self.check()
+        self.assertIn("INFO listening on 0.0.0.0:7125", res.stdout)
+        self.assertIn("INFO listening on :::4408", res.stdout)
+        self.assertNotIn("7200", res.stdout)
+
     def test_check_warns_wide_trust(self):
         self.trusted("127.0.0.1", "10.0.0.0/8", "192.168.50.1")
         res = self.check()

@@ -127,7 +127,7 @@ main() {
     fi
 
     # --- listening sockets -----------------------------------------------------
-    netstat -ltn 2> /dev/null | awk '$4 ~ /^0\.0\.0\.0:/ { print $4 }' | sort -u |
+    netstat -ltn 2> /dev/null | awk '$4 ~ /^(0\.0\.0\.0|::):[0-9]+$/ { print $4 }' | sort -u |
         while IFS= read -r s; do
             info "listening on $s"
         done
