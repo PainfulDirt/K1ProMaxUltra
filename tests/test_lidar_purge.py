@@ -420,6 +420,28 @@ class TestPurgeCommand(unittest.TestCase):
         self.assertIn("_AREA_PURGE MODE=purge", rig.scripts())
         self.assertNotIn("_PURGE_PATCH", rig.scripts())
 
+    def test_prime_line_keep_out_refusal_skips(self):
+        # _PURGE_PATCH primes 3 mm in front of the patch (Y77): a zone edge
+        # at the prime line's right end refuses the patch before it prints
+        rig = PurgeRig()
+        rig.printer.objects["keep_out"] = EdgeKeepOut((120.0, 77.0))
+        rig.run()
+        self.assertIn("_AREA_PURGE MODE=purge", rig.scripts())
+        self.assertNotIn("_PURGE_PATCH", rig.scripts())
+        self.assertEqual(rig.lidar._scan_dwell.calls, [])
+
+    def test_prime_line_inside_travel(self):
+        # a print at the front edge: the patch goes where its prime line
+        # (3 mm in front) stays inside the travel
+        rig = PurgeRig()
+        th = rig.printer.lookup_object("toolhead")
+        th.axis_minimum[1] = -2.0
+        rig.run(PRINT_MIN="100,20", PRINT_MAX="200,200")
+        patch = [s for s in rig.gcode.scripts if s.startswith("_PURGE_PATCH")]
+        self.assertEqual(len(patch), 1, rig.said())
+        y = float(patch[0].split(" Y=")[1].split()[0])
+        self.assertGreaterEqual(y - 3.0, -2.0 + rig.lidar.PURGE_REACH_MARGIN)
+
     def test_not_homed_falls_back(self):
         rig = PurgeRig()
         rig.printer.lookup_object("toolhead").homed_axes = ""

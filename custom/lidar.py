@@ -3656,6 +3656,7 @@ class Lidar:
     PURGE_SCAN_PAD = 8.0               # mm of bare plate before/after it
     PURGE_STEP = 1.0                   # mm between scan rows
     PURGE_REACH_MARGIN = 1.0           # mm inside the travel limits
+    PURGE_PRIME_GAP = 3.0              # mm: _PURGE_PATCH's prime line in front
     PURGE_SPEC = (("median_raw", (int, float, type(None))),
                   ("coverage", (int, float, type(None))))
 
@@ -3714,14 +3715,15 @@ class Lidar:
     def _purge_reach(self, z):
         """(xmin, xmax, ymin, ymax) of bed positions both the nozzle and the
         laser (at nozzle height z) reach, PURGE_REACH_MARGIN inside; the
-        laser also PURGE_SCAN_PAD beyond the patch in Y."""
+        laser also PURGE_SCAN_PAD beyond the patch in Y, the nozzle also
+        _PURGE_PATCH's prime line PURGE_PRIME_GAP in front of it."""
         st = self.printer.lookup_object("toolhead").get_status(
             self.reactor.monotonic())
         lo, hi = st["axis_minimum"], st["axis_maximum"]
         xo, yo = self._xo(z), self._yo(z)
         m, pad = self.PURGE_REACH_MARGIN, self.PURGE_SCAN_PAD
         return (max(lo[0], lo[0] + xo) + m, min(hi[0], hi[0] + xo) - m,
-                max(lo[1], lo[1] + yo + pad) + m,
+                max(lo[1] + self.PURGE_PRIME_GAP, lo[1] + yo + pad) + m,
                 min(hi[1], hi[1] + yo - pad) - m)
 
     def _purge_check(self, gcmd, state):
@@ -3756,9 +3758,12 @@ class Lidar:
         xo, yo = self._xo(z), self._yo(z)
         pos = self.printer.lookup_object("toolhead").get_position()
         try:
-            # the patch itself (nozzle), then the scan strip and the moves
-            # to it (laser coordinates at z)
-            self._check_reach(gcmd, [(px, py, px + w, py),
+            # the patch itself and its prime line in front (nozzle), then
+            # the scan strip and the moves to it (laser coordinates at z)
+            g = self.PURGE_PRIME_GAP
+            self._check_reach(gcmd, [(px, py - g, px + w, py - g),
+                                     (px + w, py - g, px + w, py),
+                                     (px, py, px + w, py),
                                      (px + w, py, px + w, py + d),
                                      (px + w, py + d, px, py + d),
                                      (px, py + d, px, py)])
