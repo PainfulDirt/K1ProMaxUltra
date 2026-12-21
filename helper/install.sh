@@ -32,12 +32,12 @@ chown -R k1lidar:k1lidar /var/lib/k1-lidar
 printf '# written by helper/install.sh from custom/k1max-net.env\n%s\n' \
     "$ENV" > /etc/default/k1-lidar
 chmod 0644 /etc/default/k1-lidar
-# the service, the camera/PA/flow modules it imports (and the trend page
-# renderer, helper/lidar_trend.py, once it exists) and the shared analysis
-# (lidar.py imports lidar_checks.py)
+# the service, the camera/PA/flow modules it imports, the trend page
+# renderer (lidar_trend.py: /var/lib/k1-lidar/trend.html, mode 0640, group
+# k1lidar) and the shared analysis (lidar.py imports lidar_checks.py)
 cp "$R/custom/lidar.py" "$R/custom/lidar_checks.py" "$R"/helper/lidar_*.py \
     /opt/k1-lidar/
-for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py; do
+for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py lidar_trend.py; do
     [ -f "/opt/k1-lidar/$m" ] || { echo "missing /opt/k1-lidar/$m"; exit 1; }
 done
 ls /opt/k1-lidar
