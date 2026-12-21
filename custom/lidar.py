@@ -3291,14 +3291,19 @@ class Lidar:
     desc_LIDAR_PLATE_CHECK = (
         "Debris on the plate from this job's LiDAR mesh and bare-plate scans"
         " (THRESHOLD=0.10 mm): pauses a print when something lies there,"
-        " says when the plate looks different (PLATE=); never fails, sets"
-        " lidar.plate_clear")
+        " says when the plate looks different (PLATE=); ABORT=1 (START_PRINT):"
+        " debris stops with an error instead of a pause; otherwise never"
+        " fails; sets lidar.plate_clear")
 
     def cmd_LIDAR_PLATE_CHECK(self, gcmd):
-        # never raises (START_PRINT goes on; the status says what happened)
+        # never raises (START_PRINT goes on; the status says what happened),
+        # except ABORT=1 with debris found: a PAUSE from inside START_PRINT
+        # only takes effect after the rest of START_PRINT (heating, purge)
+        # has run, so START_PRINT is stopped with an error instead
         self.plate_clear = None
+        abort = None
         try:
-            self._plate_check(gcmd)
+            abort = self._plate_check(gcmd)
         except Exception as e:
             logging.exception("LIDAR_PLATE_CHECK")
             self.plate_clear = None
@@ -3306,8 +3311,13 @@ class Lidar:
                 gcmd.respond_info("Plate check: failed (%s), skipped" % (e,))
             except Exception:
                 logging.exception("LIDAR_PLATE_CHECK: console")
+        if abort:
+            raise self.printer.command_error(abort)
 
     def _plate_check(self, gcmd):
+        """The check; with ABORT=1 and debris found, the error message that
+        stops START_PRINT (no pause), else None."""
+        abort = None
         thr = self._job_param(gcmd, "THRESHOLD", float)
         if thr is None:
             thr = self.PLATE_THRESHOLD
@@ -3360,8 +3370,16 @@ class Lidar:
             self.plate_clear = False
             msg = ("Plate check: something on the plate at X%.0f Y%.0f"
                    " (+%.2fmm) - clear it and resume" % worst)
-            self._notify(msg, "warn")
-            self._fl_pause(gcmd, msg)
+            if str(gcmd.get("ABORT", "0")).strip() == "1":
+                abort = ("Plate check: something on the plate at X%.0f"
+                         " Y%.0f (+%.2fmm) - START_PRINT stopped, heaters"
+                         " off; clear the plate and start the print"
+                         " again" % worst)
+                msg = abort
+                self._notify(msg, "warn")
+            else:
+                self._notify(msg, "warn")
+                self._fl_pause(gcmd, msg)
         else:
             self.plate_clear = True
             msg = "Plate check: clear (%d rows, threshold %.2fmm)" % (
@@ -3394,6 +3412,7 @@ class Lidar:
         self._trend_log("plate", rec)
         self._report("plate", msg, clear=self.plate_clear,
                      debris=len(debris), mismatch=mismatch)
+        return abort
 
     # ---------------------------------------------------- LiDAR soak (FL3)
     # _GLASS_SOAK's variables (tuning.cfg) and their defaults

@@ -289,14 +289,17 @@ class PlateCheckTests(unittest.TestCase):
         L = lines(AFTER, printer({"Plate_Check": 1}),
                   {"PLATE": "Textured PEI Plate"}, RAW)
         i = index_of(L, "LIDAR_PLATE_CHECK")
-        self.assertEqual(L[i], 'LIDAR_PLATE_CHECK PLATE="Textured PEI Plate"')
+        # ABORT=1: debris stops START_PRINT with an error (no PAUSE that
+        # the rest of START_PRINT would run past)
+        self.assertEqual(L[i], 'LIDAR_PLATE_CHECK PLATE="Textured PEI Plate"'
+                               ' ABORT=1')
         self.assertGreater(i, index_of(L, "_LIDAR_PRINT_SCAN"))
         self.assertGreater(i, index_of(L, "FILAMENT_APPLY"))
         self.assertEqual(i, len(L) - 1)
 
     def test_plate_check_no_plate(self):
         L = lines(AFTER, printer({"Plate_Check": 1}))
-        self.assertIn('LIDAR_PLATE_CHECK PLATE=""', L)
+        self.assertIn('LIDAR_PLATE_CHECK PLATE="" ABORT=1', L)
 
     def test_plate_check_off_or_no_lidar(self):
         for p in (printer(), printer({"Plate_Check": 1}, lidar=False)):
