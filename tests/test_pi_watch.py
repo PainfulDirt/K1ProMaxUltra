@@ -71,8 +71,12 @@ class TestWatchConfig(unittest.TestCase):
         self.assertEqual((c.poll_s, c.down_after_s, c.stall_after_s, c.part_ready_c,
                           c.part_ready_timeout_s, c.auto_off, c.auto_off_delay_s,
                           c.auto_off_extruder_c, c.auto_off_bed_c, c.plug_device),
-                         (10, 60, 900, 35.0, 14400, False, 600, 50.0, 40.0,
+                         (10, 60, 900, 35.0, 14400, False, 600, 50.0, 35.0,
                           "printer_plug"))
+
+    def test_auto_off_bed_follows_part_ready(self):
+        c = cfg(K1PI_PART_READY_C=30)
+        self.assertEqual((c.part_ready_c, c.auto_off_bed_c), (30.0, 30.0))
 
     def test_env(self):
         c = cfg(K1PI_POLL_S=5, K1PI_DOWN_AFTER_S=20, K1PI_STALL_AFTER_S=300,
@@ -324,7 +328,7 @@ class TestAutoOff(WatchCase):
         return self.step(100, snap(print_state=state, extruder_temp=200,
                                    bed_temp=60, idle_state="Ready"))
 
-    def cool(self, t, extruder=45.0, bed=38.0, idle="Ready", state="complete"):
+    def cool(self, t, extruder=45.0, bed=35.0, idle="Ready", state="complete"):
         return self.step(100 + t, snap(print_state=state, extruder_temp=extruder,
                                        bed_temp=bed, idle_state=idle))
 
@@ -337,16 +341,38 @@ class TestAutoOff(WatchCase):
     def test_auto_off_conditions(self):
         self.make(K1PI_AUTO_OFF=1)
         self.finish()
-        self.assertEqual(kinds(self.cool(599)), [])
-        self.assertEqual(kinds(self.cool(600, extruder=55)), [])
-        self.assertEqual(kinds(self.cool(600, bed=41)), [])
-        self.assertEqual(kinds(self.cool(600, idle="Printing")), [])
+        self.assertEqual(kinds(self.cool(599, bed=36)), [])
+        self.assertEqual(kinds(self.cool(600, extruder=55, bed=36)), [])
+        self.assertEqual(kinds(self.cool(600, bed=36)), [])
+        self.assertEqual(kinds(self.cool(600, idle="Printing", bed=36)), [])
         acts = self.cool(600)
         self.assertEqual(kinds(acts), ["power_off", "notify"])
         self.assertEqual(acts[1].level, "info")
-        self.assertTrue(acts[1].message.startswith(
-            "Powering the printer off after cooldown"))
+        # one message: the power-off carries the part-ready text
+        self.assertEqual(acts[1].message,
+                         "Powering the printer off after cooldown. "
+                         "Part ready to remove: cube.gcode (bed 35 °C)")
         self.assertEqual(kinds(self.cool(700)), [])
+
+    def test_auto_off_waits_for_part_ready_temperature(self):
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        for t in (600, 1200, 3000):
+            self.assertEqual(kinds(self.cool(t, extruder=30, bed=35.5)), [], t)
+        self.assertEqual(kinds(self.cool(3100, extruder=30, bed=35.0)),
+                         ["power_off", "notify"])
+
+    def test_auto_off_after_part_ready_sent(self):
+        self.make(K1PI_AUTO_OFF=1)
+        self.finish()
+        # the bed reached 35 °C before the delay ran out: part ready goes alone
+        acts = self.cool(300, bed=35.0)
+        self.assertEqual(kinds(acts), ["notify"])
+        self.assertTrue(acts[0].message.startswith("Part ready to remove"))
+        acts = self.cool(600, bed=33.0)
+        self.assertEqual(kinds(acts), ["power_off", "notify"])
+        self.assertEqual(acts[1].message,
+                         "Powering the printer off after cooldown (bed 33 °C)")
 
     def test_auto_off_not_silenced(self):
         self.make(K1PI_AUTO_OFF=1)
