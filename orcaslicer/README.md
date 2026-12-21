@@ -80,8 +80,16 @@ For fun and bragging rights. Use them with the **`PLA Speed Benchy @K1 Max Tuned
 
 ## Why the settings are what they are
 
-- **Start G-code** is just `START_PRINT`. The printer does the rest itself: glass soak, hot Z re-home, adaptive mesh, nozzle wipe, load-cell nozzle touch and purge. The stock `T0`, which Klipper doesn't know, and the extra Z moves are removed.
-- **Layer progress:** every layer sends `SET_PRINT_STATS_INFO`, so Fluidd and the screen show layer X/Y and "pause at layer" works.
+- **Start G-code** is one `START_PRINT` line. The printer does the rest itself: glass soak, hot Z re-home, adaptive mesh, nozzle wipe, load-cell nozzle touch and purge. The stock `T0`, which Klipper doesn't know, and the extra Z moves are removed. START_PRINT receives (`START_PARAMS` in `make_profiles.py`):
+  - `EXTRUDER_TEMP`, `BED_TEMP`, `CHAMBER_TEMP`: first-layer temperatures and the chamber target.
+  - `PROFILE`: the presets' date (`PRESET_DATE`); the printer records it in the start report and arms the first-layer check only when it is there.
+  - `FILAMENT_NAME`, `FILAMENT_TYPE`: the filament card key under which the printer keeps the filament's PA and flow.
+  - `FIRST_LAYER_HEIGHT`: for the first-layer check.
+  - `PRINT_MIN`, `PRINT_MAX`: the whole first layer, so the purge line goes outside the brim.
+  - `NOZZLE`, `PLATE`: the printer checks them against the nozzle it has saved and the plate, before any heating.
+
+  `PROFILE`, `FILAMENT_NAME`, `FILAMENT_TYPE` and `PLATE` are in double quotes, because names like `Textured PEI Plate` contain spaces; so filament and plate names must not contain `"`. Files sliced with older presets lack `PROFILE`, `NOZZLE` and `PLATE`: they still print, with warnings.
+- **Layer progress:** every layer sends `SET_PRINT_STATS_INFO`, so Fluidd and the screen show layer X/Y and "pause at layer" works. At the start of layer 2 the layer G-code calls `_FIRST_LAYER_AFTER`, the printer's check of the finished first layer.
 - **Object labels are on.** The adaptive bed mesh reads them.
 - **Acceleration:** walls 4000–5000, top surfaces 2500–3000, infill 8000–10000, travel 12000. The input shaper result (X 3hump_ei 77.6 Hz, Y ei 52 Hz) gives crisp corners up to roughly 4400–5800 mm/s².
 - **Jerk is 0**, so Orca no longer overrides the printer's corner velocity of 5 (the value the shaper was tuned with). The stock Creality profile forced 20.
