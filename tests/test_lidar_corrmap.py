@@ -264,6 +264,34 @@ class TestFlAnalyzeMeta(unittest.TestCase):
         req = lidar._svc.calls[0][0][0]
         self.assertEqual(req["cmd"], "fl_analyze")
         self.assertEqual(req["meta"]["plate"], "Cool Plate")
+        self.assertIs(req["meta"]["corrmap_applied"], False)
+
+    def test_meta_says_map_applied(self):
+        # review fix: the service folds residual + applied map, so it needs
+        # to know that this print's mesh had the map taken off
+        lidar, printer = make_lidar()
+        printer.add_object("output_pin First_Layer_Learn", FakePin(1))
+        lidar.job_ctx = {"plate": "Cool Plate"}
+        lidar.job_ctx_time = printer.reactor.monotonic()
+        gcode = printer.lookup_object("gcode")
+        lidar._svc = Recorder(result={"ok": True, "cell": 10.0,
+                                      "cells": CELLS})
+        lidar._corrmap_apply(FakeGCmd(gcode, "X"), XS, YS, MATRIX)
+        lidar.fl = {"id": "f1", "file": "a.gcode", "filament": "PLA",
+                    "filament_name": "PLA", "strips": [100.0], "y0": 50.0,
+                    "y1": 60.0, "step": 0.5, "z_before": 3.0,
+                    "z_after": 3.2, "height": 0.2, "objects": []}
+        lidar._fl_z_offset = lambda: 0.0
+        lidar._fl_key = lambda fl: "PLA|0.4"
+        lidar._svc = Recorder(raises=command_error("stop"))
+        lidar._fl_analyze(FakeGCmd(gcode, "X"))
+        self.assertIs(lidar._svc.calls[0][0][0]["meta"]["corrmap_applied"],
+                      True)
+        # another plate (or job): not this map
+        lidar.job_ctx = {"plate": "Textured PEI Plate"}
+        lidar._fl_analyze(FakeGCmd(gcode, "X"))
+        self.assertIs(lidar._svc.calls[1][0][0]["meta"]["corrmap_applied"],
+                      False)
 
 
 # --- service: fl_report per plate, corrmap_get --------------------------
@@ -288,12 +316,14 @@ class TestServiceCorrmap(unittest.TestCase):
         lidar.fl_analyze = fl_analyze
         lidar_service.fl_html = lambda *a: "<html></html>"
 
-    def _report(self, plate, coarse, fid="f1"):
+    def _report(self, plate, coarse, fid="f1", applied=None):
         self.coarse = coarse
         fl = {"before": {100.0: {50.0: [0.0]}},
               "after": {100.0: {50.0: [0.0]}}}
         plan = {"height": 0.2, "objects": []}
         meta = {"time": "2026-12-21T10:00"}
+        if applied is not None:
+            meta["corrmap_applied"] = applied
         if plate is not None:
             meta["plate"] = plate
         return self.ls.fl_report(self.dir, fid, plan, fl, meta)
@@ -324,6 +354,25 @@ class TestServiceCorrmap(unittest.TestCase):
         self.assertAlmostEqual(cool["15,17"][0], 0.7 * 0.02 + 0.3 * 0.04)
         self.assertEqual(cool["2,3"], [0.01, 1])
         self.assertEqual(pei, {"15,17": [-0.01, 1]})
+
+    def test_learned_map_converges_to_the_error(self):
+        # review fix: the residuals are measured on prints whose mesh had
+        # the map taken off; folding them alone settles at half the error
+        err = {(15, 17): 0.03, (2, 3): -0.03}
+        for k in range(40):
+            try:
+                cells = self._map()["plates"]["Cool Plate"]
+            except (IOError, OSError, KeyError):
+                cells = {}
+            grid = corrmap_grid(cells)
+            coarse = [[(i + 0.5) * 10.0, (j + 0.5) * 10.0,
+                       e - grid.get((i, j), 0.0), 30]
+                      for (i, j), e in err.items()]
+            self._report("Cool Plate", coarse, "f%d" % k,
+                         applied=bool(grid))
+        grid = corrmap_grid(self._map()["plates"]["Cool Plate"])
+        for c, e in err.items():
+            self.assertAlmostEqual(grid[c], e, delta=0.002)
 
     def test_fl_report_no_plate_is_unknown(self):
         self._report(None, [[5.0, 5.0, 0.01, 30]])

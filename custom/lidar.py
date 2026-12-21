@@ -2359,6 +2359,8 @@ class Lidar:
         # LIDAR_SOAK: None until it runs, True when the LiDAR could not soak
         # (_GLASS_SOAK_PROBE IF_LIDAR_FAILED=1 then runs the probe soak)
         self.soak_failed = None
+        # (job key, plate) of the last mesh the learned map was taken off
+        self.corrmap_applied = None
         for cmd in ("LIDAR_STATUS", "LIDAR_SCAN", "LIDAR_PA_CREALITY",
                     "LIDAR_OFFSET_CALIBRATE", "LIDAR_TIMING",
                     "LIDAR_BED_MESH", "LIDAR_TWIST_CALIBRATE",
@@ -5914,6 +5916,9 @@ class Lidar:
                     for x, v in zip(xs, row)] for y, row in zip(ys, matrix)]
             gcmd.respond_info("First-layer correction map: %d cells, plate %s"
                               % (len(grid), plate))
+            # this job's mesh has the map taken off: its first-layer check
+            # measures what is left (meta corrmap_applied, _fl_analyze)
+            self.corrmap_applied = (self._job_key(), plate)
             return out
         except Exception as e:
             logging.exception("LiDAR: first-layer correction map")
@@ -6836,6 +6841,10 @@ class Lidar:
                 "z_offset": round(self._fl_z_offset(), 5),
                 # the learned correction map is kept per plate (FL1)
                 "plate": self._job_plate()}
+        # the mesh of this job had the plate's map taken off: the service
+        # folds residual + map (the residual alone settles at half the error)
+        meta["corrmap_applied"] = self.corrmap_applied == (
+            self._job_key(), meta["plate"])
         plan = {"strips": fl["strips"], "y0": fl["y0"], "y1": fl["y1"],
                 "step": fl["step"], "x_dir": self.x_dir,
                 "z_before": fl["z_before"], "z_after": fl["z_after"],
