@@ -18,6 +18,8 @@
 #                             corner), CW when (m > 0) == cw_raises
 #   classify_jump             a tilt change between prints, named as a Z belt
 #                             tooth skip when the lead screws are known
+#   moved_screws              the screw whose single turn explains a tilt
+#                             change (both, for opposite corners), else none
 #
 # Feature A (FG8): BED_SCREWS_RECORD (from _START_PRINT_BED_MESH, never raises)
 # fits the active mesh with a plane and appends an entry to variables.cfg
@@ -375,6 +377,44 @@ def classify_jump(prev, cur, screws, ref, jump, z_screws=None, tooth=None):
                     kind = "Z belt: lead screw %d looks %+d tooth off" % (
                         i + 1, teeth)
     return kind, d
+
+
+def moved_screws(da, db, screws, rel=0.3):
+    """Which single screw explains the tilt change (da, db), as [(screw,
+    mm)] (+ raised), best first. The bed rests on springs at the screws: a
+    turn of screw i by m settles it to the least squares plane through the
+    screw heights (m at i, 0 at the others). The height offset of a change
+    is unknown (the mesh is zero-referenced), so the slopes are compared,
+    at the screws relative to their centroid: a screw is named when its
+    single move explains the change within rel of the largest change at
+    every screw. Opposite corners of a rectangle explain it equally (one
+    up, the other down): both are returned. [] when none does (more than
+    one screw moved, or no change)."""
+    n = len(screws)
+    cx = sum(x for x, _ in screws) / n
+    cy = sum(y for _, y in screws) / n
+    sxx = sum((x - cx) ** 2 for x, _ in screws)
+    syy = sum((y - cy) ** 2 for _, y in screws)
+    sxy = sum((x - cx) * (y - cy) for x, y in screws)
+    det = sxx * syy - sxy * sxy
+    o = [da * (x - cx) + db * (y - cy) for x, y in screws]
+    big = max(abs(v) for v in o)
+    if big < 1e-9 or det <= 0.0:
+        return []
+    found = []
+    for i, (xi, yi) in enumerate(screws):
+        ex, ey = xi - cx, yi - cy
+        ga, gb = (syy * ex - sxy * ey) / det, (sxx * ey - sxy * ex) / det
+        u = [ga * (x - cx) + gb * (y - cy) for x, y in screws]
+        uu = sum(v * v for v in u)
+        if uu <= 0.0:
+            continue
+        m = sum(a * b for a, b in zip(o, u)) / uu
+        res = max(abs(a - m * b) for a, b in zip(o, u))
+        if res <= rel * big:
+            found.append((round(res, 6), i, m))
+    found.sort()
+    return [(i, m) for _, i, m in found]
 
 
 # --- storage ---------------------------------------------------------------
@@ -757,9 +797,31 @@ class BedScrews:
             return None, used
         return estimate([entry_fit(e) for e in used]), used
 
+    def _moved_words(self, flag):
+        """'rear left up 0.40 mm or front right down 0.40 mm', 'screw
+        unknown ...', or None for a flag stored before "moved" existed."""
+        moved = flag.get("moved")
+        if not isinstance(moved, list):
+            return None
+        words = []
+        for item in moved:
+            try:
+                i, m = int(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                return None
+            if not 0 <= i < len(self.names):
+                return None
+            words.append("%s %s %.2f mm" % (
+                self.names[i], "up" if m > 0 else "down", abs(m)))
+        if not words:
+            return "up to %.2f mm at the screws, screw unknown (more than" \
+                " one moved?)" % (abs(flag.get("mm", 0.0)),)
+        return " or ".join(words)
+
     def _flag_text(self, flag):
         i = flag.get("screw", 0)
         name = self.names[i] if 0 <= i < len(self.names) else "a screw"
+        moved = self._moved_words(flag)
         if flag.get("lead") and flag.get("teeth"):
             kind = "Z belt: lead screw %d looks %+d tooth off" % (
                 flag["lead"], flag["teeth"])
@@ -767,9 +829,12 @@ class BedScrews:
             kind = GENERIC_JUMP
         when = ("confirmed over 2 prints" if flag.get("confirmed")
                 else "since the last print")
-        return ("Bed tilt changed by %.2f mm at %s, %s: %s. Check, then"
-                " SCREWS_ADJUSTED" % (abs(flag.get("mm", 0.0)), name, when,
-                                      kind))
+        if moved is not None:
+            what = "Bed tilt changed: %s" % (moved,)
+        else:
+            what = "Bed tilt changed by %.2f mm at %s" % (
+                abs(flag.get("mm", 0.0)), name)
+        return "%s, %s: %s. Check, then SCREWS_ADJUSTED" % (what, when, kind)
 
     def _words(self, adv):
         parts = []
@@ -990,11 +1055,19 @@ class BedScrews:
         if r is None:
             return [], None
         kind, d = r
-        w = max(range(len(d)), key=lambda i: abs(d[i]))
+        # the screw that moved, not the one furthest from the zero
+        # reference (with the default layout always a front one)
+        moved = moved_screws(cur["a"] - prev["a"], cur["b"] - prev["b"],
+                             self.screws)
+        if moved:
+            w, mm = moved[0]
+        else:
+            w, mm = -1, max(abs(v) for v in d)
         m = re.match(r"Z belt: lead screw (\d+) looks ([+-]\d+)", kind)
         tilt["flag"] = {
             "time": entry[E_TIME], "kind": "jump", "screw": w,
-            "mm": round(d[w], 3),
+            "mm": round(mm, 3),
+            "moved": [[i, round(v, 3)] for i, v in moved],
             "lead": int(m.group(1)) if m else None,
             "teeth": int(m.group(2)) if m else None,
             "confirmed": 0,
@@ -1002,7 +1075,7 @@ class BedScrews:
                      "b": round(prev["b"] * 1e6, 1),
                      "err": round(prev["err"] * 1000.0, 1)}}
         return (["bed screws: " + self._flag_text(tilt["flag"])],
-                "JUMP %+.2f mm %s" % (d[w], self.names[w]))
+                "JUMP " + gcode_safe(self._moved_words(tilt["flag"])))
 
     cmd_BED_SCREWS_STATUS_help = (
         "Screw advice from the tilt history; ALL=1 lists the entries")
