@@ -40,3 +40,4 @@ id_ed25519*
 wpa_supplicant*
 *.pyc
 __pycache__/
+moonraker.secrets
