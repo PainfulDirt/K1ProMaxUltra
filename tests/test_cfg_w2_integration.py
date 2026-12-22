@@ -65,7 +65,7 @@ class SectionTests(unittest.TestCase):
 
     def test_hotend_guard_values_and_last(self):
         self.assertEqual(section("hotend_guard"), {
-            "min_rpm": "1000", "bad_readings": "3", "poll_interval": "5.0",
+            "min_rpm": "4000", "bad_readings": "3", "poll_interval": "5.0",
             "nozzle_mcu_temp_max": "80", "mcu_temp_max": "80"})
         # right after [start_report]; W6's notification macros follow it
         secs = tuning().sections()
@@ -128,7 +128,7 @@ class PluginLoadTests(unittest.TestCase):
     def test_hotend_guard_loads(self):
         hg = self.load("hotend_guard")
         self.assertEqual((hg.min_rpm, hg.bad_readings, hg.poll_interval),
-                         (1000.0, 3, 5.0))
+                         (4000.0, 3, 5.0))
         self.assertEqual(hg.limits, {"nozzle_mcu_temp": 80.0,
                                      "mcu_temp": 80.0})
 

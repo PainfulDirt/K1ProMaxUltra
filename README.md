@@ -255,7 +255,7 @@ The LiDAR service runs as user `k1lidar` with `OOMScoreAdjust=-500`, accepts con
 | `detector` | `k1-detector`, a failed-print detector. Installed **disabled** and report-only (`K1PI_DETECT_PAUSE=0`); needs a 64-bit OS. The model loads (sha256 checked again) when a print reaches layer 2 and is dropped when it ends. 512M is a starting value, not a measurement: `python -m k1pi.detector --image frame.jpg` under that limit prints the peak memory and the MemoryMax it needs (the command is in `pi/systemd/k1-detector.service`) | 512M |
 | `tailscale [--route]` | remote access; `--route` also reaches the printer through the Pi | |
 
-Notifications go through Moonraker's notifier (`pi/moonraker/notifier.conf`, URLs only in `moonraker.secrets`) and stay off until `NOTIFY_ENABLE ENABLE=1`.
+Notifications go through Moonraker's notifier: copy `pi/moonraker/notifier.conf` over the printer's `config/notifier.conf` (Simple AF includes it, empty), put the URLs into `/usr/data/printer_data/moonraker.secrets` (section `[k1max_notify]`: `url`, `alert_url`, e.g. `ntfys://ntfy.sh/<topic>` and `ntfys://ntfy.sh/<topic>?priority=high&tags=warning`) and restart Moonraker. From then on print done/cancelled/error/paused go out (done/error/paused with a camera picture); the printer's own messages (hotend guard, first-layer check, calibration, shaper trend) need `NOTIFY_ENABLE ENABLE=1` too.
 
 ## Spikes
 

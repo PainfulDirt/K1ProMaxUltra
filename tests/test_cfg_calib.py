@@ -518,6 +518,19 @@ class BootTests(unittest.TestCase):
         L = lines(BOOT, self.boot_printer(extra=NOTIFY))
         self.assertFalse(any(l.startswith("_NOTIFY") for l in L))
 
+    def test_boot_notifies_last(self):
+        # FOLLOWUPS M4: 3 s after a restart Moonraker may not have registered
+        # "notify"; _NOTIFY then raises and stops the macro. The cleanup and
+        # the shaper trend must already have run by then
+        bad = {"input_shaper": {"shaper_freq_y": "52.0"}}
+        L = lines(BOOT, self.boot_printer(config=bad, extra=NOTIFY))
+        n = index_of(L, "_NOTIFY LEVEL=warn")
+        self.assert_flags_cleared(L)
+        self.assertGreater(n, index_of(L, "SAVE_VARIABLE VARIABLE=cal_pending "))
+        self.assertGreater(n, index_of(L, "SAVE_VARIABLE VARIABLE=cal_pending_save"))
+        self.assertGreater(n, index_of(L, "_SHAPER_TREND"))
+        self.assertTrue(all(l.startswith("_NOTIFY") for l in L[n:]))
+
     def test_boot_rearms_belts(self):
         p = make_printer(cfg, {"save_variables": {"variables": {
             "cal_belts_pending": 1}}})
