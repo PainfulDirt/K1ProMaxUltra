@@ -6623,14 +6623,17 @@ class Lidar:
             len(plan["strips"]),), armed=1)
 
     FL_PRIME_RETRACT = 0.5   # mm, after the prime line (like the line purge)
+    # the pause with a pad beside the part (_fl_pad): retracted further and
+    # cooled deeper than without one (1 mm, 30 C), the nozzle is over the pad
+    # while the plastic still runs
+    FL_PAD_Z = 0.3           # mm above the plate, waiting on the pad
+    FL_PAD_RETRACT, FL_PAD_COOL = 3.0, 60.0
+    FL_PAD_LEAVE = 25.0      # C below the target: PLA/PETG no longer run
 
-    def _fl_prime(self, fl, retract, tip, purge):
-        """Prime after the first-layer scan, like the start purge: the
-        nozzle oozed for minutes, so first refill it (retract + tip mm in
-        place), then a purge line of `purge` mm (fl_prime_plan: in front of
-        the objects, else beside or behind them), a short retract and a
-        flick for the string. Height and speed from _KAMP_Settings. Called
-        lifted, hot. The plan, or None (nothing done: no room)."""
+    def _fl_pad(self, fl, tip, purge):
+        """Where the nozzle cools, heats and primes in the first-layer check
+        (fl_prime_plan: in front of the objects, else beside or behind them;
+        height and speed from _KAMP_Settings), or None (no room)."""
         kamp = self.printer.lookup_object("gcode_macro _KAMP_Settings", None)
         kv = getattr(kamp, "variables", None) or {}
         height = float(kv.get("purge_height", 0.5))
@@ -6645,24 +6648,43 @@ class Lidar:
                 return True
             except self.printer.command_error:
                 return False
-        p = fl_prime_plan(fl.get("objects"), tip, purge, height, flow, fits,
-                          area=fl.get("area"))
-        if p is None:
-            return None
-        gm = self.printer.lookup_object("gcode_move")
-        lift = gm.get_status(self.reactor.monotonic())["gcode_position"][2]
+        return fl_prime_plan(fl.get("objects"), tip, purge, height, flow,
+                             fits, area=fl.get("area"))
+
+    def _fl_pad_cool(self, p, lift, target, cool):
+        """Before the scan: over the pad until the plastic stops running, then
+        off it sideways (the string stays on the plate). Called lifted, with
+        the standby temperature (target - cool) already set."""
         run = self.gcode.run_script_from_command
         run("G90\nG0 X%.3f Y%.3f F%.0f\nG0 Z%.3f F600" % (
-            p["x0"], p["y0"], self.speed * 60.0, p["z"]))
-        run("M83")
-        if retract + tip > 0:
-            run("G1 E%.2f F%.0f" % (retract + tip, p["feed"]))
-        if purge > 0:
-            run("G1 X%.3f Y%.3f E%.3f F%.0f" % (p["x1"], p["y1"], purge,
+            p["x1"], p["y1"], self.speed * 60.0, min(self.FL_PAD_Z, p["z"])))
+        if cool and target > 0:
+            # the heater settles at the standby: never wait for less
+            run("TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=%.0f" % (
+                max(target - self.FL_PAD_LEAVE, target - cool + 5.0),))
+        run("G0 X%.3f Y%.3f F6000\nG0 Z%.3f F600" % (p["fx"], p["fy"],
+                                                    lift))
+
+    def _fl_prime(self, p, lift, retract, target):
+        """Hot again and primed on the pad after the first-layer scan, like
+        the start purge: heated low over the plate, refilled (retract + tip
+        mm in place), a purge line, a short retract and a wipe back over the
+        line (a string stays in it). Called lifted. target 0: no heating."""
+        run = self.gcode.run_script_from_command
+        run("G90\nG0 X%.3f Y%.3f F%.0f" % (p["x0"], p["y0"],
+                                          self.speed * 60.0))
+        if target > 0:
+            run("G0 Z%.3f F600" % (min(self.FL_PAD_Z, p["z"]),))
+            run("M109 S%.0f" % (target,))
+        run("G0 Z%.3f F600\nM83" % (p["z"],))
+        if retract + p["tip"] > 0:
+            run("G1 E%.2f F%.0f" % (retract + p["tip"], p["feed"]))
+        if p["purge"] > 0:
+            run("G1 X%.3f Y%.3f E%.3f F%.0f" % (p["x1"], p["y1"], p["purge"],
                                                 p["feed"]))
         run("G1 E-%.2f F2100\nG0 X%.3f Y%.3f F6000\nG90\nG0 Z%.3f F600" % (
-            self.FL_PRIME_RETRACT, p["fx"], p["fy"], max(lift, 1.0)))
-        return p
+            self.FL_PRIME_RETRACT, (p["x0"] + p["x1"]) / 2.0,
+            (p["y0"] + p["y1"]) / 2.0, lift))
 
     FL_FINAL_A2 = ("First-layer check: not run at the end of a multi-layer"
                    " print (layer 2 never called _FIRST_LAYER_AFTER)")
@@ -6732,13 +6754,21 @@ class Lidar:
             self.fl = None
             return
         fl["armed"] = False
-        retract = gcmd.get_float("RETRACT", 1.0, minval=0.0, maxval=3.0)
-        cool = gcmd.get_float("COOL", 30.0, minval=0.0, maxval=80.0)
         # the nozzle oozes for minutes while it waits: refill the tip (TIP mm
         # on top of the retract), then purge PRIME mm as a line off the part
         # (3 mm only refilled it: nothing reached the plate, 2026-11-17)
         tip = gcmd.get_float("TIP", 5.0, minval=0.0, maxval=20.0)
         prime = gcmd.get_float("PRIME", 20.0, minval=0.0, maxval=60.0)
+        # it cools and heats over the spot of that line, so nothing lands on
+        # the part (heated where the scan ended, it dragged a string across
+        # the part, 2026-12-23)
+        pad = self._fl_pad(fl, tip, prime) \
+            if not final and tip + prime > 0 else None
+        retract = gcmd.get_float(
+            "RETRACT", self.FL_PAD_RETRACT if pad else 1.0, minval=0.0,
+            maxval=3.0)
+        cool = gcmd.get_float("COOL", self.FL_PAD_COOL if pad else 30.0,
+                              minval=0.0, maxval=80.0)
         run = self.gcode.run_script_from_command
         heater = self.printer.lookup_object("toolhead").get_extruder() \
             .get_heater()
@@ -6761,17 +6791,20 @@ class Lidar:
                     max(was[1], float(sv.get("start_max_accel", 10000.0))))
             if fast == tuple(was[:2]):
                 fast = None
+        lift = max(fl["z"], pos[2] + 1.0)
         run("SAVE_GCODE_STATE NAME=_fl_after")
         try:
             if fast:
                 run("SET_VELOCITY_LIMIT VELOCITY=%.0f ACCEL=%.0f" % fast)
             # no ooze onto the layer while the LiDAR looks at it: retract,
-            # and let the nozzle cool a little (heated back before printing)
+            # and let the nozzle cool (heated back before printing)
             if retract:
                 run("M83\nG1 E-%.2f F1800" % (retract,))
             if cool and target > 0:
                 run("M104 S%.0f" % (max(0.0, target - cool),))
-            run("G90\nG0 Z%.3f F600" % (max(fl["z"], pos[2] + 1.0),))
+            run("G90\nG0 Z%.3f F600" % (lift,))
+            if pad is not None:
+                self._fl_pad_cool(pad, lift, target, cool)
             self._fl_scans(gcmd, "after")
             fl["temps_after"] = self._temps()
             res = self._fl_analyze(gcmd)
@@ -6786,25 +6819,26 @@ class Lidar:
                 run("SET_VELOCITY_LIMIT VELOCITY=%.0f ACCEL=%.0f"
                     " SQUARE_CORNER_VELOCITY=%g" % tuple(was))
             if not final:
-                # back over where the print stopped, still lifted, hot
-                # again, then down and unretracted
-                if cool and target > 0:
-                    run("M109 S%.0f" % (target,))
+                # hot again and primed on the pad, then back over where the
+                # print stopped, still lifted, down and unretracted
                 back = retract
-                p = self._fl_prime(fl, retract, tip, prime) \
-                    if tip or prime else None
-                if p is not None:
+                heat = target if cool and target > 0 else 0.0
+                if pad is not None:
+                    self._fl_prime(pad, lift, retract, heat)
                     # the purge refilled it and left this much retracted
                     # for the travel back
                     back = self.FL_PRIME_RETRACT
                     gcmd.respond_info(
                         "First-layer check: primed %.0f+%.0f mm (%s of the"
                         " objects, X%.0f-%.0f Y%.0f-%.0f)" % (
-                            tip, prime, p["side"], p["x0"], p["x1"],
-                            p["y0"], p["y1"]))
-                elif tip or prime:
-                    gcmd.respond_info("First-layer check: prime skipped (no"
-                                      " room around the objects)")
+                            tip, prime, pad["side"], pad["x0"], pad["x1"],
+                            pad["y0"], pad["y1"]))
+                else:
+                    if heat:
+                        run("M109 S%.0f" % (heat,))
+                    if tip or prime:
+                        gcmd.respond_info("First-layer check: prime skipped"
+                                          " (no room around the objects)")
                 run("G90\nG0 X%.3f Y%.3f F%.0f" % (pos[0], pos[1],
                                                      self.speed * 60.0))
                 run("RESTORE_GCODE_STATE NAME=_fl_after MOVE=1"

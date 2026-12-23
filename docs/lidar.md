@@ -88,7 +88,7 @@ The mean thickness of a print (192 vs 200 µm here) follows the True Zero touch,
 
 ## First-layer check
 
-With `First_Layer_Check` on, the LiDAR scans the bare plate under the objects before the purge, and the first layer when layer 2 starts. The difference is the real thickness (about 3 minutes for a 100 mm part). A short prime line in front of the objects refills the nozzle after the pause.
+With `First_Layer_Check` on, the LiDAR scans the bare plate under the objects before the purge, and the first layer when layer 2 starts. The difference is the real thickness (about 3 minutes for a 100 mm part). The nozzle cools down and heats up again low over a spot in front of the objects (else beside or behind them), so what oozes lands there. A short prime line over that spot refills the nozzle, and it is wiped across the line before the print goes on.
 
 - An object with **no plastic at all** has failed: with `First_Layer_Action` on it is excluded, and the print pauses when nothing is left. A partly seen object is only reported as borderline.
 - **Raised plastic** (a blob, a curled corner) far above the layer is reported per object, nothing acts on it.
@@ -108,7 +108,7 @@ It prints 9 PA lines (PA 0.00–0.08) as a real print, photographed by the LiDAR
 
 ## Flow (experimental)
 
-`LIDAR_FLOW_CALIBRATION`: **Experimental.** Its own Fluidd category, *LiDAR Flow*. Same temperature, filament and position parameters as above (keep X86–206 Y33–87 clear), `METHOD=` (default `BOTH`): 6 one-layer bands of 14 × 10 mm at 92–112 % flow.
+`LIDAR_FLOW_CALIBRATION`: **Experimental.** Fluidd category *LiDAR*. Same temperature, filament and position parameters as above (keep X86–206 Y33–87 clear), `METHOD=` (default `BOTH`): 6 one-layer bands of 14 × 10 mm at 92–112 % flow.
 
 - **Camera (`IR`)** photographs each band at exposure 1000; too little flow leaves gaps and a ridge pattern at the line spacing, the flow is the first band with gaps ≤ 0.05 % and pattern ≤ 5.5 % (the rule that picked the 104 % the user judged best on 2026-11-08; one run so far).
 - **LiDAR (`LIDAR`)** takes one bare strip per band before the purge and the same strip after the print: per band thickness (after − before, only reported: thin white lines on black PEI read low), roughness and gaps; provisional rule until real band scans exist: the first band within 25 % of the way from the smoothest to the roughest band.

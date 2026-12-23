@@ -53,6 +53,8 @@ import random
 
 # NOZZLE_SCRUB uses the strip height of a full wipe for this long (s)
 STRIP_MAX_AGE = 1800.0
+# status "clean": a full wipe counts for this long (s)
+CLEAN_MAX_AGE = 1800.0
 
 
 def _load_cell_probe(printer):
@@ -134,6 +136,9 @@ class NozzleWipe:
         self.strip = None
         # why the last strip height was dropped (for the scrub's message)
         self.strip_gone = None
+        # the last full wipe that went through: (reactor time, extruder
+        # position), None after one that failed
+        self.wiped = None
         self.gcode = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("homing:home_rails_end",
                                             self._home_rails_end)
@@ -151,7 +156,20 @@ class NozzleWipe:
         )
 
     def get_status(self, eventtime):
-        return {"active": self.active}
+        return {"active": self.active, "clean": self._clean(eventtime)}
+
+    def _clean(self, eventtime):
+        """Is the nozzle as the last full wipe left it: nothing pushed out
+        since, the heater not set above the temperature it was peeled at (it
+        would ooze) and not long ago. START_PRINT wipes during the glass soak
+        and skips the wipe before the True Zero touch then."""
+        if self.wiped is None or eventtime - self.wiped[0] > CLEAN_MAX_AGE:
+            return False
+        toolhead = self.printer.lookup_object("toolhead")
+        if toolhead.get_position()[3] > self.wiped[1] + 0.01:
+            return False
+        heater = self.printer.lookup_object("extruder").get_heater()
+        return heater.get_temp(eventtime)[1] <= self.cool_temp
 
     # the strip height is only valid in the Z frame it was measured in ------
     def invalidate_strip(self, why):
@@ -253,8 +271,12 @@ class NozzleWipe:
     def cmd_NOZZLE_WIPE(self, gcmd):
         # a failed wipe doesn't stop the print: the True Zero touch checks
         # the nozzle against the Microprobe afterwards anyway
+        self.wiped = None
         try:
             self._wipe(gcmd, touch=True)
+            self.wiped = (
+                self.printer.get_reactor().monotonic(),
+                self.printer.lookup_object("toolhead").get_position()[3])
         except self.printer.command_error as e:
             gcmd.respond_info("Nozzle wipe skipped: %s" % (e,))
             self._run("G90\nG0 Z5 F900\nM106 S0")

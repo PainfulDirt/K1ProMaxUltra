@@ -55,6 +55,18 @@ k1_idle() {
     return 1
 }
 
+# 0 while G-code runs outside a print too (homing, a calibration), or when
+# Moonraker does not say
+k1_gcode_running() {
+    _kr_st=$(python3 -c 'import json, sys, urllib.request
+r = json.load(urllib.request.urlopen(sys.argv[1] + "/printer/objects/query?idle_timeout=state", timeout=10))
+print(r["result"]["status"]["idle_timeout"]["state"])' "$MOONRAKER" 2> /dev/null)
+    case $_kr_st in
+        Idle|Ready) return 1 ;;
+    esac
+    return 0
+}
+
 # send G-code through Moonraker; never fails
 k1_gcode() {
     python3 -c 'import json, sys, urllib.request

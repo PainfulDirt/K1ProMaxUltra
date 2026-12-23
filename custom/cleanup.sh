@@ -1,6 +1,9 @@
 #!/bin/sh
-# Nightly disk cleanup of the K1 Max (FG18, O12), from cron at 03:30.
-#   cleanup.sh             clean up
+# Daily disk cleanup of the K1 Max (FG18, O12), from cron.
+#   cleanup.sh             clean up now
+#   cleanup.sh --daily     cron, every hour: clean up once a day, the first time
+#                          the printer has nothing to do (one try at 03:30
+#                          always met a night print)
 #   cleanup.sh --dry-run   only print what would be deleted
 # Only while the printer is idle, under the "ops" lock (shared with update.sh
 # and check-updates.sh). Order:
@@ -143,24 +146,51 @@ clean_gcodes() {
     done < "$TMPF"
 }
 
+# 0 when the last cleanup is less than 20 hours ago, or the clock is behind it
+# (not set yet after a boot)
+done_today() {
+    last=$(cat "$STAMP" 2> /dev/null)
+    case $last in ''|*[!0-9]*) return 1 ;; esac
+    [ $(($(date +%s) - last)) -lt 72000 ]
+}
+
+# log why nothing was cleaned; the hourly tries only once a day
+skipped() {
+    if [ "$DAILY" = 1 ] &&
+        tail -n 1 "$LOG" 2> /dev/null | grep -q "^$(date +%Y-%m-%d) .*skipped$"; then
+        return 0
+    fi
+    k1_log "$LOG" "$1, skipped"
+}
+
 main() {
     k1_init
     DRY=0
+    DAILY=0
     case "${1:-}" in
         --dry-run) DRY=1 ;;
+        --daily) DAILY=1 ;;
         '') ;;
-        *) echo "usage: cleanup.sh [--dry-run]" >&2; exit 2 ;;
+        *) echo "usage: cleanup.sh [--dry-run|--daily]" >&2; exit 2 ;;
     esac
     LOG=$LOGS/k1max_cleanup.log
+    STAMP=$K1DIR/cleanup.last
+    [ "$DAILY" = 1 ] && done_today && exit 0
     st=$(k1_print_state)
     if ! k1_idle "$st"; then
         echo "printer $st: not idle, nothing cleaned"
-        k1_log "$LOG" "printer $st: not idle, skipped"
+        skipped "printer $st: not idle"
+        exit 0
+    fi
+    # by day a calibration may run: print_stats says standby then
+    if [ "$DAILY" = 1 ] && k1_gcode_running; then
+        echo "G-code is running, nothing cleaned"
+        skipped "G-code is running"
         exit 0
     fi
     if ! k1_lock ops; then
         echo "busy: an update or check is running, nothing cleaned"
-        k1_log "$LOG" "busy, skipped"
+        skipped "busy"
         exit 0
     fi
     umask 077
@@ -178,6 +208,7 @@ main() {
     else
         msg="freed $mb MB, free now $(k1_free_mb "$DATA") MB"
         k1_log "$LOG" "$msg"
+        mkdir -p "$K1DIR" && date +%s > "$STAMP"
     fi
     echo "$msg"
     exit 0

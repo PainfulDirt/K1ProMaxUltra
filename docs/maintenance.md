@@ -9,7 +9,7 @@
 
 ## Updates
 
-Cron (`custom/crontab`, merged into root's crontab at boot, other entries kept) runs the update check at 4:00 and the cleanup at 3:30.
+Cron (`custom/crontab`, merged into root's crontab at boot, other entries kept) runs the update check at 4:00 and tries the cleanup every hour (it cleans once a day).
 
 **Every night at 4:00**, the printer checks Pellcorp and Kalico for new commits. Nothing is installed automatically. The result goes to `UPDATES.md`, visible in Fluidd under Configuration, with a `## Security` section from `security-check.sh`, and a message appears when the printer is idle. It also says when a Kalico update includes new MCU firmware (which needs a power cycle). `check-updates.sh --bg` runs it detached, `--boot` waits until the clock is set (NTP) first. **`PRINTER_CHECK_UPDATES`** runs it on demand.
 
@@ -24,11 +24,11 @@ custom/update.sh --rollback /usr/data/backups/k1max-update-<time>
 
 ## Cleanup
 
-Every night at 3:30 (`custom/cleanup.sh`, only while idle): rotated logs, old backups, old G-code when space is low. Of the `deploy-backup-*` folders it keeps the newest 3, plus always the oldest one (the state before this project) and any marked with `deploy-backup-<x>/.keep` or a sibling `deploy-backup-<x>.keep`. With old G-code it deletes only that file's own thumbnails (`<name>-<W>x<H>.png`). `cleanup.sh --dry-run` or `PRINTER_CLEANUP` only list; `PRINTER_CLEANUP APPLY=1` deletes.
+Once a day, the first hour the printer has nothing to do (`custom/cleanup.sh --daily`; no print, no G-code running): rotated logs, old backups, old G-code when space is low. Of the `deploy-backup-*` folders it keeps the newest 3, plus always the oldest one (the state before this project) and any marked with `deploy-backup-<x>/.keep` or a sibling `deploy-backup-<x>.keep`. With old G-code it deletes only that file's own thumbnails (`<name>-<W>x<H>.png`). `cleanup.sh --dry-run` or `PRINTER_CLEANUP` only list; `PRINTER_CLEANUP APPLY=1` deletes.
 
 ## Boot script
 
-`custom/k1max-boot.sh` runs from `/etc/init.d/S54k1max` before Klipper: `all` (default) does the plugin links, the pre-push hook, eth0, the SSH keys, cron and the background jobs; `links`, `ssh` and `check` do one part (`check` changes nothing and exits 1 on a FAIL).
+`custom/k1max-boot.sh` runs from `/etc/init.d/S54k1max` before Klipper: `all` (default) does the plugin links, the pre-push hook, eth0, the SSH keys, cron and the background jobs; `links`, `ssh`, `cron` and `check` do one part (`check` changes nothing and exits 1 on a FAIL).
 
 ## Phase correction
 

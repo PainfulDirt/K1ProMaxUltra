@@ -116,6 +116,57 @@ class TestWipeFailure(unittest.TestCase):
                         r.gcode.responses)
 
 
+class TestClean(unittest.TestCase):
+    """printer.nozzle_wipe.clean: START_PRINT wipes during the glass soak and
+    the True Zero touch skips its own wipe while the nozzle is still clean."""
+
+    def clean(self, r):
+        now = r.printer.get_reactor().monotonic()
+        return r.nw.get_status(now)["clean"]
+
+    def wiped(self):
+        r = Rig()
+        r.cmd("NOZZLE_WIPE", TEMP="220", AFTER_TEMP="150")
+        r.heater.temp, r.heater.target_temp = 150.0, 150.0
+        return r
+
+    def test_not_clean_before_a_wipe(self):
+        self.assertIs(self.clean(Rig()), False)
+
+    def test_clean_after_a_wipe(self):
+        self.assertIs(self.clean(self.wiped()), True)
+
+    def test_failed_wipe_is_not_clean(self):
+        r = self.wiped()
+
+        def boom(line):
+            raise command_error("extruder jammed")
+        r.gcode.on("G1 E", boom)
+        r.cmd("NOZZLE_WIPE", TEMP="220", AFTER_TEMP="150")
+        self.assertIs(self.clean(r), False)
+
+    def test_extruding_makes_it_dirty(self):
+        r = self.wiped()
+        r.toolhead.position[3] += 1.0
+        self.assertIs(self.clean(r), False)
+
+    def test_retracting_keeps_it_clean(self):
+        r = self.wiped()
+        r.toolhead.position[3] -= 1.0
+        self.assertIs(self.clean(r), True)
+
+    def test_hot_nozzle_is_not_clean(self):
+        # it oozes above the temperature it was peeled at
+        r = self.wiped()
+        r.heater.target_temp = 220.0
+        self.assertIs(self.clean(r), False)
+
+    def test_old_wipe_is_not_clean(self):
+        r = self.wiped()
+        t = r.printer.get_reactor().monotonic()
+        self.assertIs(r.nw.get_status(t + 1801.0)["clean"], False)
+
+
 class TestPress(unittest.TestCase):
     def test_press_subtracts_gcode_offset(self):
         r = Rig(z_offset=0.15)

@@ -88,4 +88,4 @@ Typed in the console (some also have buttons).
 
 ## Used by the macros themselves
 
-Not meant to be typed, listed so they can be recognised in the console: `START_REPORT`, `SOAK_MEMORY`, `FILAMENT_APPLY`, `NOZZLE_HOURS_ADD`, `NOZZLE_PREWIPE_DATA`, `PROBE_RETRY` (a `PROBE` that retries the Microprobe's rare "triggered prior to movement" glitch).
+Not meant to be typed, listed so they can be recognised in the console: `START_REPORT`, `SOAK_MEMORY`, `FILAMENT_APPLY`, `NOZZLE_HOURS_ADD`, `NOZZLE_PREWIPE_DATA` (off: `prewipe_data` of `_LOAD_CELL_TOUCH_Z`), `PROBE_RETRY` (a `PROBE` that retries the Microprobe's rare "triggered prior to movement" glitch).

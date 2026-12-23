@@ -239,7 +239,8 @@ class FakeRoot:
 class FakeMoonraker:
     """Moonraker on 127.0.0.1:<free port>. Each request re-reads
     fake/print_state (default "standby") and fake/klippy_state
-    ("<state> | <message>", default "ready"); the word "down" in either file
+    ("<state> | <message>", default "ready"), fake/idle_timeout (default
+    "Idle"; "Printing" = G-code runs, e.g. a calibration); the word "down" in either file
     makes that endpoint answer 503. Posted G-code scripts go to .scripts."""
 
     def __init__(self, root):
@@ -278,7 +279,9 @@ class FakeMoonraker:
                     if st == "down":
                         return self._send(503, {"error": "down"})
                     return self._send(200, {"result": {"status": {
-                        "print_stats": {"state": st}}}})
+                        "print_stats": {"state": st},
+                        "idle_timeout": {"state": outer._read(
+                            "idle_timeout", "Idle")}}}})
                 if self.path.startswith("/printer/info"):
                     ks = outer._read("klippy_state", "ready")
                     if ks == "down":

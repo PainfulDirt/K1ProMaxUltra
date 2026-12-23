@@ -14,8 +14,8 @@ PLUG = "/usr/data/klipper/klippy/plugins"
 CT = "/etc/crontabs/root"
 OUR_CRON = ("0 4 * * * /usr/data/pellcorp-overrides/custom/check-updates.sh"
             " > /dev/null 2>&1")
-CLEANUP_CRON = ("30 3 * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
-                " > /dev/null 2>&1")
+CLEANUP_CRON = ("30 * * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
+                " --daily > /dev/null 2>&1")
 PLUGINS = ("twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor"
            " probe_retry filament_store start_report bed_screw_watch hotend_guard"
            " lidar_checks shaper_remote phase_remote").split()
@@ -235,6 +235,13 @@ class TestCron(BootTest):
         self.assertEqual(self.fr.read(CT), first)
         self.assertEqual(self.fr.read("/etc/crontabs/cron.update"), "root\n")
         self.assertEqual(len(self.fr.calls("crond")), 2)   # pidof finds none
+
+    def test_cron_command_alone(self):
+        # local/deploy.sh: a new crontab without waiting for the next boot
+        res = self.boot("cron")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(CLEANUP_CRON, self.fr.read(CT))
+        self.assertEqual(self.fr.calls("ip"), [])
 
     def test_crontab_header(self):
         with open(os.path.join(CUSTOM_SRC, "crontab")) as f:

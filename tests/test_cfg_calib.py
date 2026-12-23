@@ -773,7 +773,7 @@ class HeaterCalTests(unittest.TestCase):
         p = self.due(extra={self.STEP: {"floor": 40, "done": True}})
         L = lines(self.RUN, p, {"HOURS": "600.0", "PID_TARGET": "60.0"})
         self.assertEqual(L, [
-            "MPC_CALIBRATE HEATER=extruder FAN_BREAKPOINTS=7",
+            "MPC_CALIBRATE HEATER=extruder FAN_BREAKPOINTS=7 USE_DELTA=1",
             "PID_CALIBRATE HEATER=heater_bed TARGET=60.0",
             "_CALIB_MARK_PENDING KIND=heater HOURS=600.0"])
 

@@ -20,13 +20,15 @@ What this setup does differently from a stock Simple AF install, and why. The sw
 
 **Problem:** First-layer height depends on the probe offset.
 
-**True Zero Touch** sets Z=0 where the nozzle itself touches the bed, measured with the load cells. A dirty nozzle would touch early, so a **Nozzle Deep Clean** on the rear edge of the bed comes first ([custom/nozzle_wipe.py](../custom/nozzle_wipe.py): Creality's `NOZZLE_CLEAR` from the K1 source plus extras, no wipe pads needed):
+**True Zero Touch** sets Z=0 where the nozzle itself touches the bed, measured with the load cells. A dirty nozzle would touch early, so a **Nozzle Deep Clean** on the rear edge of the bed comes first, before the glass soak, so the glass settles while it runs ([custom/nozzle_wipe.py](../custom/nozzle_wipe.py): Creality's `NOZZLE_CLEAR` from the K1 source plus extras, no wipe pads needed):
 
 1. A random start along the strip, so old residue isn't picked up again. Both ends of the wipe are touched with the load cells (mesh off), so it presses 0.15 mm into the real surface.
 2. Ooze is anchored on the PEI while heating to the filament's print temperature.
 3. A hot drag down into the PEI and scrub passes on fresh lines, then a 1 mm retract.
 4. Cooling to 160 °C pressed into the PEI with the fan on, so the residue sets on the bed.
 5. A slow 5 mm rising peel, then a fast flick that snaps off hanging strings.
+
+After that the nozzle stays at 150 °C until the touch. It is cleaned again before the touch only if the first clean failed.
 
 Then the nozzle taps the bed at the mesh zero point, and that contact becomes Z=0. A bad tap (Kalico's tap quality) cleans again on its own. The Microprobe checks the result: a touch that reads early gets one more clean and touch, and after that START_PRINT falls back to the Microprobe's Z instead of trusting it.
 
@@ -83,6 +85,8 @@ The Z homing speed now matches the probe speed. At 1 mm/s vs 5 mm/s they trigger
 **Problem:** Hotend temperature dips when the fan changes speed.
 
 **MPC** (Kalico) instead of PID: 0.5 °C overshoot, ±1.5 °C on a 0→100% fan step.
+
+`MPC_CALIBRATE` runs with `USE_DELTA=1`. Kalico's default formula mixes up a time and a temperature ([PR 966](https://github.com/KalicoCrew/kalico/pull/966), still open 2026-12-23): it made the sensor look four times slower than it is, and heating from 150 to 220 °C took about 72 s because the controller braked too early.
 
 ## Bed PID and input shaper
 

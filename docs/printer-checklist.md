@@ -50,7 +50,7 @@ Check these once on a new printer, in this order (least risky first), in standby
    - Pass: `ready`; a runout test with a short leftover piece pauses after about L-50 mm while the gears still grip it.
    - Undo: comment the block out again, `RESTART`.
 8. **MPC from cold.** With `Forced_Calibration` on (it is off here), `CALIBRATE_NEXT_PRINT WHAT=heaters`, then a small print.
-   - Pass: before the print the heaters go off, the toolhead goes to Z50 and the part fan runs until hotend and bed are at max(chamber + 10, 40) °C (at most 20 min); then `MPC_CALIBRATE` and the bed PID run. About 5 minutes after the print the results are saved, and the boot after that says they were saved.
+   - Pass: before the print the heaters go off, the toolhead goes to Z50 and the part fan runs until hotend and bed are at max(chamber + 10, 40) °C (at most 20 min); then `MPC_CALIBRATE` (with `USE_DELTA=1`: expect a block heat capacity of about 14 and a sensor responsiveness of about 0.4, not 16 and 0.09) and the bed PID run. About 5 minutes after the print the results are saved, and the boot after that says they were saved.
    - Undo: restore `printer.cfg` from the config backup (or the copy `backup-printer-cfg.sh` made before the save), and switch `Forced_Calibration` back off.
 9. **Layer wrapper.** `SET_PRINT_STATS_INFO` is wrapped (`_SET_PRINT_STATS_INFO_BASE`) to run the layer check. During a print the layer X/Y counter in Fluidd must still advance. Then `SET_GCODE_VARIABLE MACRO=_LIDAR_LAYER_CHECK VARIABLE=layers VALUE="[10]"` and a part with a solid top.
    - Pass: the scan at layer 10 takes at most 60 s, says "ok", and the print resumes cleanly.

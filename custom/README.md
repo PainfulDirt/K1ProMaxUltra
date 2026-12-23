@@ -42,10 +42,10 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 
 | File | What it does |
 |---|---|
-| `k1max-boot.sh` | `all` (default): plugin links, pre-push hook, eth0, SSH keys, cron, background jobs; `links`, `ssh` or `check` (changes nothing, exit 1 on a FAIL) for one part. Keys-only SSH needs a key in `/usr/data/k1max/authorized_keys` of a type the running dropbear accepts (ECDSA or RSA on 2019.78) |
+| `k1max-boot.sh` | `all` (default): plugin links, pre-push hook, eth0, SSH keys, cron, background jobs; `links`, `ssh`, `cron` or `check` (changes nothing, exit 1 on a FAIL) for one part. Keys-only SSH needs a key in `/usr/data/k1max/authorized_keys` of a type the running dropbear accepts (ECDSA or RSA on 2019.78) |
 | `S54k1max` | the init script (copied to `/etc/init.d/`) |
 | `k1max-lib.sh` | shared functions of the shell scripts (BusyBox sh) |
-| `crontab` | update check at 4:00, cleanup at 3:30; merged into root's crontab, other entries kept |
+| `crontab` | update check at 4:00, cleanup once a day (tried every hour until the printer is idle); merged into root's crontab, other entries kept |
 | `check-updates.sh` | checks Pellcorp and Kalico for new commits and writes `UPDATES.md` (installs nothing); `--bg`, `--boot` (waits for the clock) |
 | `update.sh` | snapshot, update Pellcorp or Kalico, re-link, check Klipper, roll back on failure; used by the `PRINTER_UPDATE_*` macros. Refuses without a set clock; never stops Klipper for a rollback while a print runs or is paused; a manual `--rollback` saves the current config folder into the snapshot first |
 | `cleanup.sh` | disk cleanup (logs, old backups, old G-code and only its own thumbnails when space is low); keeps the oldest `deploy-backup-*` and any marked `.keep`; `--dry-run` only lists |

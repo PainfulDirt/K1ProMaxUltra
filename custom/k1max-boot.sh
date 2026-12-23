@@ -4,6 +4,7 @@
 #   k1max-boot.sh [all]   links, pre-push hook, eth0, ssh, cron, background jobs
 #   k1max-boot.sh links   plugin links (and the pre-push hook) only
 #   k1max-boot.sh ssh     authorized_keys sync and the keys-only guard only
+#   k1max-boot.sh cron    merge custom/crontab into root's crontab only
 #   k1max-boot.sh check   change nothing; print OK|FAIL lines, exit 1 on a FAIL
 # Logs to printer_data/logs/k1max_boot.log.
 # shellcheck source=custom/k1max-lib.sh
@@ -367,12 +368,13 @@ main() {
             do_hook
             ;;
         ssh) do_ssh ;;
+        cron) do_cron ;;
         check)
             do_check
             exit $?
             ;;
         *)
-            echo "usage: k1max-boot.sh [all|links|check|ssh]" >&2
+            echo "usage: k1max-boot.sh [all|links|check|ssh|cron]" >&2
             exit 2
             ;;
     esac

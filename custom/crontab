@@ -1,5 +1,6 @@
 # K1 Max jobs, merged into root's crontab by k1max-boot.sh
 # m h dom mon dow  -- nightly Pellcorp / Kalico update check
 0 4 * * * /usr/data/pellcorp-overrides/custom/check-updates.sh > /dev/null 2>&1
-# nightly disk cleanup (logs, old backups, old G-code when space is low)
-30 3 * * * /usr/data/pellcorp-overrides/custom/cleanup.sh > /dev/null 2>&1
+# disk cleanup (logs, old backups, old G-code when space is low): once a day,
+# tried every hour until the printer has nothing to do
+30 * * * * /usr/data/pellcorp-overrides/custom/cleanup.sh --daily > /dev/null 2>&1

@@ -214,5 +214,94 @@ class TestCleanup(CleanupTest):
         self.assertFalse(self.fr.exists("/tmp/k1max-ops.lock"))
 
 
+class TestDaily(CleanupTest):
+    """cron runs "cleanup.sh --daily" every hour (2026-12-23: the one try at
+    3:30 always met a night print, 46 deploy backups piled up): it cleans once
+    a day, the first time the printer has nothing to do."""
+    STAMP = "/usr/data/k1max/cleanup.last"
+    LOG = LOGS + "/k1max_cleanup.log"
+
+    def old_log(self):
+        return self.put(LOGS + "/klippy.log.2026-12-10", days=10)
+
+    def stamp(self, hours):
+        self.fr.write(self.STAMP, "%d\n" % (time.time() - hours * 3600))
+
+    def daily(self):
+        res = self.run_clean(["--daily"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return res
+
+    def log(self):
+        return self.fr.read(self.LOG) if self.fr.exists(self.LOG) else ""
+
+    def test_first_run_cleans_and_remembers_when(self):
+        old = self.old_log()
+        self.daily()
+        self.assertFalse(self.fr.exists(old))
+        self.assertLess(abs(int(self.fr.read(self.STAMP)) - time.time()), 60)
+
+    def test_not_again_the_same_day(self):
+        old = self.old_log()
+        self.stamp(5)
+        res = self.daily()
+        self.assertEqual(res.stdout, "")
+        self.assertTrue(self.fr.exists(old))
+        self.assertEqual(self.log(), "")
+
+    def test_again_the_next_day(self):
+        old = self.old_log()
+        self.stamp(21)
+        self.daily()
+        self.assertFalse(self.fr.exists(old))
+
+    def test_clock_not_set_yet(self):
+        # no NTP after a boot: now lies before the last run
+        old = self.old_log()
+        self.stamp(-48)
+        self.daily()
+        self.assertTrue(self.fr.exists(old))
+
+    def test_unreadable_stamp_cleans(self):
+        old = self.old_log()
+        self.fr.write(self.STAMP, "")
+        self.daily()
+        self.assertFalse(self.fr.exists(old))
+
+    def test_printing_tries_again_and_logs_once_a_day(self):
+        old = self.old_log()
+        self.fr.write("/fake/print_state", "printing")
+        self.daily()
+        self.daily()
+        self.assertTrue(self.fr.exists(old))
+        self.assertFalse(self.fr.exists(self.STAMP))
+        self.assertEqual(self.log().count("not idle, skipped"), 1)
+        self.fr.write("/fake/print_state", "complete")
+        self.daily()
+        self.assertFalse(self.fr.exists(old))
+
+    def test_running_gcode_counts_as_busy(self):
+        # a calibration by day: print_stats says standby
+        old = self.old_log()
+        self.fr.write("/fake/idle_timeout", "Printing")
+        self.daily()
+        self.assertTrue(self.fr.exists(old))
+        self.assertFalse(self.fr.exists(self.STAMP))
+        self.fr.write("/fake/idle_timeout", "Ready")
+        self.daily()
+        self.assertFalse(self.fr.exists(old))
+
+    def test_by_hand_runs_any_time_and_counts(self):
+        old = self.old_log()
+        self.stamp(1)
+        self.assertEqual(self.run_clean().returncode, 0)
+        self.assertFalse(self.fr.exists(old))
+
+    def test_dry_run_leaves_the_stamp(self):
+        self.old_log()
+        self.run_clean(["--dry-run"])
+        self.assertFalse(self.fr.exists(self.STAMP))
+
+
 if __name__ == "__main__":
     unittest.main()

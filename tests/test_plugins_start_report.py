@@ -305,6 +305,27 @@ class TestProgressStatus(unittest.TestCase):
         self.assertEqual([p["id"] for p in mod.step_plan(recs)],
                          ["x", "b", "y"])
 
+    def test_step_gone_from_the_start_leaves_the_plan(self):
+        # a step no recent start had is not expected any more (the pre-wipe
+        # touch, dropped 2026-12-23): the screen would wait for it
+        mod = load("start_report")
+        old = [record((10, 20, 30), ids=("mesh", "prewipe", "touch"))
+               for _ in range(5)]
+        new = [record((10, 20), ids=("mesh", "touch")) for _ in range(3)]
+        self.assertEqual([p["id"] for p in mod.step_plan(old + new[:2])],
+                         ["mesh", "prewipe", "touch"])
+        self.assertEqual([p["id"] for p in mod.step_plan(old + new)],
+                         ["mesh", "touch"])
+
+    def test_times_from_the_last_10_starts(self):
+        # a start that got shorter shows after 6 prints, not after 16
+        mod = load("start_report")
+        recs = [record((60, 600), ids=("heat", "end"))] * 20 + \
+            [record((60, 400), ids=("heat", "end"))] * 6
+        self.assertEqual(mod.remaining_table(recs),
+                         {"_total": 400, "heat": 340, "end": 0})
+        self.assertEqual(mod.step_plan(recs)[1], {"id": "end", "dur": 340.0})
+
     def test_no_record_no_progress(self):
         r = self.rig(plan_history())
         st = self.status(r)

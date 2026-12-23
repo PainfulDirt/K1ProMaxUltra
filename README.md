@@ -25,9 +25,9 @@ The slicer only sends `START_PRINT`. The printer does the rest, about 13 minutes
 
 1. **Checks.** Filament loaded? File sliced for the fitted nozzle? If not, it stops before anything heats.
 2. **Home**, then calibrations that are due (optional).
-3. **Glass soak.** The glass bends while it heats, so the printer watches it until it stops moving.
+3. **Nozzle cleaning** on the edge of the bed, then the **glass soak**: the glass bends while it heats, so the printer watches it until it stops moving.
 4. **Z homing again**, now hot, and the **bed mesh** of the area to be printed.
-5. **True Zero.** The nozzle is cleaned on the edge of the bed, then touches the bed. That contact is Z=0, and the Microprobe checks it.
+5. **True Zero.** The clean nozzle touches the bed. That contact is Z=0, and the Microprobe checks it.
 6. **Filament values** saved for this filament and nozzle: flow, pressure advance, Z offset.
 7. **Purge** next to the print, and off it goes. Optionally the LiDAR measures the first layer once it is printed.
 

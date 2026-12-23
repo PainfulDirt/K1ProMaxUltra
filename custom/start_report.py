@@ -50,7 +50,8 @@
 #                  repeated id stays separate); values hold only JSON-safe
 #                  scalars (anything else, NaN/inf too, becomes a string)
 #   plan           [{id, dur}] the typical order from the history (ids in
-#                  >= 3 complete records, by the median index of their first
+#                  >= 3 of the last 10 complete records and one of the last
+#                  3, by the median index of their first
 #                  occurrence; ties: larger median remaining, then id), dur =
 #                  median of the id's summed dur per record; [] under 3
 #                  records and while no record is open
@@ -93,6 +94,8 @@ import time
 HISTORY_MAX = 30    # start records the countdown learns from
 HISTORY_TAIL = 262144   # bytes read from the end of the log
 MIN_RECORDS = 3     # a step id needs this many records for a countdown
+RECENT = 10         # the times and the plan come from the last few of them, so
+                    # a changed START_PRINT shows after some 6 prints
 ENTER_BAND = 0.5    # C from the target to count as stable
 STAY_BAND = 1.0     # C from the target before stable is lost again
 _NUM = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)$")
@@ -164,11 +167,10 @@ def _median(vals):
 def remaining_table(records):
     """{step id: median of (total - t) at the id's first step in each record,
     "_total": median total}; total is a record's largest step t. Ids seen in
-    fewer than 3 records are left out (the whole table under 3 records)."""
+    fewer than 3 records are left out (the whole table under 3 records).
+    Only the last RECENT complete records count."""
     rems, totals = {}, []
-    for rec in records:
-        if not _complete(rec):
-            continue
+    for rec in [r for r in records if _complete(r)][-RECENT:]:
         firsts, total = {}, None
         for st in rec["steps"]:
             if not isinstance(st, dict):
@@ -200,11 +202,11 @@ def step_plan(records):
     in at least 3 complete records, ordered by the median index of the id's
     first occurrence among the record's unique ids (ties: larger median
     remaining from remaining_table, then the id). dur = median over the
-    records of the id's summed dur in the record. [] under 3 records."""
-    idx, durs = {}, {}
-    for rec in records:
-        if not _complete(rec):
-            continue
+    records of the id's summed dur in the record. [] under 3 records. Only
+    the last RECENT complete records count, and an id none of the last 3 has
+    is no longer expected."""
+    idx, durs, last = {}, {}, []
+    for rec in [r for r in records if _complete(r)][-RECENT:]:
         order, sums = [], {}
         for st in rec["steps"]:
             if not isinstance(st, dict):
@@ -223,10 +225,11 @@ def step_plan(records):
         for i, sid in enumerate(order):
             idx.setdefault(sid, []).append(i)
             durs.setdefault(sid, []).append(sums[sid])
+        last = (last + [set(order)])[-MIN_RECORDS:]
     rems = remaining_table(records)
     plan = []
     for sid, ii in idx.items():
-        if len(ii) < MIN_RECORDS:
+        if len(ii) < MIN_RECORDS or not any(sid in ids for ids in last):
             continue
         rem = rems.get(sid)
         plan.append(((_median(ii), -rem if rem is not None else math.inf,
