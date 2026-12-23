@@ -1,5 +1,7 @@
 # K1 Max LiDAR: reverse-engineering notes
 
+[← README](../README.md) · for using the LiDAR see [docs/lidar.md](../docs/lidar.md)
+
 What's known about Creality's K1 Max "AI LiDAR" and its software, from the
 binaries on the printer (`/usr/bin/cx_ai_middleware`, `master-server`,
 `lidarCalib`, `laser_ota_util`, `cx_ai_crypto`), the module's firmware, and
@@ -83,6 +85,18 @@ per connection and stops accepting after a few thousand.
 ```
 
 Without `open_flow`, `get_point_cloud` returns code 4 and no points.
+
+Only `lidar-direct.py` answers these extras:
+
+- `get_point_cloud` also carries `t` (when the frame had arrived) and `t0`
+  (when its first bytes arrived), both in Klipper's clock. The module sends
+  ~6 bytes per point, up to ~61 ms, so the frame's age at `t` depends on the
+  number of points and at `t0` it doesn't: `LIDAR_TIMING` uses `t0`.
+- `open_flow` answers `over_temp` and `temp` when the module reports 75 C or
+  more. It streams all the same; nothing in the module protects it.
+- `get_module_info` has the laser and fill light as the module's own GPIO
+  state says, not as last requested. Stream on switches the laser on, stream
+  off switches it off.
 
 All commands (dispatch table in `.rodata`): `open_flow close_flow
 get_point_cloud get_level_value set_point_cloud_level get_point_cloud_level

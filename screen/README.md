@@ -1,5 +1,7 @@
 # K1 Max touch screen (GrumpyScreen fork)
 
+[← README](../README.md)
+
 The touch screen of this printer: Pellcorp's
 [GrumpyScreen](https://github.com/pellcorp/grumpyscreen) with a new look and a
 **Printer** tab for the macros and switches in this repo.

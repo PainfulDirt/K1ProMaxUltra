@@ -1,5 +1,7 @@
 # K1 Max Tuned: OrcaSlicer 2.4 profiles
 
+[← README](../README.md)
+
 Made for this printer on 2026-09-28: Simple AF with Kalico, Microprobe V2 plus load cells, glass bed, and the calibration done that day.
 
 These are the plain generated presets. The presets the printer's owner actually prints with live in their own Orca install, adjusted by hand from these; the published version of those is [PainfulDirt/Creality-K1-Max-2026-Orca-Slicer-Profiles](https://github.com/PainfulDirt/Creality-K1-Max-2026-Orca-Slicer-Profiles) (updated 2026-12-21).

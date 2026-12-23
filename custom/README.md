@@ -1,5 +1,7 @@
 # custom/
 
+[← README](../README.md)
+
 Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every boot (from `/etc/init.d/S54k1max`, before Klipper starts) and after every update.
 
 ## Kalico plugins
@@ -16,7 +18,7 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 | `nozzle_wipe.py` | `NOZZLE_WIPE` / `NOZZLE_SCRUB`: the Nozzle Deep Clean on the rear edge of the bed. `NOZZLE_SCRUB` uses only a strip height from the same Z frame: Z homing, `LOAD_CELL_PROBE HOME=`, `SET_KINEMATIC_POSITION`, a restart and the bed-screw commands drop it, and the scrub then refuses |
 | `probe_retry.py` | `PROBE` that retries the Microprobe's rare deploy glitch |
 | `filament_store.py` | per-filament, per-nozzle saved values (`FILAMENT_APPLY`, `FILAMENT_STATUS`, `FILAMENT_STORE_EXPORT`, `NOZZLE_HOURS_ADD`) |
-| `start_report.py` | START_PRINT's step report and the bed/soak tracker |
+| `start_report.py` | START_PRINT's step report (`print_starts.jsonl`), the live progress and countdown the touch screen shows, and the bed/soak tracker |
 | `bed_screw_watch.py` | how far to turn each bed screw (`BED_SCREWS_*`, `SCREWS_TILT_TOUCH`); a tilt jump names the screw that moved (or both of two opposite ones). Not called `bed_screws`: Klipper ships `extras/bed_screws.py` and `extras/bed_tilt.py` |
 | `hotend_guard.py` | hotend fan rpm and MCU temperatures; heater off and pause when they go bad, and kept off until the print has paused and resumed |
 | `flush_monitor.py` | step-flush timing monitor (diagnostic, changes nothing) |
@@ -28,7 +30,7 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 | File | What it does |
 |---|---|
 | `lidar-start.sh` | keeps the LiDAR powered and starts `lidar-direct.py` and `lidar-bridge.py` if they aren't running (with `service: 127.0.0.1:<port>` in `[lidar]` it runs `helper/lidar_service.py` here instead of on the Pi); `restart` stops them first (the `LIDAR_DRIVER` macro). Started in the background by `k1max-boot.sh` |
-| `lidar-direct.py` | the open LiDAR driver (replaces Creality's `cx_ai_middleware`, same JSON API on `/tmp/ai_server_uds`); IR camera on port 8081; log `/tmp/lidar-direct.log` |
+| `lidar-direct.py` | the open LiDAR driver (replaces Creality's `cx_ai_middleware`, same JSON API on `/tmp/ai_server_uds`, plus a time stamp per frame, the module's real state and its over-temperature warning); IR camera on port 8081; log `/tmp/lidar-direct.log` |
 | `lidar-camera-off.jpg` | the picture the camera endpoint returns while `LiDAR_Camera` is off |
 | `lidar-bridge.py` | forwards the driver's socket to the Pi over the Ethernet cable (port 7130, only from the Pi's address) |
 | `k1max-net.env` | the cable's addresses and ports (`KEY=value`, read with sed, never sourced) |

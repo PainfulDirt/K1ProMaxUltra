@@ -1,6 +1,6 @@
 # Follow-ups
 
-Everything still open after the final review (M4) and its fixes (M5), as of 2026-12-21. Line numbers are from this commit.
+Everything still open after the final review (M4) and its fixes (M5), as of 2026-12-21. Line numbers are from commit a583a14.
 
 ## (a) Review findings not fixed
 
@@ -8,15 +8,15 @@ Deferred or rejected in the fix rounds (`review/fixes-{A,B,C,D}-report.md`), wit
 
 - **Config 5 / parked _NOTIFY item, hotend_guard part:** `custom/hotend_guard.py:325-326` still replaces only `"` in the `_NOTIFY` message; `;`, `#` and `*` would cut it and its `LEVEL=`. Out of group A's scope. lidar.py and `k1_say` are fixed.
 - **Config 6 / plugins note:** a 0.25 nozzle is stored under the `|0.2` keys (`tuning.cfg:1219` rounds to 2 places, the keys use `%.1f`, `custom/filament_store.py:101`). Bound by the cross-plan contract: see (b).
-- **Config 7 / parked rawparams item:** START_PRINT's assumptions about Pellcorp's macros can't be checked off the printer. Covered by README checklist step 2.
-- **Config 8:** START_PRINT's waits can't be cancelled (it holds the G-code mutex). A "cancel" variable can't work for the same reason. Now documented in README *Known limitations*.
+- **Config 7 / parked rawparams item:** START_PRINT's assumptions about Pellcorp's macros can't be checked off the printer. Covered by step 2 of the [printer checklist](docs/printer-checklist.md) (passed 2026-12-21).
+- **Config 8:** START_PRINT's waits can't be cancelled (it holds the G-code mutex). A "cancel" variable can't work for the same reason. Now documented in [known limitations](docs/known-limitations.md).
 - **LiDAR 5:** the layer check's expected top ignores the mesh and twist difference (`custom/lidar.py:4010`). Changing it means revisiting decision D6: see (b). Report-only, so low risk.
 - **LiDAR 6:** the LiDAR camera listens on every interface (`custom/lidar-start.sh:118`, no `--camera-bind`). Rejected as proposed: binding to the cable address breaks the Fluidd LAN camera. See (c) for an optional setting.
 - **LiDAR 8:** the layer check can run auto-exposure mid-print over plastic (`custom/lidar.py:2428` `_job_exposure`). Not done (budget). Planned fix: a `measure` flag so `_layer_scan` only re-applies the job's exposure; test in `tests/test_lidar_layer.py`.
 - **LiDAR 9:** `helper/spike_zdrift.py:189` `cycle_script` probes a spot the LiDAR doesn't see (move to y - probe_y_offset for PROBE). Not done (budget); spike only.
 - **Pi M2:** timelapse HTTP server on 0.0.0.0 with unbounded threads (`pi/k1pi/timelapse.py:532`), and the installer suggests `SPOOLMAN_HOST=0.0.0.0` (`pi/install.sh:240`). The bind default reverses decisions D7/D9: see (b). The thread cap is a small change: see (c).
 - **Pi M3:** Tailscale subnet route plus `trusted_clients 192.168.50.1` gives every tailnet node printer control (`pi/install.sh:216`). Needs a decision: see (b).
-- **Pi M4:** FIXED 2026-12-22 (when the notifications were switched on): `_CALIB_BOOT` collects its messages and sends them after the `cal_pending` cleanup and `_SHAPER_TREND` (test `test_boot_notifies_last`). `_NOTIFY` itself still raises when Moonraker's `notify` isn't registered; the other callers (hotend_guard after its pause, lidar.py in try, `_SHAPER_TREND` at its end) have nothing left to skip. README: `NOTIFY_ENABLE` needs `notifier.conf`.
+- **Pi M4:** FIXED 2026-12-22 (when the notifications were switched on): `_CALIB_BOOT` collects its messages and sends them after the `cal_pending` cleanup and `_SHAPER_TREND` (test `test_boot_notifies_last`). `_NOTIFY` itself still raises when Moonraker's `notify` isn't registered; the other callers (hotend_guard after its pause, lidar.py in try, `_SHAPER_TREND` at its end) have nothing left to skip. `NOTIFY_ENABLE` needs `notifier.conf` ([docs/pi.md](docs/pi.md#notifications)).
 - **Pi M5:** the detector model's sha256 is trust-on-first-use and onnxruntime is unpinned (`pi/install.sh:271`, `:287`). Needs network or the Pi to get the real hash and a tested aarch64 wheel version.
 - **Pi M6 / parked FG22 item:** the FG22 verdict ignores `peak_p999`/`peak_max` (`pi/spikes/loadcell_report.py:184` `verdicts`, `:228` `_merge_noise`). Not done (budget); spike only. Fix described in fixes-C-report.
 - **Parked: SKEW_SCAN `NAME=` isn't checked on the K1 side** (`custom/lidar.py:7111`); only the Pi service sees it.
@@ -47,7 +47,7 @@ Fixed in M5, listed so the parked list can be closed: NOZZLE_SCRUB straight retu
 
 ## (d) Printer checks
 
-The code changes above that can only be confirmed on the printer are in README's **"Before first use on the printer"** checklist (steps 1-15), in order of risk. The M5 fixes added or changed:
+The code changes above that can only be confirmed on the printer are in the [printer checklist](docs/printer-checklist.md) (steps 1-15), in order of risk, with the results so far: steps 6 (screw direction), 7, 8 and 9 are open, 15 is not installed. The M5 fixes added or changed:
 
 - step 13: the keys-only gate and the detached dropbear restart (needs the K1's `S50dropbear`);
 - step 14: the strip height is dropped by Kalico's homing event and by the wrapped `LOAD_CELL_PROBE HOME=Z` (and `register_command(cmd, None)` returns the old handler);
