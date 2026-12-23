@@ -19,10 +19,10 @@
 #*#
 #*# [extruder]
 #*# control = mpc
-#*# block_heat_capacity = 16.3017
-#*# sensor_responsiveness = 0.0920382
-#*# ambient_transfer = 0.0786418
-#*# fan_ambient_transfer = 0.0786418, 0.0867986, 0.0983237, 0.102613, 0.109124, 0.114384, 0.118028
+#*# block_heat_capacity = 13.8
+#*# sensor_responsiveness = 0.4
+#*# ambient_transfer = 0.088
+#*# fan_ambient_transfer = 0.088, 0.0971274, 0.110024, 0.114824, 0.12211, 0.127995, 0.132073
 #*#
 #*# [axis_twist_compensation]
 #*# z_compensations = 0.141381, 0.065377, 0.024211, 0.002362, -0.051484, -0.074011, -0.107835
