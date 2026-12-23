@@ -43,8 +43,8 @@ Pellcorp's older **Bed_Warp_Stabilisation** (a fixed timer after the bed reaches
 | `TRUE_ZERO_TOUCH` | Nozzle Deep Clean (when that switch is on), then set Z=0 by touching the bed with the nozzle |
 | `CHAMBER_HEAT_SOAK` | heats the bed (`BED_TEMP=`, default 100 °C) until the chamber air reaches `TEMP=` (default 45 °C) |
 | `CALIBRATION_STATUS` | print hours counted and when each forced calibration is due |
-| `MAINTENANCE_STATUS` | belts, rods, PEI plate, calibrations and bed screws: what is due and when; print hours per nozzle |
-| `MAINTENANCE_DONE` | `ITEM=belts\|rods\|pei\|all`: marks an item as done now |
+| `MAINTENANCE_STATUS` | belts, rods, PEI plate, phase correction, calibrations and bed screws: what is due and when; print hours per nozzle |
+| `MAINTENANCE_DONE` | `ITEM=belts\|rods\|pei\|phase\|all`: marks an item as done now (`PHASE_CORRECTION_CALIBRATE` marks `phase` itself) |
 | `LOAD_FILAMENT`, `UNLOAD_FILAMENT` | load or unload; START_PRINT refuses to start after an unload until the filament is loaded again |
 | `BELTS_SHAPER_CALIBRATION` | measures both belts and draws the comparison |
 | `LIDAR_MESH` | a LiDAR bed mesh now: see [lidar.md](lidar.md#bed-mesh) |

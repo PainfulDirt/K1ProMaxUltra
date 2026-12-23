@@ -21,6 +21,8 @@ Things that live outside `printer_data`. `k1max-boot.sh` recreates them at every
 | `start_report.py` | START_PRINT's step report (`print_starts.jsonl`), the live progress and countdown the touch screen shows, and the bed/soak tracker |
 | `bed_screw_watch.py` | how far to turn each bed screw (`BED_SCREWS_*`, `SCREWS_TILT_TOUCH`); a tilt jump names the screw that moved (or both of two opposite ones). Not called `bed_screws`: Klipper ships `extras/bed_screws.py` and `extras/bed_tilt.py` |
 | `hotend_guard.py` | hotend fan rpm and MCU temperatures; heater off and pause when they go bad, and kept off until the print has paused and resumed |
+| `shaper_remote.py` | `SHAPER_CALIBRATE` with the calculation on the Pi (`helper/lidar_shaper.py`) |
+| `phase_remote.py` | phase correction measurements and graphs calculated on the Pi (`helper/lidar_phase.py`) |
 | `flush_monitor.py` | step-flush timing monitor (diagnostic, changes nothing) |
 
 `phase_correction.cfg` is linked to `/usr/data/k1max/` only when klipper-phase-correction and Kalico's `motion_queuing` are installed.

@@ -232,6 +232,8 @@ class Service:
         self.fl = {}
         # SKEW_SCAN strips by scan name, until skew_analyze
         self.skew = {}
+        # SHAPER_CALIBRATE (custom/shaper_remote.py): the running job
+        self.shaper = None
         self.lock = threading.Lock()
         os.makedirs(data_dir, exist_ok=True)
 
@@ -302,6 +304,37 @@ class Service:
         cmd = req.get("cmd")
         if cmd == "ping":
             return {"ok": True}
+        if cmd == "shaper_begin":
+            if not self.raw_files:       # --profile k1
+                return {"ok": False, "error": "the input shaper is"
+                        " calculated on the Pi only (service runs on the K1)"}
+            import numpy  # noqa: F401  (missing: refused before any move)
+            import lidar_shaper
+            self.shaper = lidar_shaper.ShaperJob(self.data_dir)
+            return {"ok": True}
+        if cmd == "phase_begin":
+            if not self.raw_files:       # --profile k1
+                return {"ok": False, "error": "the service runs on the K1"}
+            import numpy  # noqa: F401
+            import lidar_phase
+            lidar_phase.check_id(req["id"])
+            return {"ok": True}
+        if cmd == "phase_stroke":
+            import lidar_phase
+            return lidar_phase.stroke(req)
+        if cmd in ("shaper_data", "shaper_sweep_end", "shaper_fit",
+                   "shaper_belts"):
+            job = self.shaper
+            if job is None:
+                return {"ok": False, "error": "no shaper job here"}
+            if cmd == "shaper_data":
+                return job.data(req)
+            if cmd == "shaper_sweep_end":
+                return job.sweep_end(req)
+            if cmd == "shaper_fit":
+                return job.fit(req)
+            self.shaper = None           # the last step: memory back
+            return job.belts()
         if cmd == "middleware":
             return {"ok": True, "reply": self.mw.call(
                 req["msg"], _timeout(req, 15.0))}
@@ -1659,8 +1692,13 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             if not isinstance(req, dict):
                 raise ValueError("request is not a JSON object")
-            with svc.lock:
-                rep = svc.handle(req)
+            if req.get("cmd") == "phase_plot" and svc.raw_files:
+                # seconds of drawing in its own process: not under the lock
+                import lidar_phase
+                rep = lidar_phase.plot(req, svc.data_dir)
+            else:
+                with svc.lock:
+                    rep = svc.handle(req)
         except Exception as e:       # report, keep serving
             if is_frame:
                 with svc.lock:

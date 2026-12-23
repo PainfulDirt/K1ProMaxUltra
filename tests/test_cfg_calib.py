@@ -110,12 +110,33 @@ class PendingTests(unittest.TestCase):
         L = lines("gcode_macro _SAF_START_PRINT_AFTER_G28", self.due_printer())
         self.assertGreaterEqual(index_of(L, "SHAPER_CALIBRATE"), 0)
         self.assertGreater(
-            index_of(L, "_CALIB_MARK_PENDING KIND=shaper HOURS=400"),
-            index_of(L, "SHAPER_CALIBRATE"))
-        self.assertIn("SAVE_VARIABLE VARIABLE=cal_belts_pending VALUE=1", L)
+            index_of(L, "_CALIB_SHAPER_DONE HOURS=400"),
+            index_of(L, "SHAPER_CALIBRATE BELTS=1 ON_FAIL=report"))
+        # nothing that keeps a whole sweep in klippy's memory on the K1
+        self.assertEqual(index_of(L, "TEST_RESONANCES"), -1)
         self.assertFalse(any("cal_shaper_hours" in l for l in L))
         self.assertFalse(any("cal_pending_save" in l for l in L))
         self.assertEqual(index_of(L, "MPC_CALIBRATE"), -1)
+
+    def test_forced_with_few_print_hours(self):
+        # CALIBRATE_NEXT_PRINT writes hours - every: negative on a printer
+        # with fewer hours than the interval (2026-12-23: never ran)
+        p = self.due_printer(extra={"save_variables": {"variables": {
+            "print_hours": 247.321, "cal_heater_hours": -252.679,
+            "cal_shaper_hours": 247.321, "cal_twist_hours": -52.679}}})
+        L = lines("gcode_macro _CALIB_TWIST_IF_DUE", p)
+        self.assertGreaterEqual(index_of(L, "AXIS_TWIST_TOUCH_CALIBRATE"), 0)
+        L = lines("gcode_macro _SAF_START_PRINT_AFTER_G28", p)
+        self.assertGreaterEqual(index_of(L, "_CALIB_HEATER_RUN"), 0)
+        self.assertEqual(index_of(L, "SHAPER_CALIBRATE"), -1)
+
+    def test_shaper_done_only_when_applied(self):
+        for applied in (True, False):
+            p = make_printer(cfg, {"shaper_remote": {"applied": applied}})
+            L = lines("gcode_macro _CALIB_SHAPER_DONE", p, {"HOURS": "400"})
+            self.assertEqual(
+                index_of(L, "_CALIB_MARK_PENDING KIND=shaper HOURS=400") >= 0,
+                applied)
 
     def test_heater_due_marks_pending(self):
         # heater every 500 h: 600 print hours, last at 0

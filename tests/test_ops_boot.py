@@ -18,7 +18,7 @@ CLEANUP_CRON = ("30 3 * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
                 " > /dev/null 2>&1")
 PLUGINS = ("twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor"
            " probe_retry filament_store start_report bed_screw_watch hotend_guard"
-           " lidar_checks").split()
+           " lidar_checks shaper_remote phase_remote").split()
 
 
 class BootTest(unittest.TestCase):
@@ -146,11 +146,12 @@ class TestLinks(BootTest):
     def test_phase_correction_cfg(self):
         with open(os.path.join(CUSTOM_SRC, "phase_correction.cfg")) as f:
             lines = f.read().splitlines()
-        self.assertEqual(len(lines), 5)
         self.assertTrue(lines[0].startswith("#") and lines[1].startswith("#"))
-        self.assertEqual(lines[2:], ["[phase_correction]",
+        self.assertEqual(lines[2:5], ["[phase_correction]",
                                      "steppers: stepper_x, stepper_y",
                                      "compression_error: 0.00001"])
+        # in the same file: without the plugin its section must not load
+        self.assertIn("[phase_remote]", lines[5:])
 
     def test_s54_and_bed_warp_preserved(self):
         self.fr.write("/etc/init.d/S54k1max", "old\n")
@@ -189,7 +190,7 @@ class TestCheck(BootTest):
         res = self.boot("check")
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertNotIn("FAIL", res.stdout)
-        self.assertIn("OK plugin links (12)", res.stdout)
+        self.assertIn("OK plugin links (14)", res.stdout)
 
     def test_check_finds_stale_link_and_changes_nothing(self):
         self.boot("links")

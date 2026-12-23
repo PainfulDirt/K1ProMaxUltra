@@ -196,7 +196,8 @@ ADVICE = "turn rear left 1/4 turn CW (0.18 mm)"
 def maint_printer(advice="", hours=None):
     over = {"save_variables": {"variables": {
         "print_hours": 10.0, "maint_hours": {
-            "belts": 10.0, "rods": 10.0, "pei": 10.0},
+            "belts": 10.0, "rods": 10.0, "pei": 10.0,
+            "phase": 10.0},
         "cal_shaper_hours": 10.0, "cal_twist_hours": 10.0,
         "cal_heater_hours": 10.0}},
         "bed_screw_watch": {"advice": advice}}

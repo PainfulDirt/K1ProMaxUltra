@@ -40,7 +40,7 @@ chmod 0644 /etc/default/k1-lidar
 # FL8-FL10 spike scripts (spike_*.py, run by hand; they import lidar.py)
 cp "$R/custom/lidar.py" "$R/custom/lidar_checks.py" "$R"/helper/lidar_*.py \
     "$R"/helper/spike_*.py /opt/k1-lidar/
-for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py lidar_trend.py spike_shrink.py spike_tare.py spike_zdrift.py; do
+for m in lidar.py lidar_checks.py lidar_service.py lidar_camera.py lidar_pa_flow.py lidar_bands.py lidar_trend.py lidar_shaper.py lidar_shaper_calibrate.py lidar_shaper_defs.py lidar_phase.py spike_shrink.py spike_tare.py spike_zdrift.py; do
     [ -f "/opt/k1-lidar/$m" ] || { echo "missing /opt/k1-lidar/$m"; exit 1; }
 done
 ls /opt/k1-lidar
@@ -54,6 +54,10 @@ if ! python3 -c "import numpy, PIL" 2>/dev/null; then
     fi
 fi
 python3 -c "import numpy, PIL; print('numpy', numpy.__version__, 'PIL', PIL.__version__)" || true
+# matplotlib: only the phase correction graphs
+python3 -c "import matplotlib" 2>/dev/null ||
+    apt-get install -y --no-install-recommends python3-matplotlib fonts-dejavu-core ||
+    echo "WARNING: no matplotlib: no phase correction graphs"
 cp "$R/helper/k1-lidar.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable k1-lidar

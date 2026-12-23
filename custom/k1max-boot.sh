@@ -13,7 +13,7 @@
 # it. lidar_serial has no config section (lidar.py imports it) and
 # lidar_checks is imported by lidar.py. lidar-bridge.py and lidar-direct.py
 # are daemons started by lidar-start.sh and are never linked.
-PLUGINS="twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor probe_retry filament_store start_report bed_screw_watch hotend_guard lidar_checks"
+PLUGINS="twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor probe_retry filament_store start_report bed_screw_watch hotend_guard lidar_checks shaper_remote phase_remote"
 
 log() {
     echo "$1"
