@@ -1,0 +1,226 @@
+From 00deb97186c1b2903ac9c9d86ccf9138d5be5c39 Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:31:53 +0100
+Subject: [PATCH 1/7] sim: scripted pointer and screenshots for headless
+ simulator runs (SDL builds only)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SKLtky33rX2247NQz6K1W3
+---
+ src/main.cpp       |   4 ++
+ src/sim_driver.cpp | 143 +++++++++++++++++++++++++++++++++++++++++++++
+ src/sim_driver.h   |  23 ++++++++
+ 3 files changed, 170 insertions(+)
+ create mode 100644 src/sim_driver.cpp
+ create mode 100644 src/sim_driver.h
+
+diff --git a/src/main.cpp b/src/main.cpp
+index 98de1e8..7d58f59 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -4,6 +4,7 @@
+ #include "lv_drivers/indev/evdev.h"
+ #ifdef GUPPY_SDL
+ #include "lv_drivers/sdl/sdl.h"
++#include "sim_driver.h"
+ #endif
+ #ifdef GUPPY_CALIBRATE
+ #include "lv_tc.h"
+@@ -103,6 +104,8 @@ static void hal_init(lv_color_t primary, lv_color_t secondary) {
+     disp_drv.flush_cb = sdl_display_flush;
+     disp_drv.hor_res = SDL_HOR_RES;
+     disp_drv.ver_res = SDL_VER_RES;
++    disp_drv.dpi = LV_DPI_DEF * SDL_HOR_RES / 480;  // as on the device
++    sim_wrap_flush(&disp_drv);
+ #else
+     disp_drv.flush_cb   = fbdev_flush;
+ 
+@@ -131,6 +134,7 @@ static void hal_init(lv_color_t primary, lv_color_t secondary) {
+     indev_drv_1.read_cb = sdl_mouse_read;
+     indev_drv_1.type = LV_INDEV_TYPE_POINTER;
+     lv_indev_drv_register(&indev_drv_1);
++    sim_install_input();
+ #else
+     const char *path = std::getenv("LVGL_EVDEV_DEV");
+     if (path != nullptr && path[0] != '\0') {
+diff --git a/src/sim_driver.cpp b/src/sim_driver.cpp
+new file mode 100644
+index 0000000..c519de1
+--- /dev/null
++++ b/src/sim_driver.cpp
+@@ -0,0 +1,143 @@
++#ifdef GUPPY_SDL
++#include "sim_driver.h"
++#include "lv_drivers/sdl/sdl.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <unistd.h>
++
++namespace {
++
++struct Sample { int x, y; bool pressed; };
++
++std::vector<uint32_t> shadow;
++int fb_w = 0, fb_h = 0;
++void (*real_flush)(lv_disp_drv_t *, const lv_area_t *, lv_color_t *) = NULL;
++std::deque<Sample> samples;
++std::deque<std::string> commands;
++Sample last = {0, 0, false};
++uint32_t wait_until = 0;
++std::string ctl_path;
++
++void flush(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *c) {
++  const int w = a->x2 - a->x1 + 1;
++  for (int y = a->y1; y <= a->y2; y++) {
++    if (y < 0 || y >= fb_h) { c += w; continue; }
++    for (int x = a->x1; x <= a->x2; x++, c++) {
++      if (x >= 0 && x < fb_w) shadow[y * fb_w + x] = lv_color_to32(*c);
++    }
++  }
++  // the real flush reads the buffer from the start of the area again
++  real_flush(drv, a, c - w * (a->y2 - a->y1 + 1));
++}
++
++void read(lv_indev_drv_t *, lv_indev_data_t *data) {
++  if (!samples.empty()) {
++    last = samples.front();
++    samples.pop_front();
++  }
++  data->point.x = last.x;
++  data->point.y = last.y;
++  data->state = last.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
++}
++
++void shot(const std::string &path) {
++  lv_refr_now(NULL);
++  FILE *f = fopen(path.c_str(), "wb");
++  if (f == NULL) return;
++  fprintf(f, "P6\n%d %d\n255\n", fb_w, fb_h);
++  std::vector<unsigned char> row(fb_w * 3);
++  for (int y = 0; y < fb_h; y++) {
++    for (int x = 0; x < fb_w; x++) {
++      const uint32_t p = shadow[y * fb_w + x];
++      row[x * 3] = (p >> 16) & 0xff;
++      row[x * 3 + 1] = (p >> 8) & 0xff;
++      row[x * 3 + 2] = p & 0xff;
++    }
++    fwrite(row.data(), 1, row.size(), f);
++  }
++  fclose(f);
++}
++
++void run(const std::string &line) {
++  std::istringstream in(line);
++  std::string cmd;
++  in >> cmd;
++  if (cmd == "click") {
++    int x, y;
++    in >> x >> y;
++    for (int i = 0; i < 3; i++) samples.push_back({x, y, true});
++    samples.push_back({x, y, false});
++    samples.push_back({x, y, false});
++  } else if (cmd == "drag") {
++    int x1, y1, x2, y2;
++    in >> x1 >> y1 >> x2 >> y2;
++    const int steps = 12;
++    for (int i = 0; i <= steps; i++) {
++      samples.push_back({x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, true});
++    }
++    samples.push_back({x2, y2, false});
++    samples.push_back({x2, y2, false});
++  } else if (cmd == "shot") {
++    std::string path;
++    in >> path;
++    shot(path);
++  } else if (cmd == "wait") {
++    int ms = 0;
++    in >> ms;
++    wait_until = lv_tick_get() + ms;
++  }
++}
++
++void poll(lv_timer_t *) {
++  if (!samples.empty() || lv_tick_get() < wait_until) return;
++  if (commands.empty()) {
++    if (ctl_path.empty() || access(ctl_path.c_str(), R_OK) != 0) return;
++    std::ifstream f(ctl_path);
++    std::string line;
++    while (std::getline(f, line)) {
++      if (!line.empty()) commands.push_back(line);
++    }
++    f.close();
++    unlink(ctl_path.c_str());
++    commands.push_back("__done__");
++  }
++  while (!commands.empty() && samples.empty() && lv_tick_get() >= wait_until) {
++    const std::string line = commands.front();
++    commands.pop_front();
++    if (line == "__done__") {
++      FILE *d = fopen((ctl_path + ".done").c_str(), "w");
++      if (d) fclose(d);
++      continue;
++    }
++    run(line);
++  }
++}
++
++}  // namespace
++
++void sim_wrap_flush(lv_disp_drv_t *drv) {
++  fb_w = drv->hor_res;
++  fb_h = drv->ver_res;
++  shadow.assign(fb_w * fb_h, 0);
++  real_flush = drv->flush_cb;
++  drv->flush_cb = flush;
++}
++
++void sim_install_input() {
++  const char *ctl = std::getenv("GS_SIM_CTL");
++  if (ctl == NULL || ctl[0] == '\0') return;
++  ctl_path = ctl;
++  static lv_indev_drv_t drv;
++  lv_indev_drv_init(&drv);
++  drv.type = LV_INDEV_TYPE_POINTER;
++  drv.read_cb = read;
++  lv_indev_drv_register(&drv);
++  lv_timer_create(poll, 20, NULL);
++}
++#endif
+diff --git a/src/sim_driver.h b/src/sim_driver.h
+new file mode 100644
+index 0000000..d3a40dd
+--- /dev/null
++++ b/src/sim_driver.h
+@@ -0,0 +1,23 @@
++#ifndef __SIM_DRIVER_H__
++#define __SIM_DRIVER_H__
++
++// Simulator-only test hooks (GUPPY_SDL builds): a shadow copy of the frame
++// for screenshots and a scripted pointer, driven through a control file so a
++// script can tap through the UI headless (SDL_VIDEODRIVER=offscreen).
++//
++//   GS_SIM_CTL=/path/ctl   the script writes /path/ctl (one command per line),
++//                          the app deletes it, runs it, then touches /path/ctl.done
++//   click X Y              tap at X,Y
++//   drag X1 Y1 X2 Y2       swipe
++//   shot FILE.ppm          write the current frame
++//   wait MS                idle for MS (animations, replies)
++//
++// Nothing here exists in a device build.
++#ifdef GUPPY_SDL
++#include "lvgl/lvgl.h"
++
++void sim_wrap_flush(lv_disp_drv_t *drv);
++void sim_install_input();
++#endif
++
++#endif  // __SIM_DRIVER_H__
+-- 
+2.56.1
+

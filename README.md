@@ -48,6 +48,7 @@ pi/                      optional Pi services, one component at a time (see Netw
   k1pi/                  the Python package (watch, timelapse, plug, detector, Spoolman link, notify)
   systemd/, moonraker/   units and Moonraker snippets
   spikes/                spikes FG11/FG22
+screen/                  the touch screen of this printer (GrumpyScreen fork): see screen/README.md
 orcaslicer/              OrcaSlicer 2.4 profiles (5 nozzles, 59 processes, 13 filaments): see orcaslicer/README.md
 ci/check.sh              repo checks: syntax, shellcheck, Python 3.7, cfg lint, secret scan, tests
 tests/                   unit tests: python3 -I -m unittest discover -s tests -t .
@@ -393,6 +394,7 @@ Rough steps on a Simple AF printer that has Kalico and the load-cell bed firmwar
 
 - [Pellcorp / Simple AF](https://github.com/pellcorp/creality), [Kalico](https://github.com/KalicoCrew/kalico), and Pellcorp's [load-cell work](https://github.com/pellcorp/creality/issues/1500) built on OpenCentauri's hx711s driver
 - The LiDAR grid calibration (`LIDAR_GRID_CALIBRATE`) follows [Axis Twist Mesh](https://github.com/sterling5241/axis-mesh) by sterling5241: its agreeing-taps method and its analysis (X curve, Y curve, interaction, suspect points, edge checks), used with the author's permission
+- `screen/` is a fork of Pellcorp's [GrumpyScreen](https://github.com/pellcorp/grumpyscreen) (GPLv3, from GuppyScreen), built with LVGL; `screen/LICENSE`
 - `twist_touch.py`, `keep_out.py` and `lidar.py` are GPLv3, like Klipper and Kalico
 
 Use at your own risk. This drives a hot nozzle into the bed on purpose.

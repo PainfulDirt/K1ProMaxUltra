@@ -1,0 +1,1316 @@
+From 9666f5bc021bde6c5cfc50d112935225e72d4ecc Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:30:56 +0100
+Subject: [PATCH 4/7] K1 Max redesign: no more memory than stock, layout fixes
+ from the lint
+
+Memory (live heap in the simulator at or below the stock build's):
+- Printer tab: the sub-tab bar and its pages exist only while the tab is
+  shown, and only the page in view; action definitions are a static table
+  (Maintenance's Measure no longer needs the LiDAR page built)
+- print status: the checks card only while the page is shown; the hidden
+  temperature chips are deleted, not hidden
+- Fine tune and Fans: built on opening, deleted after Back (stock kept
+  ~50 objects each for the whole run); the chosen steps and fan list stay
+- start report: the newest start is kept as its finished summary, not as
+  parsed JSON; reads the last 16 kB
+
+Layout (found by the lint, checked at 800x480 with worst-case texts):
+- Fans: the third row was cut by the status bar (row height is now
+  measured from the column, not derived from the screen height)
+- file list: lv_table took LV_PCT(100) as an 8292 px column, so names ran
+  off the edge uncut and the list slid sideways; the column is the table's
+  width now, long names wrap (body font, like every other list)
+- file name on the file detail and print status: up to two lines
+- status bar: progress floors like the print status (99% until done); a
+  cut message opens in full on tap when not printing; while printing the
+  print checks card shows the message (two lines)
+- fine tune: "Pressure advance" with the plain value (Klipper's unit is
+  seconds, not mm/s), "Z / PA step"
+- K1W::set_text no longer rewrites a dotted label every refresh
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SKLtky33rX2247NQz6K1W3
+---
+ src/fan_panel.cpp          |  70 ++++++++-----
+ src/fan_panel.h            |  33 +++++--
+ src/file_panel.cpp         |   3 +-
+ src/finetune_panel.cpp     |  77 ++++++++++-----
+ src/finetune_panel.h       |  33 +++++--
+ src/image_label.cpp        |   6 ++
+ src/image_label.h          |   3 +
+ src/k1_panel.cpp           | 198 ++++++++++++++++++++++++-------------
+ src/k1_panel.h             |  11 ++-
+ src/k1_report.cpp          |  52 ++++++----
+ src/k1_report.h            |   5 +-
+ src/k1_widgets.cpp         |  48 ++++++++-
+ src/k1_widgets.h           |   9 +-
+ src/led_panel.cpp          |   2 +-
+ src/print_panel.cpp        |  13 ++-
+ src/print_status_panel.cpp |  32 ++++--
+ src/slider_container.cpp   |  10 +-
+ src/slider_container.h     |   4 +-
+ src/status_bar.cpp         |  23 ++++-
+ src/status_bar.h           |   2 +
+ 20 files changed, 457 insertions(+), 177 deletions(-)
+
+diff --git a/src/fan_panel.cpp b/src/fan_panel.cpp
+index 3805324..9a4f552 100644
+--- a/src/fan_panel.cpp
++++ b/src/fan_panel.cpp
+@@ -10,15 +10,20 @@ using namespace Theme;
+ FanPanel::FanPanel(KWebSocketClient &websocket_client, std::mutex &lock)
+   : NotifyConsumer(lock)
+   , ws(websocket_client)
+-  , fanpanel_cont(create_screen(NULL))
+-  , fans_cont(create_row(fanpanel_cont))
+-  , side_cont(create_row(fanpanel_cont))
+-  , all_on_btn(side_cont, Icons::FAN_ON, "All On", &FanPanel::_handle_callback, this)
+-  , all_off_btn(side_cont, Icons::FAN_OFF_IMG, "All Off", &FanPanel::_handle_callback, this)
+-  , back_btn(side_cont, Icons::BACK, "Back", &FanPanel::_handle_callback, this)
++{
++  ws.register_notify_update(this);
++}
++
++FanPanel::View::View(FanPanel *p)
++  : root{create_screen(NULL)}
++  , fans_cont(create_row(root.obj))
++  , side_cont(create_row(root.obj))
++  , all_on_btn(side_cont, Icons::FAN_ON, "All On", &FanPanel::_handle_callback, p)
++  , all_off_btn(side_cont, Icons::FAN_OFF_IMG, "All Off", &FanPanel::_handle_callback, p)
++  , back_btn(side_cont, Icons::BACK, "Back", &FanPanel::_handle_callback, p)
+ {
+   // the list takes the width, the action tiles their own column
+-  lv_obj_set_flex_flow(fanpanel_cont, LV_FLEX_FLOW_ROW);
++  lv_obj_set_flex_flow(root.obj, LV_FLEX_FLOW_ROW);
+   lv_obj_set_size(fans_cont, 0, lv_pct(100));
+   lv_obj_set_flex_grow(fans_cont, 1);
+   lv_obj_set_flex_flow(fans_cont, LV_FLEX_FLOW_COLUMN);
+@@ -30,22 +35,29 @@ FanPanel::FanPanel(KWebSocketClient &websocket_client, std::mutex &lock)
+     lv_obj_set_width(b->get_container(), lv_pct(100));
+     lv_obj_set_flex_grow(b->get_container(), 1);  // the three share the column
+   }
+-  ws.register_notify_update(this);
+ }
+ 
+ FanPanel::~FanPanel() {
+-  if (fanpanel_cont != NULL) {
+-    lv_obj_del(fanpanel_cont);
+-    fanpanel_cont = NULL;
+-  }
+-
+   fans.clear();
+-
++  view.reset();
+   ws.unregister_notify_update(this);
+ }
+ 
++// Back: off the screen now, the widgets go once this click's handling is over
++// (Back is one of them)
++void FanPanel::close() {
++  if (!view) return;
++  lv_obj_move_background(view->root.obj);
++  lv_async_call([](void *p) {
++    FanPanel *self = static_cast<FanPanel *>(p);
++    self->fans.clear();  // the rows first: they delete their own widgets
++    self->view.reset();
++  }, this);
++}
++
+ void FanPanel::consume(json &j) {
+   std::lock_guard<std::mutex> lock(lv_lock);
++  if (!view) return;  // nothing on screen to update
+   for (auto &f : fans) {
+     // hack for output_pin fans
+     auto fan_value = j[json::json_pointer(fmt::format("/params/0/{}/value", f.first))];
+@@ -64,12 +76,17 @@ void FanPanel::consume(json &j) {
+ 
+ void FanPanel::create_fans(json &f) {
+   std::lock_guard<std::mutex> lock(lv_lock);
++  fan_defs = f;
++  if (view) build_rows();
++}
++
++void FanPanel::build_rows() {
+   fans.clear();
+ 
+-  for (auto &fan : f.items()) {
++  for (auto &fan : fan_defs.items()) {
+     std::string key = fan.key();
+     if (get_log_level() <= LogLevel::TRACE) {
+-      LOG_TRACE("create fan {}, {}", f.dump(), fan.value().dump());
++      LOG_TRACE("create fan {}, {}", fan_defs.dump(), fan.value().dump());
+     }
+     std::string display_name = fan.value()["display_name"].template get<std::string>();
+ 
+@@ -81,18 +98,22 @@ void FanPanel::create_fans(json &f) {
+       fan_cb = &FanPanel::_handle_fan_update_generic;
+     }
+     // a row is as tall as its controls: rows start at the top, one gap apart
+-    fans.insert({key, std::make_shared<SliderContainer>(fans_cont, display_name.c_str(), Icons::CANCEL, "Off",
++    fans.insert({key, std::make_shared<SliderContainer>(view->fans_cont, display_name.c_str(), Icons::CANCEL, "Off",
+ 						  Icons::FAN_ON, "Max", fan_cb, this, "%")});
+   }
+ 
+   // Any number of rows, any screen size: build them, then let the scroller
+   // measure whether they overflow; no row height or count is guessed anywhere
+-  const lv_coord_t row_h = SliderContainer::row_height(fans.size());
++  const lv_coord_t row_h = SliderContainer::row_height(view->fans_cont, fans.size());
+   for (auto &r : fans) r.second->set_height(row_h);
+-  refresh_scroll(fans_cont);
++  refresh_scroll(view->fans_cont);
+ }
+ 
+ void FanPanel::foreground() {
++  if (!view) {
++    view.reset(new View(this));
++    build_rows();
++  }
+   for (auto &f : fans) {
+     // hack for output_pin fans
+     auto fan_value = State::get_instance()
+@@ -110,15 +131,16 @@ void FanPanel::foreground() {
+     }
+   }
+   
+-  lv_obj_move_foreground(fanpanel_cont);
++  lv_obj_move_foreground(view->root.obj);
+ }
+ 
+ void FanPanel::handle_callback(lv_event_t *event) {
+   lv_obj_t *btn = lv_event_get_current_target(event);
+-  if (btn == back_btn.get_container()) {
+-    lv_obj_move_background(fanpanel_cont);
+-  } else if (btn == all_off_btn.get_container() || btn == all_on_btn.get_container()) {
+-    const bool on = btn == all_on_btn.get_container();
++  if (!view) return;
++  if (btn == view->back_btn.get_container()) {
++    close();
++  } else if (btn == view->all_off_btn.get_container() || btn == view->all_on_btn.get_container()) {
++    const bool on = btn == view->all_on_btn.get_container();
+     for (auto &f : fans) {
+       ws.gcode_script(fan_gcode(f.first, on ? 1.0 : 0.0));
+       f.second->update_value(on ? 100 : 0);
+diff --git a/src/fan_panel.h b/src/fan_panel.h
+index 9c1dc32..3b562ce 100644
+--- a/src/fan_panel.h
++++ b/src/fan_panel.h
+@@ -11,6 +11,9 @@
+ #include <memory>
+ #include <mutex>
+ 
++// K1 Max redesign: the widgets exist only while the panel is shown (built
++// by foreground(), deleted after Back); the fan list is kept, so the rows are
++// rebuilt from it. The stock panel kept ~50 LVGL objects for the whole run.
+ class FanPanel : public NotifyConsumer {
+  public:
+   FanPanel(KWebSocketClient &ws, std::mutex &lock);
+@@ -18,7 +21,6 @@ class FanPanel : public NotifyConsumer {
+ 
+   void consume(json &j);
+   
+-  lv_obj_t *get_container();
+   void create_fans(json &f);
+   void foreground();
+   void handle_callback(lv_event_t *event);
+@@ -49,18 +51,29 @@ class FanPanel : public NotifyConsumer {
+   };
+ 
+  private:
++  void build_rows();
++  void close();
++
++  // everything on screen; members go in reverse order, so the root (and
++  // with it every child left) is deleted last
++  struct View {
++    struct Root {
++      lv_obj_t *obj;
++      ~Root() { if (obj != NULL) lv_obj_del(obj); }
++    } root;
++    lv_obj_t *fans_cont;
++    lv_obj_t *side_cont;
++    ButtonContainer all_on_btn;
++    ButtonContainer all_off_btn;
++    ButtonContainer back_btn;
++    View(FanPanel *p);
++  };
+ 
+   KWebSocketClient &ws;
+-  lv_obj_t *fanpanel_cont;
+-  lv_obj_t *fans_cont;
+-  lv_obj_t *side_cont;
+-  ButtonContainer all_on_btn;
+-  ButtonContainer all_off_btn;
++  json fan_defs;  // the fans Klipper has, as create_fans() got them
++  std::unique_ptr<View> view;
++  // the rows, while the view exists (cleared before the view goes)
+   std::map<std::string, std::shared_ptr<SliderContainer>> fans;
+-  /* SliderContainer fan0; */
+-  /* SliderContainer fan1; */
+-  /* SliderContainer fan2; */
+-  ButtonContainer back_btn;
+ };
+ 
+ #endif // __FAN_PANEL_H__
+diff --git a/src/file_panel.cpp b/src/file_panel.cpp
+index 6338be1..4222546 100644
+--- a/src/file_panel.cpp
++++ b/src/file_panel.cpp
+@@ -1,4 +1,5 @@
+ #include "file_panel.h"
++#include "k1_widgets.h"
+ #include "theme.h"
+ #include "config.h"
+ #include "state.h"
+@@ -66,7 +67,7 @@ void FilePanel::refresh_view(json &j, const std::string &gcode_path) {
+   int fweight = v.is_null() ? -1 : v.template get<int>();
+ 
+   auto filename = fs::path(gcode_path).filename();
+-  lv_label_set_text(fname_label, filename.string().c_str());
++  K1W::set_text_lines(fname_label, filename.string(), 2);  // a long name on two lines
+   
+   std::string detail = fmt::format("Filament Weight: {} g\nPrint Time: {}\nSize: {} MB",
+ 				   fweight > 0 ? std::to_string(fweight) : "(unknown)",
+diff --git a/src/finetune_panel.cpp b/src/finetune_panel.cpp
+index 95c3fa1..6a40925 100644
+--- a/src/finetune_panel.cpp
++++ b/src/finetune_panel.cpp
+@@ -14,8 +14,9 @@ namespace {
+ 
+ // "{:.5}" can come out in exponent form for a tiny offset; show that as zero
+ std::string fmt_offset(double v, const char *unit) {
+-  std::string s = fmt::format("{:.5} {}", v, unit);
+-  return s.find_first_of("eE") == std::string::npos ? s : fmt::format("0.0 {}", unit);
++  const std::string u = unit[0] != '\0' ? std::string(" ") + unit : "";
++  std::string s = fmt::format("{:.5}", v);
++  return (s.find_first_of("eE") == std::string::npos ? s : "0.0") + u;
+ }
+ 
+ std::string fmt_pct(double factor) {
+@@ -27,14 +28,21 @@ std::string fmt_pct(double factor) {
+ FineTunePanel::FineTunePanel(KWebSocketClient &websocket_client, std::mutex &l)
+   : NotifyConsumer(l)
+   , ws(websocket_client)
+-  , panel_cont(create_screen(NULL))
+-  , step_selector(panel_cont, "Z / PA step (mm)", {"0.01", "0.05", "0.10", ""}, 0,
+-                  &FineTunePanel::_handle_selector, this)
+-  , multiplier_selector(panel_cont, "Speed / Flow step (%)", {"1", "5", "10", "25", ""}, 0,
+-                        &FineTunePanel::_handle_selector, this)
+-  , back_btn(panel_cont, Icons::BACK, "Back", &FineTunePanel::_handle_back, this)
++  , step_idx(0)
++  , mult_idx(0)
+ {
+-  lv_obj_move_background(panel_cont);
++  ws.register_notify_update(this);
++}
++
++FineTunePanel::View::View(FineTunePanel *p)
++  : root{create_screen(NULL)}
++  , step_selector(root.obj, "Z / PA step", {"0.01", "0.05", "0.10", ""}, p->step_idx,
++                  &FineTunePanel::_handle_selector, p)
++  , multiplier_selector(root.obj, "Speed / Flow step (%)", {"1", "5", "10", "25", ""}, p->mult_idx,
++                        &FineTunePanel::_handle_selector, p)
++  , back_btn(root.obj, Icons::BACK, "Back", &FineTunePanel::_handle_back, p)
++{
++  lv_obj_t *panel_cont = root.obj;
+ 
+   // readout | down | up | reset, four rows sharing the height above a
+   // content-sized selector row
+@@ -44,10 +52,12 @@ FineTunePanel::FineTunePanel(KWebSocketClient &websocket_client, std::mutex &l)
+                                  LV_GRID_CONTENT, LV_GRID_TEMPLATE_LAST};
+   lv_obj_set_grid_dsc_array(panel_cont, col_dsc, row_dsc);
+ 
+-  make_row(z,     0, Icons::HOME_Z,       "Z offset",         "0.0 mm");
+-  make_row(pa,    1, Icons::PA_PLUS_IMG,  "Pressure adv.",    "0.0 mm/s");
+-  make_row(speed, 2, Icons::SPEED_UP_IMG, "Speed",            "100%");
+-  make_row(flow,  3, Icons::FLOW_UP_IMG,  "Flow",             "100%");
++  p->make_row(panel_cont, z,     0, Icons::HOME_Z,       "Z offset",         "0.0 mm");
++  // Klipper's pressure advance is in seconds, not mm/s: the plain number, as
++  // Fluidd shows it (and room for the whole name)
++  p->make_row(panel_cont, pa,    1, Icons::PA_PLUS_IMG,  "Pressure advance", "0.0");
++  p->make_row(panel_cont, speed, 2, Icons::SPEED_UP_IMG, "Speed",            "100%");
++  p->make_row(panel_cont, flow,  3, Icons::FLOW_UP_IMG,  "Flow",             "100%");
+ 
+   // the selectors and Back share the content-sized bottom row: it takes the
+   // height a row of keys needs, the four parameter rows above get the rest,
+@@ -58,20 +68,23 @@ FineTunePanel::FineTunePanel(KWebSocketClient &websocket_client, std::mutex &l)
+   back_btn.use_card();
+   lv_obj_set_grid_cell(back_btn.get_container(), LV_GRID_ALIGN_STRETCH, 3, 1, LV_GRID_ALIGN_END, 4, 1);
+   back_btn.match_height(panel_cont, multiplier_selector.get_container());
+-
+-  ws.register_notify_update(this);
+ }
+ 
+ FineTunePanel::~FineTunePanel() {
+-  if (panel_cont != NULL) {
+-    lv_obj_del(panel_cont);
+-    panel_cont = NULL;
+-  }
++  view.reset();
+   ws.unregister_notify_update(this);
+ }
+ 
+-void FineTunePanel::make_row(Row &r, int grid_row, const void *icon, const char *name,
+-                             const char *initial) {
++// Back: off the screen now, the widgets go once this click's handling is over
++// (Back is one of them)
++void FineTunePanel::close() {
++  if (!view) return;
++  lv_obj_move_background(view->root.obj);
++  lv_async_call([](void *p) { static_cast<FineTunePanel *>(p)->view.reset(); }, this);
++}
++
++void FineTunePanel::make_row(lv_obj_t *panel_cont, Row &r, int grid_row, const void *icon,
++                             const char *name, const char *initial) {
+   // the readout card: icon, dim name, value
+   r.card = lv_obj_create(panel_cont);
+   lv_obj_add_style(r.card, &styles().card, 0);
+@@ -114,18 +127,24 @@ void FineTunePanel::make_row(Row &r, int grid_row, const void *icon, const char
+ }
+ 
+ void FineTunePanel::foreground() {
++  if (!view) {
++    view.reset(new View(this));
++  }
+   update_values(State::get_instance()->get_data("/printer_state"_json_pointer));
+-  lv_obj_move_foreground(panel_cont);
++  lv_obj_move_foreground(view->root.obj);
+ }
+ 
+ void FineTunePanel::consume(json &j) {
+   std::lock_guard<std::mutex> lock(lv_lock);
++  if (!view) return;  // nothing on screen to update
+   update_values(j["/params/0"_json_pointer]);
+ }
+ 
+ // the same four fields whether they come from the full state or an update;
+ // a label is only rewritten (and redrawn) when its text actually changes
+ void FineTunePanel::update_values(const json &state) {
++  if (!view) return;
++  Row &z = view->z, &pa = view->pa, &speed = view->speed, &flow = view->flow;
+   auto set = [](lv_obj_t *label, const json &v, std::string (*fmt)(double)) {
+     if (v.is_null()) return;
+     const std::string s = fmt(v.template get<double>());
+@@ -134,7 +153,7 @@ void FineTunePanel::update_values(const json &state) {
+   set(z.value, state.value("/gcode_move/homing_origin/2"_json_pointer, json()),
+       [](double v) { return fmt_offset(v, "mm"); });
+   set(pa.value, state.value("/extruder/pressure_advance"_json_pointer, json()),
+-      [](double v) { return fmt_offset(v, "mm/s"); });
++      [](double v) { return fmt_offset(v, ""); });
+   set(speed.value, state.value("/gcode_move/speed_factor"_json_pointer, json()), fmt_pct);
+   set(flow.value, state.value("/gcode_move/extrude_factor"_json_pointer, json()), fmt_pct);
+ }
+@@ -142,12 +161,20 @@ void FineTunePanel::update_values(const json &state) {
+ void FineTunePanel::handle_selector(lv_event_t *e) {
+   lv_obj_t *selector = lv_event_get_target(e);
+   uint32_t idx = lv_btnmatrix_get_selected_btn(selector);
+-  for (Selector *s : {&step_selector, &multiplier_selector}) {
+-    if (selector == s->get_selector()) s->set_selected_idx(idx);
++  if (!view) return;
++  if (selector == view->step_selector.get_selector()) {
++    view->step_selector.set_selected_idx(idx);
++    step_idx = idx;
++  } else if (selector == view->multiplier_selector.get_selector()) {
++    view->multiplier_selector.set_selected_idx(idx);
++    mult_idx = idx;
+   }
+ }
+ 
+ void FineTunePanel::handle_btn(lv_obj_t *btn) {
++  if (!view) return;
++  Row &z = view->z, &pa = view->pa, &speed = view->speed, &flow = view->flow;
++  Selector &step_selector = view->step_selector, &multiplier_selector = view->multiplier_selector;
+   State *state = State::get_instance();
+   const char *step = lv_btnmatrix_get_btn_text(step_selector.get_selector(), step_selector.get_selected_idx());
+   const char *mult = lv_btnmatrix_get_btn_text(multiplier_selector.get_selector(),
+diff --git a/src/finetune_panel.h b/src/finetune_panel.h
+index 6f56f83..1f2fdc6 100644
+--- a/src/finetune_panel.h
++++ b/src/finetune_panel.h
+@@ -7,11 +7,16 @@
+ #include "websocket_client.h"
+ #include "notify_consumer.h"
+ 
++#include <memory>
+ #include <mutex>
+ 
+ // Live tuning during a print: one row per parameter (Z offset, pressure
+ // advance, speed, flow), each a readout beside its down / up / reset buttons,
+ // with the two step selectors and Back along the bottom.
++//
++// K1 Max redesign: the widgets exist only while the page is shown (built by
++// foreground(), deleted after Back): the stock panel kept its ~50 LVGL
++// objects alive for the whole run. The chosen steps are kept.
+ class FineTunePanel : public NotifyConsumer {
+  public:
+   FineTunePanel(KWebSocketClient &, std::mutex &);
+@@ -27,7 +32,8 @@ class FineTunePanel : public NotifyConsumer {
+     lv_obj_t *value = NULL;
+     lv_obj_t *down = NULL, *up = NULL, *reset = NULL;
+   };
+-  void make_row(Row &r, int grid_row, const void *icon, const char *name, const char *initial);
++  void make_row(lv_obj_t *parent, Row &r, int grid_row, const void *icon, const char *name,
++                const char *initial);
+   void update_values(const json &state);
+   void handle_btn(lv_obj_t *btn);
+   void handle_selector(lv_event_t *e);
+@@ -39,15 +45,28 @@ class FineTunePanel : public NotifyConsumer {
+     static_cast<FineTunePanel *>(lv_event_get_user_data(e))->handle_selector(e);
+   }
+   static void _handle_back(lv_event_t *e) {
+-    lv_obj_move_background(static_cast<FineTunePanel *>(lv_event_get_user_data(e))->panel_cont);
++    static_cast<FineTunePanel *>(lv_event_get_user_data(e))->close();
+   }
++  void close();
++
++  // everything on screen; members go in reverse order, so the root (and
++  // with it every child left) is deleted last
++  struct View {
++    struct Root {
++      lv_obj_t *obj;
++      ~Root() { if (obj != NULL) lv_obj_del(obj); }
++    } root;
++    Row z, pa, speed, flow;
++    Selector step_selector;        // Z offset and pressure advance step
++    Selector multiplier_selector;  // speed and flow step
++    ButtonContainer back_btn;
++    View(FineTunePanel *p);
++  };
+ 
+   KWebSocketClient &ws;
+-  lv_obj_t *panel_cont;
+-  Row z, pa, speed, flow;
+-  Selector step_selector;        // Z offset and pressure advance step
+-  Selector multiplier_selector;  // speed and flow step
+-  ButtonContainer back_btn;
++  std::unique_ptr<View> view;
++  uint32_t step_idx;  // the chosen steps, across views
++  uint32_t mult_idx;
+ };
+ 
+ #endif  // __FINETINE_PANEL_H__
+diff --git a/src/image_label.cpp b/src/image_label.cpp
+index a77df56..3fb9d80 100644
+--- a/src/image_label.cpp
++++ b/src/image_label.cpp
+@@ -38,7 +38,13 @@ lv_obj_t *ImageLabel::get_container() {
+   return cont;
+ }
+ 
++void ImageLabel::drop() {
++  if (cont != NULL) lv_obj_del(cont);
++  cont = image = label = NULL;
++}
++
+ void ImageLabel::update_label(const char *v) {
++  if (label == NULL) return;
+   if (std::strcmp(v, lv_label_get_text(label)) != 0) {
+     lv_label_set_text(label, v);
+   }
+diff --git a/src/image_label.h b/src/image_label.h
+index d81350b..6d31bc0 100644
+--- a/src/image_label.h
++++ b/src/image_label.h
+@@ -12,6 +12,9 @@ class ImageLabel {
+ 
+   lv_obj_t *get_container();
+   void update_label(const char *value);
++  // K1 Max redesign: delete the chip's widgets for good (a readout the
++  // layout no longer shows); update_label then does nothing
++  void drop();
+ 
+  private:
+   lv_obj_t *cont;
+diff --git a/src/k1_panel.cpp b/src/k1_panel.cpp
+index c153f9c..fcaefaa 100644
+--- a/src/k1_panel.cpp
++++ b/src/k1_panel.cpp
+@@ -126,18 +126,56 @@ std::string filament_display(const std::string &key) {
+   return n;
+ }
+ 
++// LiDAR & tools: the actions (the rows are built only while the page is shown)
++struct ActionDef {
++  const char *group, *id, *glyph, *title, *desc, *script, *confirm, *verb;
++  bool moves, capture;
++};
++const ActionDef ACTION_DEFS[] = {
++  {"Bed and nozzle", "mesh", MDI_GRID, "LiDAR bed mesh",
++   "Moves, about a minute, clear plate", "LIDAR_MESH",
++   "Homes the printer if needed, then scans the whole bed with the LiDAR (level 2, about a minute).\n\n"
++   "The plate must be clear.", "Start mesh", true, false},
++  {"Bed and nozzle", "touch", MDI_TARGET, "True Zero touch",
++   "Moves, heats the nozzle, about 4 min", "TRUE_ZERO_TOUCH",
++   "Homes if needed, cleans the nozzle and touches the bed with it (load cells). That contact becomes Z=0.\n\n"
++   "The nozzle heats up. The plate must be clear in the middle.", "Start touch", true, false},
++  {"Bed and nozzle", "clean", MDI_BROOM, "Nozzle care: deep clean",
++   "Moves, heats the nozzle to 200 \u00b0C", "NOZZLE_DEEP_CLEAN",
++   "Homes if needed, heats the nozzle to 200 \u00b0C and wipes it on the rear edge of the bed, "
++   "then parks at Z20.", "Start cleaning", true, false},
++  {"Bed and nozzle", "soak", MDI_TIMER_SAND, "Glass soak",
++   "Moves, heats the bed, 10 min or more", "ADAPTIVE_GLASS_SOAK",
++   "Homes if needed, heats the bed (its current target, else 70 \u00b0C) and waits until the glass "
++   "stops moving.", "Start soak", true, false},
++  {"Bed and nozzle", "screws", MDI_TUNE_VARIANT, "Bed screws",
++   "Moves, heats the nozzle, clear plate", "SCREWS_TILT_TOUCH",
++   "Homes if needed, cleans the nozzle and touches the bed next to the four screws, then says how far "
++   "to turn each one.\n\nThe nozzle heats up. The plate must be clear.", "Start measuring", true, false},
++  {"Calibration", "meshcal", MDI_CUBE_SCAN, "LiDAR mesh calibration",
++   "Moves, heats the nozzle, about 16 min, clear plate", "LIDAR_MESH_CALIBRATION",
++   "Calibrates the LiDAR's bed meshes against nozzle touches: the X-beam twist and the error along Y. "
++   "About 16 minutes.\n\nThe nozzle heats up. The plate must be clear.", "Start calibration", true, false},
++  {"Calibration", "pa", MDI_CHART, "Pressure advance",
++   "Prints 9 lines, 210 \u00b0C / bed 60 \u00b0C, LiDAR camera", "LIDAR_PA_CALIBRATION",
++   "", "Print test", true, false},
++  {"Status (no movement)", "lstatus", MDI_RADAR, "LiDAR status",
++   "Firmware, module temperature, timing", "LIDAR_STATUS", "", "", false, true},
++  {"Status (no movement)", "cstatus", MDI_CALENDAR_CHECK, "Calibration status",
++   "Which forced calibrations are due", "CALIBRATION_STATUS", "", "", false, true},
++  {"Status (no movement)", "fstatus", MDI_SPOOL, "Filament settings",
++   "Flow, PA and Z offset stored for the filament", "FILAMENT_STATUS", "", "", false, true},
++};
++
+ }  // namespace
+ 
+ K1Panel::K1Panel(KWebSocketClient &websocket, std::mutex &lock, lv_obj_t *parent)
+   : NotifyConsumer(lock)
+   , ws(websocket)
+   , cont(create_screen(parent))
+-  , tabview(lv_tabview_create(cont, LV_DIR_TOP, scale_r(32)))
+-  , t_overview(lv_tabview_add_tab(tabview, "Overview"))
+-  , t_switches(lv_tabview_add_tab(tabview, "Start switches"))
+-  , t_tools(lv_tabview_add_tab(tabview, "LiDAR & tools"))
+-  , t_maint(lv_tabview_add_tab(tabview, "Maintenance"))
+-  , t_notify(lv_tabview_add_tab(tabview, "Notifications"))
++  , tabview(NULL)
++  , t_overview(NULL), t_switches(NULL), t_tools(NULL), t_maint(NULL), t_notify(NULL)
++  , page_idx(0)
+   , timer(NULL)
+   , visible(false)
+   , checks(NULL)
+@@ -146,20 +184,10 @@ K1Panel::K1Panel(KWebSocketClient &websocket, std::mutex &lock, lv_obj_t *parent
+   , n_hold_until(0)
+ {
+   lv_obj_set_style_pad_all(cont, 0, 0);
+-  lv_obj_set_size(tabview, LV_PCT(100), LV_PCT(100));
+-  style_embedded_tabview(tabview);
+-  for (lv_obj_t *t : {t_overview, t_switches, t_tools, t_maint, t_notify}) {
+-    lv_obj_set_style_pad_all(t, 0, 0);
++  for (bool &b : built) b = false;  // pages are built when shown (only_page)
++  for (const ActionDef &d : ACTION_DEFS) {
++    actions.push_back({d.id, d.title, d.script, d.confirm, d.verb, d.moves, d.capture, NULL});
+   }
+-  lv_obj_t *content = lv_tabview_get_content(tabview);
+-  lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLLABLE);  // tabs change by tapping, not swiping
+-  lv_obj_add_event_cb(tabview, &K1Panel::_tab_changed, LV_EVENT_VALUE_CHANGED, this);
+-
+-  build_overview();
+-  build_switches();
+-  build_tools();
+-  build_maintenance();
+-  build_notifications();
+ 
+   ws.register_method_callback("notify_gcode_response", "K1Panel", [this](json &d) {
+     if (!d.contains("params") || !d["params"].is_array() || d["params"].empty()) return;
+@@ -182,7 +210,27 @@ K1Panel::~K1Panel() {
+ 
+ void K1Panel::consume(json &) {}
+ 
++// the sub-tab bar and its five (empty) pages, while the tab is on screen
++void K1Panel::build_tabview() {
++  tabview = lv_tabview_create(cont, LV_DIR_TOP, scale_r(32));
++  t_overview = lv_tabview_add_tab(tabview, "Overview");
++  t_switches = lv_tabview_add_tab(tabview, "Start switches");
++  t_tools = lv_tabview_add_tab(tabview, "LiDAR & tools");
++  t_maint = lv_tabview_add_tab(tabview, "Maintenance");
++  t_notify = lv_tabview_add_tab(tabview, "Notifications");
++  lv_obj_set_size(tabview, LV_PCT(100), LV_PCT(100));
++  style_embedded_tabview(tabview);
++  for (lv_obj_t *t : {t_overview, t_switches, t_tools, t_maint, t_notify}) {
++    lv_obj_set_style_pad_all(t, 0, 0);
++  }
++  lv_obj_t *content = lv_tabview_get_content(tabview);
++  lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLLABLE);  // tabs change by tapping, not swiping
++  lv_tabview_set_act(tabview, page_idx, LV_ANIM_OFF);
++  lv_obj_add_event_cb(tabview, &K1Panel::_tab_changed, LV_EVENT_VALUE_CHANGED, this);
++}
++
+ void K1Panel::foreground() {
++  if (tabview == NULL) build_tabview();
+   visible = true;
+   refresh();
+   lv_timer_resume(timer);
+@@ -191,10 +239,63 @@ void K1Panel::foreground() {
+ void K1Panel::background() {
+   visible = false;
+   lv_timer_pause(timer);
++  for (int i = 0; i < 5; i++) teardown(i);  // nothing of the tab stays in memory
++  if (tabview != NULL) {
++    page_idx = lv_tabview_get_tab_act(tabview);  // the same page next time
++    lv_obj_del(tabview);
++    tabview = t_overview = t_switches = t_tools = t_maint = t_notify = NULL;
++  }
++}
++
++lv_obj_t *K1Panel::page(int idx) {
++  lv_obj_t *pages[] = {t_overview, t_switches, t_tools, t_maint, t_notify};
++  return pages[idx];
++}
++
++void K1Panel::only_page(int idx) {
++  for (int i = 0; i < 5; i++) {
++    if (i != idx) teardown(i);
++  }
++  if (built[idx]) return;
++  switch (idx) {
++    case 0: build_overview(); break;
++    case 1: build_switches(); break;
++    case 2: build_tools(); break;
++    case 3: build_maintenance(); break;
++    case 4: build_notifications(); break;
++  }
++  built[idx] = true;
++}
++
++// Deletes a page's widgets and forgets the pointers to them. What is not a
++// widget stays: the action that is running, its captured reply, the
++// "finished" note, the notification switch's hold.
++void K1Panel::teardown(int idx) {
++  if (!built[idx] || tabview == NULL) return;
++  built[idx] = false;
++  switch (idx) {
++    case 0:
++      delete checks;  // the C++ side only; its widgets go with the page
++      checks = NULL;
++      h_lidar = h_fan = h_screws = h_maint = h_plate = h_notify = h_phase = K1W::InfoRow();
++      break;
++    case 1: switches.clear(); sw_note = NULL; break;
++    case 2:
++      for (Action &a : actions) a.btn = NULL;  // the definitions stay (Maintenance uses "screws")
++      tools_banner = tools_banner_icon = tools_banner_text = tools_spinner = NULL;
++      break;
++    case 3:
++      maint.clear(); cals.clear();
++      m_hours = m_forced_note = m_cal_label = m_screws_sub = NULL;
++      break;
++    case 4: n_tests.clear(); n_switch = n_state = NULL; break;
++  }
++  lv_obj_clean(page(idx));
+ }
+ 
+ void K1Panel::show_page(int idx) {
+-  lv_tabview_set_act(tabview, idx, LV_ANIM_OFF);
++  page_idx = idx;
++  if (tabview != NULL) lv_tabview_set_act(tabview, idx, LV_ANIM_OFF);
+   refresh();
+ }
+ 
+@@ -207,8 +308,10 @@ void K1Panel::_tab_changed(lv_event_t *e) {
+ }
+ 
+ void K1Panel::refresh() {
+-  if (!visible) return;
+-  switch (lv_tabview_get_tab_act(tabview)) {
++  if (!visible || tabview == NULL) return;
++  const int act = lv_tabview_get_tab_act(tabview);
++  only_page(act);
++  switch (act) {
+     case 0: refresh_overview(); break;
+     case 1: refresh_switches(); break;
+     case 2: refresh_tools(); break;
+@@ -449,63 +552,24 @@ void K1Panel::build_tools() {
+   lv_obj_set_style_arc_width(tools_spinner, scale_r(3), LV_PART_INDICATOR);
+   lv_obj_add_flag(tools_spinner, LV_OBJ_FLAG_HIDDEN);
+ 
+-  struct Def {
+-    const char *group, *id, *glyph, *title, *desc, *script, *confirm, *verb;
+-    bool moves, capture;
+-  };
+-  static const Def defs[] = {
+-    {"Bed and nozzle", "mesh", MDI_GRID, "LiDAR bed mesh",
+-     "Moves, about a minute, clear plate", "LIDAR_MESH",
+-     "Homes the printer if needed, then scans the whole bed with the LiDAR (level 2, about a minute).\n\n"
+-     "The plate must be clear.", "Start mesh", true, false},
+-    {"Bed and nozzle", "touch", MDI_TARGET, "True Zero touch",
+-     "Moves, heats the nozzle, about 4 min", "TRUE_ZERO_TOUCH",
+-     "Homes if needed, cleans the nozzle and touches the bed with it (load cells). That contact becomes Z=0.\n\n"
+-     "The nozzle heats up. The plate must be clear in the middle.", "Start touch", true, false},
+-    {"Bed and nozzle", "clean", MDI_BROOM, "Nozzle care: deep clean",
+-     "Moves, heats the nozzle to 200 \u00b0C", "NOZZLE_DEEP_CLEAN",
+-     "Homes if needed, heats the nozzle to 200 \u00b0C and wipes it on the rear edge of the bed, "
+-     "then parks at Z20.", "Start cleaning", true, false},
+-    {"Bed and nozzle", "soak", MDI_TIMER_SAND, "Glass soak",
+-     "Moves, heats the bed, 10 min or more", "ADAPTIVE_GLASS_SOAK",
+-     "Homes if needed, heats the bed (its current target, else 70 \u00b0C) and waits until the glass "
+-     "stops moving.", "Start soak", true, false},
+-    {"Bed and nozzle", "screws", MDI_TUNE_VARIANT, "Bed screws",
+-     "Moves, heats the nozzle, clear plate", "SCREWS_TILT_TOUCH",
+-     "Homes if needed, cleans the nozzle and touches the bed next to the four screws, then says how far "
+-     "to turn each one.\n\nThe nozzle heats up. The plate must be clear.", "Start measuring", true, false},
+-    {"Calibration", "meshcal", MDI_CUBE_SCAN, "LiDAR mesh calibration",
+-     "Moves, heats the nozzle, about 16 min, clear plate", "LIDAR_MESH_CALIBRATION",
+-     "Calibrates the LiDAR's bed meshes against nozzle touches: the X-beam twist and the error along Y. "
+-     "About 16 minutes.\n\nThe nozzle heats up. The plate must be clear.", "Start calibration", true, false},
+-    {"Calibration", "pa", MDI_CHART, "Pressure advance",
+-     "Prints 9 lines, 210 \u00b0C / bed 60 \u00b0C, LiDAR camera", "LIDAR_PA_CALIBRATION",
+-     "", "Print test", true, false},
+-    {"Status (no movement)", "lstatus", MDI_RADAR, "LiDAR status",
+-     "Firmware, module temperature, timing", "LIDAR_STATUS", "", "", false, true},
+-    {"Status (no movement)", "cstatus", MDI_CALENDAR_CHECK, "Calibration status",
+-     "Which forced calibrations are due", "CALIBRATION_STATUS", "", "", false, true},
+-    {"Status (no movement)", "fstatus", MDI_SPOOL, "Filament settings",
+-     "Flow, PA and Z offset stored for the filament", "FILAMENT_STATUS", "", "", false, true},
+-  };
++
+ 
+   std::string group;
+-  actions.reserve(sizeof(defs) / sizeof(defs[0]));
+-  for (const Def &d : defs) {
++  size_t i = 0;
++  for (const ActionDef &d : ACTION_DEFS) {
+     if (group != d.group) {
+       group = d.group;
+       lv_obj_t *l = create_section_label(col_, d.group);
+       lv_obj_set_style_pad_top(l, gap() / 2, 0);
+     }
+     K1W::ListRow r = K1W::list_row(col_, d.glyph, d.title, d.desc);
+-    lv_obj_t *btn = small_btn(r.row, d.moves ? "Start" : "Show", [](lv_event_t *e) {
++    actions[i++].btn = small_btn(r.row, d.moves ? "Start" : "Show", [](lv_event_t *e) {
+       K1Panel *self = static_cast<K1Panel *>(lv_event_get_user_data(e));
+       lv_obj_t *b = lv_event_get_current_target(e);
+       for (Action &a : self->actions) {
+         if (a.btn == b) { self->run_action(a); return; }
+       }
+     }, this);
+-    actions.push_back({d.id, d.title, d.script, d.confirm, d.verb, d.moves, d.capture, btn});
+   }
+ }
+ 
+@@ -516,7 +580,7 @@ void K1Panel::start(const std::string &title, const std::string &script, bool ca
+     capturing = true;
+     captured.clear();
+   }
+-  refresh_tools();
++  refresh();  // the page on screen: the tools banner, or the notifications page
+   K1UI::run_gcode(ws, lv_lock, script, title, [this, title, capture](bool ok, const std::string &) {
+     // runs on the UI thread with the lock held (K1UI::run_gcode)
+     running.clear();
+@@ -591,7 +655,7 @@ void K1Panel::refresh_tools() {
+     set_hidden(tools_spinner, true);
+   }
+   for (Action &a : actions) {
+-    set_enabled(a.btn, a.moves ? movable : (K1::klippy_ready() && !capturing));
++    if (a.btn) set_enabled(a.btn, a.moves ? movable : (K1::klippy_ready() && !capturing));
+   }
+ }
+ 
+diff --git a/src/k1_panel.h b/src/k1_panel.h
+index 061528d..d2541e2 100644
+--- a/src/k1_panel.h
++++ b/src/k1_panel.h
+@@ -16,7 +16,10 @@
+ // Nothing that moves or heats runs while a print is running or paused, or
+ // while another command is busy; the reason is on screen, not a silent no.
+ // Values come from State (the existing subscription) once a second, only
+-// while the tab is on screen.
++// while the tab is on screen. Only the page on screen exists: a page is built
++// when it is shown and deleted when another page or tab is, so the Printer
++// tab costs no memory while the screen shows anything else (the sub-tab bar
++// included).
+ 
+ #include "k1_widgets.h"
+ #include "notify_consumer.h"
+@@ -75,6 +78,7 @@ class K1Panel : public NotifyConsumer {
+   lv_obj_t *cont;
+   lv_obj_t *tabview;
+   lv_obj_t *t_overview, *t_switches, *t_tools, *t_maint, *t_notify;
++  int page_idx;  // the page to show when the tab opens again
+   lv_timer_t *timer;
+   bool visible;
+ 
+@@ -113,6 +117,11 @@ class K1Panel : public NotifyConsumer {
+   uint32_t n_hold_until;
+   std::vector<lv_obj_t *> n_tests;
+ 
++  bool built[5];
++  void build_tabview();
++  lv_obj_t *page(int idx);
++  void only_page(int idx);   // build idx if needed, delete the others
++  void teardown(int idx);
+   void build_overview();
+   void build_switches();
+   void build_tools();
+diff --git a/src/k1_report.cpp b/src/k1_report.cpp
+index ffbb56b..711f4eb 100644
+--- a/src/k1_report.cpp
++++ b/src/k1_report.cpp
+@@ -17,16 +17,24 @@ namespace K1 {
+ namespace {
+ 
+ const char *DEFAULT_PATH = "/usr/data/printer_data/logs/print_starts.jsonl";
+-const long TAIL_BYTES = 48 * 1024;  // ~30 starts; a start record is ~1.3 kB
++// a start record is ~1.3 kB and each print adds one start and at most one
++// first-layer record: 16 kB holds several prints
++const long TAIL_BYTES = 16 * 1024;
+ 
++// Only the newest start is kept, and only as the finished StartInfo (a
++// parsed JSON record takes ten times the memory of its text). Records are
++// appended in time order, so the newest start is the current print's (once
++// START_PRINT has written it) or the last one; an older start of the same
++// file belongs to an earlier print and is not shown.
+ struct Cache {
+   std::string path;
+   long size = -1;
+   long mtime = -1;
+-  std::vector<json> starts;       // oldest first
+-  std::vector<json> first_layer;  // oldest first
++  StartInfo info;  // found = false when there is none
+ };
+ 
++StartInfo compute(const json &start, const json &first_layer);
++
+ Cache &cache() {
+   static Cache c;
+   return c;
+@@ -38,8 +46,8 @@ std::string base(const std::string &p) {
+ }
+ 
+ void reload(Cache &c) {
+-  c.starts.clear();
+-  c.first_layer.clear();
++  c.info = StartInfo();
++  json start, first_layer;  // the newest of each kind
+   std::ifstream f(c.path, std::ios::binary);
+   if (!f) return;
+   const long from = std::max(0L, c.size - TAIL_BYTES);
+@@ -52,9 +60,10 @@ void reload(Cache &c) {
+     json j = json::parse(line, nullptr, false);
+     if (j.is_discarded() || !j.is_object()) continue;
+     const std::string kind = j.value("kind", "");
+-    if (kind == "start") c.starts.push_back(std::move(j));
+-    else if (kind == "first_layer") c.first_layer.push_back(std::move(j));
++    if (kind == "start") start = std::move(j);
++    else if (kind == "first_layer") first_layer = std::move(j);
+   }
++  c.info = compute(start, first_layer);
+ }
+ 
+ const Cache &load() {
+@@ -66,8 +75,7 @@ const Cache &load() {
+   struct stat st;
+   if (stat(c.path.c_str(), &st) != 0) {
+     c.size = -1;
+-    c.starts.clear();
+-    c.first_layer.clear();
++    c.info = StartInfo();
+     return c;
+   }
+   if (st.st_size != c.size || st.st_mtime != c.mtime) {
+@@ -126,13 +134,17 @@ std::string pretty_file(const std::string &path) {
+ 
+ StartInfo start_info(const std::string &for_file) {
+   const Cache &c = load();
+-  StartInfo info;
+-  const json *rec = NULL;
+   const std::string want = base(for_file);
+-  for (auto it = c.starts.rbegin(); it != c.starts.rend(); ++it) {
+-    if (want.empty() || base(it->value("file", "")) == want) { rec = &*it; break; }
+-  }
+-  if (rec == NULL) return info;
++  if (!c.info.found || (!want.empty() && base(c.info.file) != want)) return StartInfo();
++  return c.info;
++}
++
++namespace {
++
++StartInfo compute(const json &start, const json &first_layer) {
++  StartInfo info;
++  if (!start.is_object()) return info;
++  const json *rec = &start;
+ 
+   info.found = true;
+   info.file = rec->value("file", "");
+@@ -195,11 +207,9 @@ StartInfo start_info(const std::string &for_file) {
+   {
+     Check k{"fl", "First-layer check", "Not in this start", L_OFF};
+     const json *fl = NULL;
+-    for (auto it = c.first_layer.rbegin(); it != c.first_layer.rend(); ++it) {
+-      if (base(it->value("file", "")) == base(info.file) && it->value("time", "") >= info.time) {
+-        fl = &*it;
+-        break;
+-      }
++    if (first_layer.is_object() && base(first_layer.value("file", "")) == base(info.file) &&
++        first_layer.value("time", "") >= info.time) {
++      fl = &first_layer;
+     }
+     if (fl != NULL) {
+       int ok = 0, border = 0, failed = 0;
+@@ -278,4 +288,6 @@ StartInfo start_info(const std::string &for_file) {
+   return info;
+ }
+ 
++}  // namespace
++
+ }  // namespace K1
+diff --git a/src/k1_report.h b/src/k1_report.h
+index 2b31d18..ab2f0c0 100644
+--- a/src/k1_report.h
++++ b/src/k1_report.h
+@@ -35,8 +35,9 @@ struct StartInfo {
+   std::vector<Check> checks;
+ };
+ 
+-// The latest start record, or the latest one for this file (any directory
+-// part is ignored); empty for_file = the latest of all.
++// The newest start record (print_starts.jsonl), if it is for_file's (any
++// directory part is ignored; empty for_file = whichever file it is). An older
++// start of the same file was an earlier print and is not returned.
+ StartInfo start_info(const std::string &for_file);
+ 
+ // "Strata 0.4n 0.12mm PLA 5h26m" from "dir/strata_0.4n_0.12mm_PLA_5h26m.gcode"
+diff --git a/src/k1_widgets.cpp b/src/k1_widgets.cpp
+index 0c7d826..0204a3d 100644
+--- a/src/k1_widgets.cpp
++++ b/src/k1_widgets.cpp
+@@ -4,16 +4,62 @@
+ 
+ #include <cctype>
+ #include <cstring>
++#include <unordered_map>
+ 
+ using namespace Theme;
+ 
+ namespace K1W {
+ 
++namespace {
++// what was last set on each LONG_DOT label (until the label is deleted)
++std::unordered_map<lv_obj_t *, std::string> &dot_texts() {
++  static std::unordered_map<lv_obj_t *, std::string> m;
++  return m;
++}
++}  // namespace
++
+ void set_text(lv_obj_t *label, const std::string &text) {
++  if (lv_label_get_long_mode(label) == LV_LABEL_LONG_DOT) {
++    auto &m = dot_texts();
++    auto it = m.find(label);
++    if (it == m.end()) {
++      lv_obj_add_event_cb(label, [](lv_event_t *e) { dot_texts().erase(lv_event_get_target(e)); },
++                          LV_EVENT_DELETE, NULL);
++      it = m.emplace(label, std::string("\x01")).first;  // never equal to a real text
++    }
++    if (it->second == text) return;
++    it->second = text;
++    lv_label_set_text(label, text.c_str());
++    return;
++  }
+   const char *cur = lv_label_get_text(label);
+   if (cur == NULL || std::strcmp(cur, text.c_str()) != 0) lv_label_set_text(label, text.c_str());
+ }
+ 
++lv_coord_t lines_height(lv_obj_t *label, int n) {
++  const lv_font_t *f = lv_obj_get_style_text_font(label, LV_PART_MAIN);
++  const lv_coord_t lsp = lv_obj_get_style_text_line_space(label, LV_PART_MAIN);
++  return n * lv_font_get_line_height(f) + (n - 1) * lsp +
++         lv_obj_get_style_pad_top(label, LV_PART_MAIN) + lv_obj_get_style_pad_bottom(label, LV_PART_MAIN);
++}
++
++void set_text_lines(lv_obj_t *label, const std::string &text, int max_lines) {
++  lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
++  auto &m = dot_texts();
++  auto it = m.find(label);
++  if (it != m.end() && it->second == text) return;
++  lv_obj_update_layout(lv_obj_get_screen(label));  // its width (often a percentage)
++  const lv_font_t *f = lv_obj_get_style_text_font(label, LV_PART_MAIN);
++  lv_point_t sz;
++  lv_txt_get_size(&sz, text.c_str(), f, lv_obj_get_style_text_letter_space(label, LV_PART_MAIN),
++                  lv_obj_get_style_text_line_space(label, LV_PART_MAIN), lv_obj_get_content_width(label),
++                  LV_TEXT_FLAG_NONE);
++  const lv_coord_t pads = lv_obj_get_style_pad_top(label, LV_PART_MAIN) +
++                          lv_obj_get_style_pad_bottom(label, LV_PART_MAIN);
++  lv_obj_set_height(label, LV_MIN(sz.y + pads, lines_height(label, max_lines)));
++  set_text(label, text);
++}
++
+ void set_colour(lv_obj_t *obj, lv_color_t c) {
+   if (!Theme::col_eq(lv_obj_get_style_text_color(obj, 0), c)) lv_obj_set_style_text_color(obj, c, 0);
+ }
+@@ -167,7 +213,7 @@ void ChecksCard::update(const K1::StartInfo &info, const std::string &t, const s
+   std::string up(t);
+   for (char &ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+   set_text(title, up);
+-  set_text(header, h);
++  if (!h.empty()) set_text_lines(header, h, 2);  // a printer message: up to two lines
+   if (h.empty() != lv_obj_has_flag(header, LV_OBJ_FLAG_HIDDEN)) {
+     if (h.empty()) lv_obj_add_flag(header, LV_OBJ_FLAG_HIDDEN);
+     else lv_obj_clear_flag(header, LV_OBJ_FLAG_HIDDEN);
+diff --git a/src/k1_widgets.h b/src/k1_widgets.h
+index 65531e0..c6e8c3c 100644
+--- a/src/k1_widgets.h
++++ b/src/k1_widgets.h
+@@ -15,8 +15,15 @@
+ 
+ namespace K1W {
+ 
+-// a label that only redraws on change
++// a label that only redraws on change (also a LONG_DOT label that is cut
++// short: LVGL keeps the "..." in its own copy, so that copy is not compared)
+ void set_text(lv_obj_t *label, const std::string &text);
++// a LONG_DOT label on up to max_lines lines: LVGL's wrap and font metrics
++// decide; the label's height is set to what the text takes (at most
++// max_lines, "..." at the end of the last one). Needs the label's width set.
++void set_text_lines(lv_obj_t *label, const std::string &text, int max_lines);
++// the height of n lines of the label's font, padding included
++lv_coord_t lines_height(lv_obj_t *label, int n);
+ void set_colour(lv_obj_t *obj, lv_color_t c);
+ 
+ // icon | label ........ value   (one line; the value wraps if it must)
+diff --git a/src/led_panel.cpp b/src/led_panel.cpp
+index ae6f1ae..bc32c60 100644
+--- a/src/led_panel.cpp
++++ b/src/led_panel.cpp
+@@ -155,7 +155,7 @@ void LedPanel::init(json &l) {
+ 
+   // Any number of rows, any screen size: build them, then let the scroller
+   // measure whether they overflow; no row height or count is guessed anywhere
+-  const lv_coord_t row_h = SliderContainer::row_height(leds.size());
++  const lv_coord_t row_h = SliderContainer::row_height(leds_cont, leds.size());
+   for (auto &r : leds) r.second->set_height(row_h);
+   refresh_scroll(leds_cont);
+ }
+diff --git a/src/print_panel.cpp b/src/print_panel.cpp
+index 6834812..f07436b 100644
+--- a/src/print_panel.cpp
++++ b/src/print_panel.cpp
+@@ -54,12 +54,21 @@ PrintPanel::PrintPanel(KWebSocketClient &websocket, std::mutex &lock, PrintStatu
+ 
+   lv_obj_set_size(file_table, 0, LV_PCT(100));
+   lv_obj_set_flex_grow(file_table, 1);
+-  lv_table_set_col_width(file_table, 0, LV_PCT(100));
+   lv_table_set_col_cnt(file_table, 1);
++  // K1 Max redesign: the one column is as wide as the table. lv_table takes
++  // no percentages: LV_PCT(100) was read as an 8292 px column, so long names
++  // ran off the edge uncut ("strata_0.4n_0.12mm_PLA_5h") and the list slid
++  // sideways. Now a long name wraps and the end that tells files apart shows.
++  lv_obj_set_scroll_dir(file_table, LV_DIR_VER);
++  lv_obj_add_event_cb(file_table, [](lv_event_t *e) {
++    lv_obj_t *t = lv_event_get_target(e);
++    const lv_coord_t w = lv_obj_get_content_width(t);
++    if (w > 0 && lv_table_get_col_width(t, 0) != w) lv_table_set_col_width(t, 0, w);
++  }, LV_EVENT_SIZE_CHANGED, NULL);
+   lv_obj_add_event_cb(file_table, &PrintPanel::_handle_callback, LV_EVENT_ALL, this);
+   manage_scroll(file_table);
+   // each row is a touch target: pad the cells so one is at least touch_h() tall
+-  const lv_font_t *row_font = scale_font(14);
++  const lv_font_t *row_font = font(F_BODY);  // the list text size of every other list
+   lv_obj_set_style_text_font(file_table, row_font, LV_PART_ITEMS);
+   lv_obj_set_style_pad_ver(file_table, std::max(gap(), (touch_h() - lv_font_get_line_height(row_font)) / 2), LV_PART_ITEMS);
+ 
+diff --git a/src/print_status_panel.cpp b/src/print_status_panel.cpp
+index 4ff1531..0404c2f 100644
+--- a/src/print_status_panel.cpp
++++ b/src/print_status_panel.cpp
+@@ -80,7 +80,7 @@ PrintStatusPanel::PrintStatusPanel(KWebSocketClient &websocket_client,
+   std::vector<ImageLabel *> chips = {&layers, &time_left, &elapsed, &print_speed,
+                                      &flow_rate, &z_offset, &fans};
+   for (ImageLabel *t : {&extruder_temp, &bed_temp, &chamber_temp}) {
+-    lv_obj_add_flag(t->get_container(), LV_OBJ_FLAG_HIDDEN);
++    t->drop();  // no hidden widgets kept around: memory
+   }
+   static lv_coord_t grid_main_col_dsc_detail[] = {LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST};
+   // five rows at most; the terminator moves up when the chamber chip is absent
+@@ -168,8 +168,7 @@ PrintStatusPanel::PrintStatusPanel(KWebSocketClient &websocket_client,
+   lv_obj_set_parent(detail_cont, right_col);
+   lv_obj_set_width(detail_cont, LV_PCT(100));
+   lv_obj_set_flex_grow(detail_cont, 1);
+-  checks = new K1W::ChecksCard(right_col, true);
+-  lv_obj_set_width(checks->get(), LV_PCT(100));
++  // the print checks card exists only while this page is shown (foreground)
+   checks_timer = lv_timer_create([](lv_timer_t *t) {
+     static_cast<PrintStatusPanel *>(t->user_data)->refresh_checks();
+   }, 2000, this);
+@@ -191,16 +190,18 @@ void PrintStatusPanel::refresh_checks() {
+   const json open = K1::st("/start_report/open");
+   const bool pending = open.is_boolean() && open.get<bool>();
+   K1::StartInfo info = K1::start_info(fname);
+-  std::string header;
++  // the printer's message (M117) in full here: the status bar has room for
++  // the start of it only, and tapping it during a print opens this page
++  const std::string m = K1::ststr("/display_status/message");
++  std::string header = m;
+   if (pending) {
+-    const std::string m = K1::ststr("/display_status/message");
+-    header = m.empty() ? "Print start running" : m;
++    if (header.empty()) header = "Print start running";
+     if (!info.found) info = K1::start_info("");
+-  } else if (!info.found) {
++  } else if (!info.found && header.empty()) {
+     header = "Not recorded for this file";
+   }
+   checks->update(info, "Print checks", header, pending);
+-  K1W::set_text(file_label, K1::pretty_file(fname));
++  K1W::set_text_lines(file_label, K1::pretty_file(fname), 2);  // a long name on two lines
+ }
+ 
+ PrintStatusPanel::~PrintStatusPanel() {
+@@ -225,6 +226,10 @@ void PrintStatusPanel::foreground() {
+   }
+   is_foreground_ = true;
+   lv_obj_move_foreground(status_cont);
++  if (checks == NULL) {
++    checks = new K1W::ChecksCard(right_col, true);
++    lv_obj_set_width(checks->get(), LV_PCT(100));
++  }
+   refresh_checks();
+   lv_timer_resume(checks_timer);
+ }
+@@ -232,6 +237,11 @@ void PrintStatusPanel::foreground() {
+ void PrintStatusPanel::background() {
+   is_foreground_ = false;
+   if (checks_timer != NULL) lv_timer_pause(checks_timer);
++  if (checks != NULL) {
++    lv_obj_del(checks->get());
++    delete checks;
++    checks = NULL;
++  }
+   lv_obj_move_background(status_cont);
+ }
+ 
+@@ -380,7 +390,11 @@ void PrintStatusPanel::handle_metadata(const std::string &gcode_file, json &j) {
+     // everything else in the column keeps its height
+     int others = 0;
+     for (lv_obj_t *o : {file_label, big_progress, pbar_cont}) {
+-      others += lv_obj_get_height(o) + lv_obj_get_style_pad_row(thumbnail_cont, 0);
++      // the file name may take a second line after this (refresh_checks):
++      // its room is kept free
++      const lv_coord_t h = o == file_label ? LV_MAX(lv_obj_get_height(o), K1W::lines_height(o, 2))
++                                           : lv_obj_get_height(o);
++      others += h + lv_obj_get_style_pad_row(thumbnail_cont, 0);
+     }
+     const int avail_h = lv_obj_get_content_height(thumbnail_cont) - others;
+     fit_img(thumbnail, avail_w, avail_h, 2 * LV_IMG_ZOOM_NONE);
+diff --git a/src/slider_container.cpp b/src/slider_container.cpp
+index b0bca31..2e805af 100644
+--- a/src/slider_container.cpp
++++ b/src/slider_container.cpp
+@@ -108,9 +108,13 @@ lv_obj_t *SliderContainer::get_container() {
+   return cont;
+ }
+ 
+-lv_coord_t SliderContainer::row_height(int n) {
+-  const int col_h = lv_disp_get_physical_ver_res(NULL) - 2 * gap();  // a screen root's content height
+-  return (n == 2 || n == 3) ? (col_h - (n - 1) * gap()) / n : (col_h - 2 * gap()) / 3;
++lv_coord_t SliderContainer::row_height(lv_obj_t *list, int n) {
++  // measured, not derived from the display: the column sits under the status
++  // bar (an earlier guess from the screen height cut the third row off)
++  lv_obj_update_layout(lv_obj_get_screen(list));
++  const lv_coord_t col_h = lv_obj_get_content_height(list);
++  const lv_coord_t row_gap = lv_obj_get_style_pad_row(list, LV_PART_MAIN);
++  return (n == 2 || n == 3) ? (col_h - (n - 1) * row_gap) / n : (col_h - 2 * row_gap) / 3;
+ }
+ 
+ void SliderContainer::set_height(lv_coord_t h) {
+diff --git a/src/slider_container.h b/src/slider_container.h
+index 8a56314..ac51535 100644
+--- a/src/slider_container.h
++++ b/src/slider_container.h
+@@ -39,7 +39,9 @@ class SliderContainer {
+   void set_height(lv_coord_t h);
+   // how tall a row should be in a column of n rows beside three side tiles: one
+   // row is a tile tall, two or three share the column, more scroll at tile height
+-  static lv_coord_t row_height(int n);
++  // the height of each of n rows in the column `list`, measured from the
++  // column itself (2 or 3 rows share it exactly; more rows scroll, 3 in view)
++  static lv_coord_t row_height(lv_obj_t *list, int n);
+   lv_obj_t *get_slider();
+   lv_obj_t *get_off();
+   lv_obj_t *get_max();
+diff --git a/src/status_bar.cpp b/src/status_bar.cpp
+index 81aa3fa..44daf55 100644
+--- a/src/status_bar.cpp
++++ b/src/status_bar.cpp
+@@ -2,6 +2,7 @@
+ #include "config.h"
+ #include "k1_report.h"
+ #include "k1_state.h"
++#include "k1_ui.h"
+ #include "mdi.h"
+ #include "theme.h"
+ 
+@@ -56,6 +57,12 @@ StatusBar::StatusBar()
+   lv_obj_set_style_text_font(msg, font(F_CAPTION), 0);
+   lv_obj_set_style_text_color(msg, col(TEXT_DIM), 0);
+   lv_label_set_text(msg, "");
++  // during a print a tap anywhere opens the print status (which shows the
++  // printer's message in full); otherwise a message cut short ("...") opens
++  // in full when tapped. The tap area is the bar's height.
++  lv_obj_add_flag(msg, LV_OBJ_FLAG_CLICKABLE);
++  lv_obj_set_ext_click_area(msg, scale_r(12));
++  lv_obj_add_event_cb(msg, &StatusBar::_msg_clicked, LV_EVENT_CLICKED, this);
+ 
+   nozzle = make_temp(MDI_NOZZLE);
+   bed = make_temp(MDI_RADIATOR);
+@@ -112,7 +119,7 @@ void StatusBar::refresh() {
+     p = "Klipper " + K1::ststr("/webhooks/state", "error");
+     c = col(DANGER);
+   } else if (ps == "printing") {
+-    p = fmt::format("Printing {:.0f}%", progress * 100);
++    p = fmt::format("Printing {}%", static_cast<int>(progress * 100));  // as the print status: 99% until done
+     c = col(INFO);
+     if (m.empty()) {
+       const std::string f = K1::pretty_file(K1::ststr("/print_stats/filename"));
+@@ -122,7 +129,7 @@ void StatusBar::refresh() {
+       }
+     }
+   } else if (ps == "paused") {
+-    p = fmt::format("Paused {:.0f}%", progress * 100);
++    p = fmt::format("Paused {}%", static_cast<int>(progress * 100));
+     c = col(WARNING);
+   } else if (ps == "error") {
+     p = "Print error";
+@@ -170,6 +177,7 @@ void StatusBar::refresh() {
+     lv_label_set_text(msg, m.c_str());
+     last_msg = m;
+   }
++  msg_own = !m.empty() && (m == m117 || warn);  // a message of its own, not time and file
+   if (warn != last_msg_warn) {
+     lv_obj_set_style_text_color(msg, warn ? col(WARNING) : col(TEXT_DIM), 0);
+     last_msg_warn = warn;
+@@ -184,3 +192,14 @@ void StatusBar::_clicked(lv_event_t *e) {
+   StatusBar *self = static_cast<StatusBar *>(lv_event_get_user_data(e));
+   if (self->on_tap && K1::printing()) self->on_tap();
+ }
++
++void StatusBar::_msg_clicked(lv_event_t *e) {
++  StatusBar *self = static_cast<StatusBar *>(lv_event_get_user_data(e));
++  // LVGL writes the "..." into its copy of the text: different = cut short
++  const bool cut = self->last_msg != lv_label_get_text(self->msg);
++  if (self->on_tap && K1::printing()) {
++    self->on_tap();  // the print status shows the message in full
++  } else if (cut && self->msg_own) {
++    K1UI::notice(self->last_msg_warn ? "Maintenance" : "Printer message", self->last_msg);
++  }
++}
+diff --git a/src/status_bar.h b/src/status_bar.h
+index 8f89c18..aa46bd8 100644
+--- a/src/status_bar.h
++++ b/src/status_bar.h
+@@ -34,6 +34,7 @@ class StatusBar {
+   std::string chamber_key;
+   std::string last_pill, last_msg;
+   bool last_msg_warn = false;
++  bool msg_own = false;  // the message is an M117 / maintenance text (tap shows it whole)
+   // the due maintenance, worked out every 10 s (not every tick)
+   std::string maint_msg;
+   uint32_t maint_at = 0;
+@@ -43,6 +44,7 @@ class StatusBar {
+   void set_temp(Temp &t, double temp, double target, bool show_target);
+   static void _tick(lv_timer_t *t);
+   static void _clicked(lv_event_t *e);
++  static void _msg_clicked(lv_event_t *e);
+ };
+ 
+ #endif  // __STATUS_BAR_H__
+-- 
+2.56.1
+

@@ -17,6 +17,7 @@
 !/tests/
 !/ci/
 !/pi/
+!/screen/
 !/docs/
 !/.github/
 
@@ -41,3 +42,12 @@ wpa_supplicant*
 *.pyc
 __pycache__/
 moonraker.secrets
+
+# screen/: what is built or captured there stays local (the snapshot holds the
+# printer's network data, file names and a camera picture)
+/screen/src/
+/screen/orig/
+/screen/boot/
+/screen/printer-ro/
+/screen/fake-moonraker/snapshot/
+node_modules/

@@ -1,0 +1,30 @@
+From 26761f1a3b8349304a32fc4a5283a471e58015ab Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:45:47 +0100
+Subject: [PATCH 7/7] Print-done photo: the design size when there is no layout
+ to go by
+
+Without a display (qemu smoke, no framebuffer) the layout is 0x0 and the
+picture came out 1x1; it now falls back to 512x288.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SKLtky33rX2247NQz6K1W3
+---
+ src/k1_done.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/k1_done.cpp b/src/k1_done.cpp
+index 68bfc55..b22be52 100644
+--- a/src/k1_done.cpp
++++ b/src/k1_done.cpp
+@@ -144,6 +144,7 @@ void PrintDone::show() {
+                             lv_obj_get_style_pad_left(v.photo_card, 0) -
+                             lv_obj_get_style_pad_right(v.photo_card, 0);
+   v.photo_w = std::min<lv_coord_t>(512, std::min<lv_coord_t>(room_w, room_h * 16 / 9));
++  if (v.photo_w < 160) v.photo_w = 512;  // no layout to go by (no display): the design size
+   v.photo_h = v.photo_w * 9 / 16;
+   lv_obj_set_size(v.photo_wait, v.photo_w, v.photo_h);
+   v.name = K1::pretty_file(fname);
+-- 
+2.56.1
+

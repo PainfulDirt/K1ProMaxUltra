@@ -1,0 +1,5 @@
+K1 Max screen redesign, branch k1max-redesign, commit 26761f1
+BUILT=2026-12-23T00:46:17Z
+BASE=pellcorp/grumpyscreen 12bbc11 (the printer's stock build, md5 51f17d73f10107916a94162188b50ab6)
+BINARY_MD5=4c4cfc806edd86b449e7aaed3579acf4
+BINARY_SIZE=5527268

@@ -1,0 +1,301 @@
+From ae28d9e747b2d696681e252b65ab018989fdd278 Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:36:20 +0100
+Subject: [PATCH 5/7] Light panel built on opening, like Fans and Fine tune
+
+The LED list and the single-LED state (the Light tile's icon and toggle)
+are kept without the widgets; single-LED mode is decided from the list
+(one LED, a switch), as before from the rows. Notifications for the single
+LED are read with contains() (a const json's operator[] throws on a miss).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SKLtky33rX2247NQz6K1W3
+---
+ src/led_panel.cpp | 131 ++++++++++++++++++++++++++++++----------------
+ src/led_panel.h   |  33 +++++++++---
+ 2 files changed, 113 insertions(+), 51 deletions(-)
+
+diff --git a/src/led_panel.cpp b/src/led_panel.cpp
+index bc32c60..ad220bd 100644
+--- a/src/led_panel.cpp
++++ b/src/led_panel.cpp
+@@ -28,15 +28,20 @@ std::string get_led_display_name(const json &led, const std::string &fallback) {
+ LedPanel::LedPanel(KWebSocketClient &websocket_client, std::mutex &lock)
+   : NotifyConsumer(lock)
+   , ws(websocket_client)
+-  , ledpanel_cont(create_screen(NULL))
+-  , leds_cont(create_row(ledpanel_cont))
+-  , side_cont(create_row(ledpanel_cont))
+-  , all_on_btn(side_cont, Icons::LIGHT_IMG, "All On", &LedPanel::_handle_callback, this)
+-  , all_off_btn(side_cont, Icons::LIGHT_OFF, "All Off", &LedPanel::_handle_callback, this)
+-  , back_btn(side_cont, Icons::BACK, "Back", &LedPanel::_handle_callback, this)
++{
++  ws.register_notify_update(this);
++}
++
++LedPanel::View::View(LedPanel *p)
++  : root{create_screen(NULL)}
++  , leds_cont(create_row(root.obj))
++  , side_cont(create_row(root.obj))
++  , all_on_btn(side_cont, Icons::LIGHT_IMG, "All On", &LedPanel::_handle_callback, p)
++  , all_off_btn(side_cont, Icons::LIGHT_OFF, "All Off", &LedPanel::_handle_callback, p)
++  , back_btn(side_cont, Icons::BACK, "Back", &LedPanel::_handle_callback, p)
+ {
+   // the list takes the width, the action tiles their own column
+-  lv_obj_set_flex_flow(ledpanel_cont, LV_FLEX_FLOW_ROW);
++  lv_obj_set_flex_flow(root.obj, LV_FLEX_FLOW_ROW);
+   lv_obj_set_size(leds_cont, 0, lv_pct(100));
+   lv_obj_set_flex_grow(leds_cont, 1);
+   lv_obj_set_flex_flow(leds_cont, LV_FLEX_FLOW_COLUMN);
+@@ -48,22 +53,54 @@ LedPanel::LedPanel(KWebSocketClient &websocket_client, std::mutex &lock)
+     lv_obj_set_width(b->get_container(), lv_pct(100));
+     lv_obj_set_flex_grow(b->get_container(), 1);  // the three share the column
+   }
+-  ws.register_notify_update(this);
+ }
+ 
+ LedPanel::~LedPanel() {
+-  if (ledpanel_cont != NULL) {
+-    lv_obj_del(ledpanel_cont);
+-    ledpanel_cont = NULL;
+-  }
+-
+   leds.clear();
+-
++  view.reset();
+   ws.unregister_notify_update(this);
+ }
+ 
++// Back: off the screen now, the widgets go once this click's handling is over
++// (Back is one of them)
++void LedPanel::close() {
++  if (!view) return;
++  lv_obj_move_background(view->root.obj);
++  lv_async_call([](void *p) {
++    LedPanel *self = static_cast<LedPanel *>(p);
++    self->leds.clear();  // the rows first: they delete their own widgets
++    self->view.reset();
++  }, this);
++}
++
++// the single LED's value, kept for the Light tile's icon with or without the
++// panel's widgets
++void LedPanel::note_single_value(const json &j) {
++  if (single_led_id.empty()) return;
++  // a const json: look before reading (operator[] would throw on a miss)
++  auto get = [&j](const std::string &ptr) {
++    const json::json_pointer p(ptr);
++    return j.contains(p) ? j.at(p) : json();
++  };
++  json value = get(fmt::format("/params/0/{}/value", single_led_id));
++  if (!value.is_null() && value.is_number()) {
++    single_led_last_value = value.template get<double>();
++    single_led_last_value_valid = true;
++  }
++  value = get(fmt::format("/params/0/{}/color_data", single_led_id));
++  if (!value.is_null() && value.is_array() && value.size() > 0) {
++    value = value.at(0);
++    if (value.is_array() && value.size() == 4 && value.at(3).is_number()) {
++      single_led_last_value = value.at(3).template get<double>();
++      single_led_last_value_valid = true;
++    }
++  }
++}
++
+ void LedPanel::consume(json &j) {
+   std::lock_guard<std::mutex> lock(lv_lock);
++  note_single_value(j);
++  if (!view) return;  // nothing on screen to update
+   for (auto &l : leds) {
+     // hack for output_pin leds
+     auto value = j[json::json_pointer(fmt::format("/params/0/{}/value", l.first))];
+@@ -96,17 +133,32 @@ void LedPanel::consume(json &j) {
+ 
+ void LedPanel::init(json &l) {
+   leds.clear();
++  led_defs = l;
+   single_led_id.clear();
+   single_led_is_output_pin = false;
+   single_led_last_value = 0.0;
+   single_led_last_value_valid = false;
+ 
+-  size_t created_led_count = 0;
+-  std::string created_led_id;
+-  bool created_led_is_output_pin = false;
+-  bool created_led_pwm = true;
+-
++  // single-LED mode from the list itself (the rows may not exist): exactly
++  // one LED, and it is a switch (no PWM)
++  std::map<std::string, json> unique;
+   for (auto &led : l) {
++    auto id_it = led.find("id");
++    if (id_it == led.end() || !id_it->is_string()) continue;
++    unique.insert({id_it->template get<std::string>(), led});
++  }
++  if (unique.size() == 1 && !get_led_pwm(unique.begin()->second)) {
++    single_led_id = unique.begin()->first;
++    single_led_is_output_pin = single_led_id.rfind("output_pin ", 0) == 0;
++    LOG_DEBUG("single LED mode enabled for {} (pwm=false)", single_led_id);
++  }
++
++  if (view) build_rows();
++}
++
++void LedPanel::build_rows() {
++  leds.clear();
++  for (auto &led : led_defs) {
+     auto id_it = led.find("id");
+     if (id_it == led.end() || !id_it->is_string()) {
+       if (get_log_level() <= LogLevel::DEBUG) {
+@@ -116,8 +168,9 @@ void LedPanel::init(json &l) {
+     }
+ 
+     std::string key = id_it->template get<std::string>();
++    if (leds.count(key) > 0) continue;  // the first entry of an id wins, as before
+     if (get_log_level() <= LogLevel::DEBUG) {
+-      LOG_DEBUG("create led {}, {}", l.dump(), led.dump());
++      LOG_DEBUG("create led {}", led.dump());
+     }
+     std::string display_name = get_led_display_name(led, KUtils::get_obj_name(key));
+     bool pwm = get_led_pwm(led);
+@@ -131,33 +184,18 @@ void LedPanel::init(json &l) {
+     }
+ 
+     // a non-PWM LED is a switch: On rather than Max, and no slider
+-    auto lptr = std::make_shared<SliderContainer>(leds_cont, display_name.c_str(),
++    auto lptr = std::make_shared<SliderContainer>(view->leds_cont, display_name.c_str(),
+               Icons::CANCEL, "Off", led_cb, this,
+               Icons::LIGHT_IMG, pwm ? "Max" : "On", led_cb, this,
+               pwm ? led_cb : null_cb, this, "%");
+-    if (leds.insert({key, lptr}).second) {
+-      ++created_led_count;
+-      created_led_id = key;
+-      created_led_is_output_pin = is_output_pin;
+-      created_led_pwm = pwm;
+-    }
+-  }
+-
+-  if (created_led_count == 1) {
+-    if (!created_led_pwm) {
+-      single_led_id = created_led_id;
+-      single_led_is_output_pin = created_led_is_output_pin;
+-      LOG_DEBUG("single LED mode enabled for {} (pwm={})",
+-                single_led_id,
+-                created_led_pwm);
+-    }
++    leds.insert({key, lptr});
+   }
+ 
+   // Any number of rows, any screen size: build them, then let the scroller
+   // measure whether they overflow; no row height or count is guessed anywhere
+-  const lv_coord_t row_h = SliderContainer::row_height(leds_cont, leds.size());
++  const lv_coord_t row_h = SliderContainer::row_height(view->leds_cont, leds.size());
+   for (auto &r : leds) r.second->set_height(row_h);
+-  refresh_scroll(leds_cont);
++  refresh_scroll(view->leds_cont);
+ }
+ 
+ void LedPanel::activate() {
+@@ -169,6 +207,10 @@ void LedPanel::activate() {
+ }
+ 
+ void LedPanel::foreground() {
++  if (!view) {
++    view.reset(new View(this));
++    build_rows();
++  }
+   for (auto &l : leds) {
+     // hack for output_pin leds
+     auto led_value = State::get_instance()->get_data(json::json_pointer(fmt::format("/printer_state/{}/value", l.first)));
+@@ -198,7 +240,7 @@ void LedPanel::foreground() {
+     }
+   }
+ 
+-  lv_obj_move_foreground(ledpanel_cont);
++  lv_obj_move_foreground(view->root.obj);
+ }
+ 
+ const void *LedPanel::get_main_button_image() {
+@@ -248,10 +290,11 @@ void LedPanel::toggle_single_led() {
+ 
+ void LedPanel::handle_callback(lv_event_t *event) {
+   lv_obj_t *btn = lv_event_get_current_target(event);
+-  if (btn == back_btn.get_container()) {
+-    lv_obj_move_background(ledpanel_cont);
+-  } else if (btn == all_off_btn.get_container() || btn == all_on_btn.get_container()) {
+-    const bool on = btn == all_on_btn.get_container();
++  if (!view) return;
++  if (btn == view->back_btn.get_container()) {
++    close();
++  } else if (btn == view->all_off_btn.get_container() || btn == view->all_on_btn.get_container()) {
++    const bool on = btn == view->all_on_btn.get_container();
+     for (auto &l : leds) {
+       ws.gcode_script(led_gcode(l.first, on ? 1.0 : 0.0));
+       l.second->update_value(on ? 100 : 0);
+diff --git a/src/led_panel.h b/src/led_panel.h
+index d076b66..88a4224 100644
+--- a/src/led_panel.h
++++ b/src/led_panel.h
+@@ -7,10 +7,14 @@
+ #include "slider_container.h"
+ #include "button_container.h"
+ 
++#include <memory>
+ #include <mutex>
+ #include <map>
+ #include <string>
+ 
++// K1 Max redesign: the widgets exist only while the panel is shown (built
++// by foreground(), deleted after Back); the LED list and the single-LED
++// state are kept without them. Stock kept ~24 LVGL objects for the run.
+ class LedPanel : public NotifyConsumer {
+  public:
+   LedPanel(KWebSocketClient &, std::mutex &);
+@@ -18,7 +22,6 @@ class LedPanel : public NotifyConsumer {
+ 
+   void consume(json &j);
+ 
+-  lv_obj_t *get_container();
+   void init(json&);
+   void activate();
+   const void *get_main_button_image();
+@@ -48,14 +51,30 @@ class LedPanel : public NotifyConsumer {
+  private:
+   void toggle_single_led();
+   double get_led_value(const std::string &led_id);
++  void build_rows();
++  void close();
++  void note_single_value(const json &params);
++
++  // everything on screen; members go in reverse order, so the root (and
++  // with it every child left) is deleted last
++  struct View {
++    struct Root {
++      lv_obj_t *obj;
++      ~Root() { if (obj != NULL) lv_obj_del(obj); }
++    } root;
++    lv_obj_t *leds_cont;
++    lv_obj_t *side_cont;
++    ButtonContainer all_on_btn;
++    ButtonContainer all_off_btn;
++    ButtonContainer back_btn;
++    View(LedPanel *p);
++  };
++
+   KWebSocketClient &ws;
+-  lv_obj_t *ledpanel_cont;
+-  lv_obj_t *leds_cont;
+-  lv_obj_t *side_cont;
+-  ButtonContainer all_on_btn;
+-  ButtonContainer all_off_btn;
++  json led_defs;  // the LEDs, as init() got them
++  std::unique_ptr<View> view;
++  // the rows, while the view exists (cleared before the view goes)
+   std::map<std::string, std::shared_ptr<SliderContainer>> leds;
+-  ButtonContainer back_btn;
+   std::string single_led_id;
+   bool single_led_is_output_pin{false};
+   double single_led_last_value{0.0};
+-- 
+2.56.1
+

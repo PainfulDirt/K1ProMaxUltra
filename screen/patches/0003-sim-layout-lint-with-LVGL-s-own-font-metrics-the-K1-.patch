@@ -1,0 +1,427 @@
+From c5605076c1f6c71f52a883c6cbd92648e9568f7f Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:30:56 +0100
+Subject: [PATCH 3/7] sim: layout lint with LVGL's own font metrics, the K1's
+ dpi
+
+"lint <file>" walks every visible label of the frame and measures its text
+with lv_txt_get_size and the fonts this build contains: glyphs the font
+lacks, clipped / wrapped-too-tall / dotted text, words LVGL would split,
+text cut by a parent that does not scroll or by the screen, text partly
+under an opaque box drawn after it, labels overlapping each other, table
+columns wider than the table. Labels wholly under a later page or dialog
+are skipped.
+
+The simulator now uses the dpi the device computes on the K1
+(LV_DPI_DEF * framebuffer width / 480, and the K1's framebuffer is 480x800
+turned by display_rotate 3: 480 wide); it used the 800 of the window,
+which made LVGL's default paddings larger than on the printer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SKLtky33rX2247NQz6K1W3
+---
+ src/main.cpp       |   4 +-
+ src/sim_driver.cpp | 355 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 358 insertions(+), 1 deletion(-)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index 7d58f59..47a03b0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -104,7 +104,9 @@ static void hal_init(lv_color_t primary, lv_color_t secondary) {
+     disp_drv.flush_cb = sdl_display_flush;
+     disp_drv.hor_res = SDL_HOR_RES;
+     disp_drv.ver_res = SDL_VER_RES;
+-    disp_drv.dpi = LV_DPI_DEF * SDL_HOR_RES / 480;  // as on the device
++    // as the device computes it on the K1 (below: LV_DPI_DEF * fb width / 480),
++    // whose framebuffer is 480x800 turned by display_rotate 3: 480 wide
++    disp_drv.dpi = LV_DPI_DEF * 480 / 480;
+     sim_wrap_flush(&disp_drv);
+ #else
+     disp_drv.flush_cb   = fbdev_flush;
+diff --git a/src/sim_driver.cpp b/src/sim_driver.cpp
+index c519de1..9220176 100644
+--- a/src/sim_driver.cpp
++++ b/src/sim_driver.cpp
+@@ -1,9 +1,15 @@
+ #ifdef GUPPY_SDL
+ #include "sim_driver.h"
+ #include "lv_drivers/sdl/sdl.h"
++#if __has_include("mdi.h")  // the redesign's icon fonts (not in the stock tree)
++#include "mdi.h"
++#define SIM_HAVE_MDI 1
++#endif
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
++#include <algorithm>
+ #include <deque>
+ #include <fstream>
+ #include <sstream>
+@@ -64,6 +70,351 @@ void shot(const std::string &path) {
+   fclose(f);
+ }
+ 
++
++// ---- layout lint: every visible label measured with LVGL's own font metrics
++// (lv_txt_get_size, the glyphs of the fonts this build really contains),
++// against its own box, the boxes that clip it, the screen and the other
++// labels. One line per finding; "lint <path>" writes them.
++
++struct FontName { const lv_font_t *f; const char *name; };
++const FontName FONTS[] = {
++#if LV_FONT_MONTSERRAT_12
++  {&lv_font_montserrat_12, "M12"},
++#endif
++#if LV_FONT_MONTSERRAT_14
++  {&lv_font_montserrat_14, "M14"},
++#endif
++#if LV_FONT_MONTSERRAT_16
++  {&lv_font_montserrat_16, "M16"},
++#endif
++#if LV_FONT_MONTSERRAT_18
++  {&lv_font_montserrat_18, "M18"},
++#endif
++#if LV_FONT_MONTSERRAT_20
++  {&lv_font_montserrat_20, "M20"},
++#endif
++#if LV_FONT_MONTSERRAT_22
++  {&lv_font_montserrat_22, "M22"},
++#endif
++#if LV_FONT_MONTSERRAT_24
++  {&lv_font_montserrat_24, "M24"},
++#endif
++#if LV_FONT_MONTSERRAT_26
++  {&lv_font_montserrat_26, "M26"},
++#endif
++#if LV_FONT_MONTSERRAT_28
++  {&lv_font_montserrat_28, "M28"},
++#endif
++#if LV_FONT_MONTSERRAT_32
++  {&lv_font_montserrat_32, "M32"},
++#endif
++#if LV_FONT_MONTSERRAT_40
++  {&lv_font_montserrat_40, "M40"},
++#endif
++#ifdef SIM_HAVE_MDI
++  {&mdi_24, "MDI24"},
++  {&mdi_32, "MDI32"},
++#endif
++};
++
++std::string font_name(const lv_font_t *f) {
++  for (const FontName &n : FONTS) if (n.f == f) return n.name;
++  char b[32];
++  snprintf(b, sizeof b, "font(lh%d)", f ? (int)f->line_height : 0);
++  return b;
++}
++
++struct LintLabel {
++  lv_obj_t *o;
++  lv_area_t text;  // where the glyphs are (inside the label's content box)
++  int order;
++  std::string txt;
++  bool clipped_away;  // wholly outside what its parents show
++  std::vector<std::string> finds;  // reported only if the label is not covered
++};
++
++struct LintOcc { lv_obj_t *o; lv_area_t a; int order; };
++
++struct Lint {
++  std::vector<LintLabel> labels;
++  std::vector<LintOcc> occ;
++  std::vector<std::string> out;
++  int order = 0;
++  int checked = 0;
++};
++
++bool area_ok(const lv_area_t &a) { return a.x2 >= a.x1 && a.y2 >= a.y1; }
++
++bool inter(lv_area_t *r, const lv_area_t &a, const lv_area_t &b) {
++  r->x1 = LV_MAX(a.x1, b.x1); r->y1 = LV_MAX(a.y1, b.y1);
++  r->x2 = LV_MIN(a.x2, b.x2); r->y2 = LV_MIN(a.y2, b.y2);
++  return area_ok(*r);
++}
++
++bool inside(const lv_area_t &in, const lv_area_t &out) {
++  return in.x1 >= out.x1 && in.y1 >= out.y1 && in.x2 <= out.x2 && in.y2 <= out.y2;
++}
++
++std::string esc(const std::string &t) {
++  std::string r;
++  for (char c : t) {
++    if (c == '\n') r += "\\n";
++    else if (c == '|') r += '/';
++    else r += c;
++  }
++  if (r.size() > 60) r = r.substr(0, 57) + "...";
++  return r;
++}
++
++std::string box(const lv_area_t &a) {
++  char b[64];
++  snprintf(b, sizeof b, "[%d,%d %dx%d]", a.x1, a.y1, a.x2 - a.x1 + 1, a.y2 - a.y1 + 1);
++  return b;
++}
++
++std::string who(lv_obj_t *o) {
++  // the nearest label text in o or its first descendants, to name a box
++  for (int d = 0; o != NULL && d < 4; d++) {
++    if (lv_obj_check_type(o, &lv_label_class)) return esc(lv_label_get_text(o));
++    if (lv_obj_get_child_cnt(o) == 0) break;
++    o = lv_obj_get_child(o, 0);
++  }
++  return "";
++}
++
++void lint_label(Lint &L, lv_obj_t *o, int order, const lv_area_t &clip_hard,
++                const lv_area_t &clip_all, lv_obj_t *hard_by) {
++  std::vector<std::string> finds;
++  lv_label_t *lab = (lv_label_t *)o;
++  const char *t = lv_label_get_text(o);
++  if (t == NULL) return;
++  std::string txt = t;
++  if (txt.find_first_not_of(" \n") == std::string::npos) return;
++  L.checked++;
++  const lv_font_t *font = lv_obj_get_style_text_font(o, LV_PART_MAIN);
++  const lv_coord_t ls = lv_obj_get_style_text_letter_space(o, LV_PART_MAIN);
++  const lv_coord_t lsp = lv_obj_get_style_text_line_space(o, LV_PART_MAIN);
++  const lv_text_flag_t rec = lab->recolor ? LV_TEXT_FLAG_RECOLOR : LV_TEXT_FLAG_NONE;
++  const std::string fn = font_name(font);
++  const std::string tag = "\"" + esc(txt) + "\" " + fn;
++
++  // glyphs the font (and its fallbacks) does not have: drawn as nothing
++  {
++    uint32_t i = 0;
++    std::string miss;
++    while (t[i] != '\0') {
++      uint32_t letter, next;
++      _lv_txt_encoded_letter_next_2(t, &letter, &next, &i);
++      if (letter == '\n' || letter == '\r' || letter == ' ' || letter == 0) continue;
++      lv_font_glyph_dsc_t g;
++      if (!lv_font_get_glyph_dsc(font, &g, letter, next)) {
++        char b[16];
++        snprintf(b, sizeof b, " U+%04X", (unsigned)letter);
++        if (miss.find(b) == std::string::npos) miss += b;
++      }
++    }
++    if (!miss.empty()) finds.push_back("MISSING_GLYPH | " + tag + " |" + miss);
++  }
++
++  lv_area_t content;
++  lv_obj_get_content_coords(o, &content);
++  const lv_coord_t cw = lv_area_get_width(&content), ch = lv_area_get_height(&content);
++  const lv_label_long_mode_t mode = lv_label_get_long_mode(o);
++
++  lv_point_t one;  // the whole text on one line per '\n'
++  lv_txt_get_size(&one, t, font, ls, lsp, LV_COORD_MAX, rec);
++  lv_point_t sz = one;
++  if (mode == LV_LABEL_LONG_WRAP) {
++    lv_txt_get_size(&sz, t, font, ls, lsp, cw, rec);
++    // a word wider than the line: LVGL breaks it between letters
++    std::string word;
++    for (size_t k = 0; k <= txt.size(); k++) {
++      const char c = k < txt.size() ? txt[k] : ' ';
++      // LVGL may break a line after any of LV_TXT_BREAK_CHARS
++      if (c == '\n' || strchr(LV_TXT_BREAK_CHARS, c) != NULL) {
++        if (!word.empty()) {
++          lv_point_t w;
++          lv_txt_get_size(&w, word.c_str(), font, ls, lsp, LV_COORD_MAX, rec);
++          if (w.x > cw) {
++            finds.push_back("WORD_BROKEN | " + tag + " | word \"" + esc(word) + "\" needs " +
++                            std::to_string(w.x) + " px, line is " + std::to_string(cw));
++          }
++        }
++        word.clear();
++      } else {
++        word += c;
++      }
++    }
++    if (sz.y > ch + 1) {
++      finds.push_back("CLIPPED_V | " + tag + " | wrapped text " + std::to_string(sz.y) +
++                      " px tall in a " + std::to_string(ch) + " px box " + box(o->coords));
++    }
++  } else if (mode == LV_LABEL_LONG_DOT) {
++    if (lab->dot_end != 0xFFFFFFFF) {
++      finds.push_back("TRUNCATED | " + tag + " | shown with \"...\" in " + std::to_string(cw) + " px");
++    }
++  } else if (mode == LV_LABEL_LONG_CLIP) {
++    if (one.x > cw + 1 || one.y > ch + 1) {
++      finds.push_back("CLIPPED | " + tag + " | needs " + std::to_string(one.x) + "x" +
++                      std::to_string(one.y) + ", box " + std::to_string(cw) + "x" + std::to_string(ch));
++    }
++  }
++
++  // where the glyphs are
++  lv_area_t tb = content;
++  const lv_coord_t tw = LV_MIN(sz.x, cw);
++  const lv_coord_t th = LV_MIN(sz.y, ch);
++  if (mode != LV_LABEL_LONG_SCROLL && mode != LV_LABEL_LONG_SCROLL_CIRCULAR) {
++    const lv_text_align_t al = lv_obj_calculate_style_text_align(o, LV_PART_MAIN, t);
++    if (al == LV_TEXT_ALIGN_CENTER) tb.x1 = content.x1 + (cw - tw) / 2;
++    else if (al == LV_TEXT_ALIGN_RIGHT) tb.x1 = content.x2 - tw + 1;
++    tb.x2 = tb.x1 + tw - 1;
++    tb.y2 = tb.y1 + th - 1;
++  }
++  if (!area_ok(tb)) return;
++
++  // cut by a parent that cannot scroll, or by the screen edge
++  if (!inside(tb, clip_hard)) {
++    lv_area_t vis;
++    const bool any = inter(&vis, tb, clip_hard);
++    std::string d = any ? "cut " : "hidden ";
++    if (any) {
++      if (vis.x1 > tb.x1) d += "left " + std::to_string(vis.x1 - tb.x1) + " ";
++      if (vis.x2 < tb.x2) d += "right " + std::to_string(tb.x2 - vis.x2) + " ";
++      if (vis.y1 > tb.y1) d += "top " + std::to_string(vis.y1 - tb.y1) + " ";
++      if (vis.y2 < tb.y2) d += "bottom " + std::to_string(tb.y2 - vis.y2) + " ";
++    }
++    const std::string by = hard_by ? " by " + box(hard_by->coords) + " \"" + who(hard_by) + "\"" : "";
++    finds.push_back("CUT_BY_PARENT | " + tag + " | text " + box(tb) + " " + d + "px" + by);
++  }
++  lv_area_t seen;
++  const bool vis = inter(&seen, tb, clip_all);
++  if (vis && !inside(tb, clip_all) && inside(tb, clip_hard)) {
++    // sliced by the edge of a list that scrolls (the list's last row half in
++    // view): not a bug by itself, listed to look at
++    finds.push_back("SCROLL_CUT | " + tag + " | text " + box(tb) + ", in view " + box(seen));
++  }
++  L.labels.push_back({o, vis ? seen : tb, order, txt, !vis, finds});
++}
++
++void lint_walk(Lint &L, lv_obj_t *o, lv_area_t clip_hard, lv_area_t clip_all, lv_obj_t *hard_by,
++               bool top) {
++  if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return;
++  const int order = L.order++;
++  if (!top && lv_obj_get_style_bg_opa(o, LV_PART_MAIN) >= LV_OPA_40 &&
++      !lv_obj_check_type(o, &lv_label_class)) {
++    lv_area_t a;
++    if (inter(&a, o->coords, clip_all)) L.occ.push_back({o, a, order});
++  }
++  if (lv_obj_check_type(o, &lv_label_class)) {
++    lint_label(L, o, order, clip_hard, clip_all, hard_by);
++  }
++  if (lv_obj_check_type(o, &lv_table_class)) {
++    // the columns must fit the table: wider ones run text off the edge
++    lv_coord_t sum = 0;
++    for (uint16_t c = 0; c < lv_table_get_col_cnt(o); c++) sum += lv_table_get_col_width(o, c);
++    if (sum > lv_obj_get_content_width(o) + 1) {
++      L.out.push_back("TABLE_WIDE | table " + box(o->coords) + " | columns " + std::to_string(sum) +
++                      " px in " + std::to_string(lv_obj_get_content_width(o)) + " px");
++    }
++  }
++  // what the children may use: this object's box, unless it lets them
++  // overflow; a parent that scrolls only clips what the user can scroll to
++  lv_area_t ca = clip_all, ch = clip_hard;
++  lv_obj_t *hb = hard_by;
++  if (!lv_obj_has_flag(o, LV_OBJ_FLAG_OVERFLOW_VISIBLE)) {
++    lv_area_t r;
++    if (!inter(&r, clip_all, o->coords)) return;  // nothing of the children shows
++    ca = r;
++    const bool scrolls = lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE) &&
++        (lv_obj_get_scroll_top(o) > 0 || lv_obj_get_scroll_bottom(o) > 0 ||
++         lv_obj_get_scroll_left(o) > 0 || lv_obj_get_scroll_right(o) > 0);
++    if (!scrolls) {
++      lv_area_t h;
++      if (!inter(&h, clip_hard, o->coords)) h = o->coords;  // already reported above
++      if (!inside(clip_hard, o->coords)) hb = o;
++      ch = h;
++    } else {  // what it holds can be scrolled into view: no hard edge here
++      ch = {-30000, -30000, 30000, 30000};
++      hb = NULL;
++    }
++  }
++  const uint32_t n = lv_obj_get_child_cnt(o);
++  for (uint32_t i = 0; i < n; i++) lint_walk(L, lv_obj_get_child(o, i), ch, ca, hb, false);
++}
++
++void lint(const std::string &path, bool verbose) {
++  lv_refr_now(NULL);  // layouts settled
++  lv_obj_update_layout(lv_scr_act());
++  Lint L;
++  lv_area_t scr = {0, 0, (lv_coord_t)(lv_disp_get_hor_res(NULL) - 1),
++                   (lv_coord_t)(lv_disp_get_ver_res(NULL) - 1)};
++  for (lv_obj_t *root : {lv_scr_act(), lv_layer_top(), lv_layer_sys()}) {
++    lint_walk(L, root, scr, scr, NULL, true);
++  }
++  // opaque boxes drawn after the text (a page or dialog over another page
++  // hides it): every 2nd pixel of the text box is tested against them all.
++  // Wholly covered = not on screen, skipped; partly covered = a finding.
++  std::vector<bool> hidden(L.labels.size(), false);
++  for (size_t i = 0; i < L.labels.size(); i++) {
++    const LintLabel &a = L.labels[i];
++    if (a.clipped_away) { hidden[i] = true; continue; }
++    std::vector<const LintOcc *> over;
++    for (const LintOcc &c : L.occ) {
++      lv_area_t r;
++      if (c.order > a.order && inter(&r, a.text, c.a)) over.push_back(&c);
++    }
++    int n = 0, covered = 0;
++    std::vector<const LintOcc *> hit;
++    for (lv_coord_t y = a.text.y1; y <= a.text.y2; y += 2) {
++      for (lv_coord_t x = a.text.x1; x <= a.text.x2; x += 2) {
++        n++;
++        for (const LintOcc *c : over) {
++          if (x >= c->a.x1 && x <= c->a.x2 && y >= c->a.y1 && y <= c->a.y2) {
++            covered++;
++            if (std::find(hit.begin(), hit.end(), c) == hit.end()) hit.push_back(c);
++            break;
++          }
++        }
++      }
++    }
++    if (n > 0 && covered == n) { hidden[i] = true; continue; }
++    for (const std::string &f : a.finds) L.out.push_back(f);
++    if (covered > 0 && covered * 50 >= n) {  // >= 2 % of the text under a box
++      std::string by;
++      for (const LintOcc *c : hit) by += " " + box(c->a) + " \"" + who(c->o) + "\"";
++      L.out.push_back("COVERED | \"" + esc(a.txt) + "\" | text " + box(a.text) + " " +
++                      std::to_string(covered * 100 / n) + " % under" + by);
++    }
++  }
++  for (size_t i = 0; i < L.labels.size(); i++) {
++    if (hidden[i]) continue;
++    for (size_t j = i + 1; j < L.labels.size(); j++) {
++      if (hidden[j]) continue;
++      lv_area_t r;
++      if (!inter(&r, L.labels[i].text, L.labels[j].text)) continue;
++      if (lv_area_get_width(&r) > 1 && lv_area_get_height(&r) > 1) {
++        L.out.push_back("OVERLAP | \"" + esc(L.labels[i].txt) + "\" " + box(L.labels[i].text) +
++                        " | \"" + esc(L.labels[j].txt) + "\" " + box(L.labels[j].text));
++      }
++    }
++  }
++  FILE *f = fopen(path.c_str(), "w");
++  if (f == NULL) return;
++  fprintf(f, "CHECKED %d labels\n", L.checked);
++  for (const std::string &l : L.out) fprintf(f, "%s\n", l.c_str());
++  if (verbose) {
++    for (const LintOcc &c : L.occ) {
++      fprintf(f, "OCC %d %s opa %d \"%s\"\n", c.order, box(c.a).c_str(),
++              (int)lv_obj_get_style_bg_opa(c.o, LV_PART_MAIN), who(c.o).c_str());
++    }
++    for (const LintLabel &a : L.labels) {
++      fprintf(f, "LABEL %d %s \"%s\"\n", a.order, box(a.text).c_str(), esc(a.txt).c_str());
++    }
++  }
++  fclose(f);
++}
++
+ void run(const std::string &line) {
+   std::istringstream in(line);
+   std::string cmd;
+@@ -87,6 +438,10 @@ void run(const std::string &line) {
+     std::string path;
+     in >> path;
+     shot(path);
++  } else if (cmd == "lint") {
++    std::string path, v;
++    in >> path >> v;
++    lint(path, v == "v");
+   } else if (cmd == "wait") {
+     int ms = 0;
+     in >> ms;
+-- 
+2.56.1
+
