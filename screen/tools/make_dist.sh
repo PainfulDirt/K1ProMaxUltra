@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2012,SC2115
+# shellcheck disable=SC2012,SC2015,SC2115
 # Fill dist/ from the MIPS build: the binary, VERSION, SHA256SUMS, and the
 # boot animation's frames (boot/part0, from tools/make_boot.py).
 #   tools/make_dist.sh     (after tools/dmake.sh src mips)

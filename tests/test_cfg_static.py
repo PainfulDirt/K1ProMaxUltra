@@ -36,14 +36,19 @@ class LogTests(unittest.TestCase):
 
 
 class MicroprobeTests(unittest.TestCase):
-    def test_no_dead_microprobe_overrides(self):
+    def test_tuning_wins_over_microprobe(self):
+        """The printer's backup (config-overrides.sh) writes microprobe.cfg
+        anew every time, with options tuning.cfg overrides. That is harmless
+        as long as tuning.cfg sets each of them: an option only in
+        microprobe.cfg would be a live setting nobody looks for there."""
+        self.assertIn("include tuning.cfg", read("printer.cfg").sections())
         micro = read("microprobe.cfg")
         if micro is None:
             return
-        dead = [(sec, opt) for sec in micro.sections()
-                for opt in micro.options(sec)
-                if tuning.has_option(sec, opt)]
-        self.assertEqual(dead, [])
+        only_micro = [(sec, opt) for sec in micro.sections()
+                      for opt in micro.options(sec)
+                      if not tuning.has_option(sec, opt)]
+        self.assertEqual(only_micro, [])
 
     def test_twist_live_values_kept(self):
         self.assertEqual(tuning.get("axis_twist_compensation",

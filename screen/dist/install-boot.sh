@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2015
 # K1 Max boot animation: install on the K1 (run as root from this folder).
 #
 #   sh install-boot.sh            check, back up, install

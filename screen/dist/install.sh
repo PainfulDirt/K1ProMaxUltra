@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2015
+# shellcheck disable=SC2002,SC2015
 # K1 Max screen redesign: install on the K1 (run as root from this folder).
 #
 #   sh install.sh            check, back up, install, restart, verify

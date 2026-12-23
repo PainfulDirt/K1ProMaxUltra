@@ -21,7 +21,7 @@ Deferred or rejected in the fix rounds (`review/fixes-{A,B,C,D}-report.md`), wit
 - **Pi M6 / parked FG22 item:** the FG22 verdict ignores `peak_p999`/`peak_max` (`pi/spikes/loadcell_report.py:184` `verdicts`, `:228` `_merge_noise`). Not done (budget); spike only. Fix described in fixes-C-report.
 - **Parked: SKEW_SCAN `NAME=` isn't checked on the K1 side** (`custom/lidar.py:7111`); only the Pi service sees it.
 - **Parked: W6 batch-2 concerns 2-4** (StateDirectory permissions shared by four Pi units, the detector URL passed through the environment). Not re-checked in M4/M5.
-- **Parked: C5 removed the `microprobe.cfg` override**; every option is now set in `tuning.cfg`, but Pellcorp's override semantics for a deleted override file are unverified on the printer.
+- **Parked: C5 removed the `microprobe.cfg` override**; every option is now set in `tuning.cfg`, but Pellcorp's backup writes the file again at every run (2026-12-22). Harmless: `tuning.cfg` wins (all 9 options checked on the printer 2026-12-23), and `tests/test_cfg_static.py` checks that it sets each of them.
 
 Fixed in M5, listed so the parked list can be closed: NOZZLE_SCRUB straight return (B4), jump flag never naming a rear screw (B3), `_CALIB_SAVE_COMMIT` busy timing (A3), LIDAR_SOAK default spot (A7), lidar.py `_NOTIFY` sanitising (A5), config 9 latch fight (B7). Already resolved before M4: `_START_STATE` write removed, FL9 hooks (`last_result`, `module_temp`), spike scripts installed, layer check only while printing, purge check without `APPLY=1` by design.
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2012,SC2016,SC2034
+# shellcheck disable=SC2012,SC2015,SC2016,SC2034
 # Tests for dist/install-boot.sh and dist/rollback-boot.sh against a fake
 # tree, under BusyBox ash like the K1's /bin/sh:
 #   docker run --rm -v "$PWD":/w -w /w alpine:3 sh tests/test_boot.sh
