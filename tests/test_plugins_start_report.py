@@ -244,5 +244,257 @@ class TestCountdown(unittest.TestCase):
         self.assertEqual(st["today"], datetime.date.today().isoformat())
 
 
+# FG7b: the live start progress in the status (fields the screen counts down
+# from). History: heat, touch (twice: a retry), purge; "tilt" in 2 records only
+PLAN_RUNS = [(60, 300, 400, 600), (80, 320, 430, 700), (70, 310, 420, 650)]
+PLAN_IDS = ("heat", "touch", "touch", "purge")
+PROGRESS_KEYS = ("started", "step", "step_started", "steps", "plan",
+                 "expected_total", "remaining")
+
+
+def plan_history():
+    recs = [record(ts, ids=PLAN_IDS) for ts in PLAN_RUNS]
+    for r in recs[:2]:      # an optional step, seen in fewer than 3 records
+        r["steps"].insert(1, {"id": "tilt", "t": r["steps"][0]["t"],
+                              "dur": 0.2, "msg": "", "values": {}})
+    return recs
+
+
+class TestProgressStatus(unittest.TestCase):
+    def rig(self, *a, **kw):
+        r = Rig(*a, **kw)
+        self.addCleanup(shutil.rmtree, r.tmp)
+        self.wall = [5000.0]
+        p = mock.patch.object(r.mod, "_wall", lambda: self.wall[0])
+        p.start()
+        self.addCleanup(p.stop)
+        return r
+
+    def status(self, r):
+        return r.sr.get_status(r.reactor.monotonic())
+
+    def advance(self, r, secs):
+        r.reactor.advance(secs)
+        self.wall[0] += secs
+
+    def test_step_plan_order_and_dur(self):
+        mod = load("start_report")
+        plan = mod.step_plan(plan_history())
+        # tilt is in 2 records only; touch's dur is the sum of both touches
+        self.assertEqual(plan, [{"id": "heat", "dur": 70.0},
+                                {"id": "touch", "dur": 350.0},
+                                {"id": "purge", "dur": 230.0}])
+
+    def test_step_plan_ties_and_under_three(self):
+        mod = load("start_report")
+        self.assertEqual(mod.step_plan(plan_history()[:2]), [])
+        self.assertEqual(mod.step_plan([]), [])
+        # same median index (0.5): the one with more time left comes first
+        # (z 89.5 s, b 50 s), not the id order
+        recs = [record((10, 90, 100), ids=("z", "b", "end")),
+                record((10, 90, 100), ids=("z", "b", "end")),
+                record((10, 11, 100), ids=("b", "z", "end")),
+                record((10, 11, 100), ids=("b", "z", "end"))]
+        self.assertEqual([p["id"] for p in mod.step_plan(recs)],
+                         ["z", "b", "end"])
+        recs = [record((10, 20, 30), ids=("x", "b", "y")),
+                record((10, 20, 30), ids=("x", "b", "y")),
+                record((10, 20, 30), ids=("x", "y", "b")),
+                record((10, 20, 30), ids=("x", "y", "b"))]
+        # b and y: median index 1.5 both; remaining b 5.0 vs y 5.0 -> id
+        self.assertEqual([p["id"] for p in mod.step_plan(recs)],
+                         ["x", "b", "y"])
+
+    def test_no_record_no_progress(self):
+        r = self.rig(plan_history())
+        st = self.status(r)
+        self.assertEqual([st[k] for k in PROGRESS_KEYS],
+                         [None, None, None, [], [], None, None])
+        self.assertEqual([p["id"] for p in r.sr.plan],
+                         ["heat", "touch", "purge"])
+
+    def test_fields_through_a_start(self):
+        r = self.rig(plan_history())
+        r.sr.begin(profile="P")
+        st = self.status(r)
+        self.assertTrue(st["open"])
+        self.assertEqual(st["started"], 5000.0)
+        self.assertEqual(st["step_started"], 5000.0)
+        self.assertEqual(st["step"], "heat")
+        self.assertEqual(st["steps"], [])
+        self.assertEqual([p["id"] for p in st["plan"]],
+                         ["heat", "touch", "purge"])
+        self.assertEqual(st["expected_total"], 650)
+        self.assertEqual(st["remaining"], 650)
+
+        self.advance(r, 60)
+        r.sr.step("heat", "warm", target=60)
+        st = self.status(r)
+        self.assertEqual(st["started"], 5000.0)
+        self.assertEqual(st["step_started"], 5060.0)
+        self.assertEqual(st["step"], "touch")
+        self.assertEqual(st["steps"], [{"id": "heat", "msg": "warm",
+                                        "dur": 60.0,
+                                        "values": {"target": 60}}])
+        self.assertEqual(st["remaining"], 580)          # 640 650 590 -> 580
+        self.assertEqual(st["expected_total"], 650)
+
+        self.advance(r, 240)
+        r.sr.step("touch", result="retry")
+        st = self.status(r)
+        # the second touch is no new plan step: purge is next
+        self.assertEqual(st["step"], "purge")
+        self.advance(r, 100)
+        r.sr.step("touch", result="nozzle", diff=0.007)
+        st = self.status(r)
+        self.assertEqual([s["id"] for s in st["steps"]],
+                         ["heat", "touch", "touch"])
+        self.assertEqual(st["steps"][2]["values"],
+                         {"result": "nozzle", "diff": 0.007})
+        self.assertEqual(st["step"], "purge")
+        self.assertEqual(st["step_started"], 5400.0)
+        # a repeated touch: the estimate from the first one runs on
+        self.assertEqual(st["remaining"], 240)
+
+        self.advance(r, 250)
+        r.sr.step("purge")
+        st = self.status(r)
+        self.assertIsNone(st["step"])          # nothing left
+        self.assertEqual(st["remaining"], 0)
+        self.advance(r, 30)
+        r.sr.step("maintenance")               # unknown to the table
+        st = self.status(r)
+        self.assertEqual(st["remaining"], 0)   # 0 - 30 s, never below 0
+        self.assertIsNone(st["step"])
+        self.assertEqual(st["started"], 5000.0)
+
+        r.sr.end()
+        st = self.status(r)
+        self.assertFalse(st["open"])
+        self.assertEqual([st[k] for k in PROGRESS_KEYS],
+                         [None, None, None, [], [], None, None])
+
+    def test_planned_step_that_never_comes_is_skipped(self):
+        r = self.rig(plan_history())
+        r.sr.begin()
+        r.sr.step("other")                  # not in the plan
+        self.assertEqual(self.status(r)["step"], "heat")
+        r.sr.step("touch")                  # heat never came
+        st = self.status(r)
+        self.assertEqual(st["step"], "purge")
+        self.assertEqual(st["remaining"], 340)
+
+    def test_unknown_id_keeps_the_countdown(self):
+        r = self.rig(plan_history())
+        r.sr.begin()                        # remaining 650 (the total)
+        self.advance(r, 50)
+        r.sr.step("tilt")                   # no table entry
+        st = self.status(r)
+        self.assertEqual(st["remaining"], 600)
+        self.assertEqual(st["step_started"], 5050.0)
+        self.advance(r, 20)
+        r.sr.step("heat")                   # known again: the table's value
+        self.assertEqual(self.status(r)["remaining"], 580)
+
+    def test_stray_step_record(self):
+        r = self.rig(plan_history())
+        r.sr.step("mesh", source="lidar")   # a manual LIDAR_BED_MESH
+        st = self.status(r)
+        self.assertTrue(st["open"])
+        self.assertEqual(st["steps"], [{"id": "mesh", "msg": "", "dur": 0.0,
+                                        "values": {"source": "lidar"}}])
+        for k in ("started", "step", "step_started", "expected_total",
+                  "remaining"):
+            self.assertIsNone(st[k], k)
+        r.sr.end()
+        self.assertEqual(self.status(r)["steps"], [])
+
+    def test_no_history(self):
+        r = self.rig()
+        r.sr.begin()
+        st = self.status(r)
+        self.assertEqual(st["started"], 5000.0)
+        self.assertEqual(st["plan"], [])
+        self.assertIsNone(st["step"])
+        self.assertIsNone(st["expected_total"])
+        self.assertIsNone(st["remaining"])
+        self.advance(r, 12)
+        r.sr.step("heat")
+        st = self.status(r)
+        self.assertEqual(st["step_started"], 5012.0)
+        self.assertEqual([s["id"] for s in st["steps"]], ["heat"])
+        self.assertIsNone(st["step"])
+
+    def test_published_values_never_change_in_place(self):
+        r = self.rig(plan_history())
+        r.sr.begin()
+        r.sr.step("heat")
+        st1 = self.status(r)
+        st1b = self.status(r)
+        # no change: the same objects (nothing rebuilt per query)
+        self.assertIs(st1["steps"], st1b["steps"])
+        self.assertIs(st1["plan"], st1b["plan"])
+        old = json.loads(json.dumps(st1["steps"]))
+        r.sr.step("touch", result="nozzle")
+        st2 = self.status(r)
+        self.assertIsNot(st1["steps"], st2["steps"])
+        self.assertEqual(st1["steps"], old)             # the old one intact
+        self.assertEqual(st1["step"], "touch")
+        self.assertEqual(len(st2["steps"]), 2)
+        r.sr.end()
+        self.assertEqual(st2["steps"][1]["id"], "touch")
+        self.assertEqual(len(st2["steps"]), 2)
+
+    def test_values_are_json_safe(self):
+        r = self.rig()
+        r.sr.begin()
+        r.sr.step("x", "m", Big=[1, 2], obj={"a": 1}, nan=float("nan"),
+                  inf=float("inf"), ok=1.5, flag=True, none=None, s="t")
+        v = self.status(r)["steps"][0]["values"]
+        self.assertEqual(v, {"big": "[1, 2]", "obj": "{'a': 1}",
+                             "nan": "nan", "inf": "inf", "ok": 1.5,
+                             "flag": True, "none": None, "s": "t"})
+        json.loads(json.dumps(self.status(r), allow_nan=False))
+        # the record keeps the raw values (the log and the block as before)
+        self.assertEqual(r.sr.record["steps"][0]["values"]["big"], [1, 2])
+
+    def test_learns_plan_at_end(self):
+        r = self.rig(plan_history()[:2])
+        self.assertEqual(r.sr.plan, [])
+        r.sr.begin()
+        self.assertIsNone(self.status(r)["step"])
+        for sid, t in zip(PLAN_IDS, (70, 310, 420, 650)):
+            r.sr.step(sid)
+        r.sr.end()
+        self.assertEqual([p["id"] for p in r.sr.plan],
+                         ["heat", "touch", "purge"])
+        r.sr.begin()
+        st = self.status(r)
+        self.assertEqual(st["step"], "heat")
+        self.assertEqual(st["plan"], r.sr.plan)
+        self.assertIsNot(st["plan"], r.sr.plan)
+
+    def test_begin_over_open_record(self):
+        r = self.rig(plan_history())
+        r.sr.begin()
+        r.sr.step("heat")
+        self.advance(r, 30)
+        r.sr.begin()            # the old one is written as aborted
+        st = self.status(r)
+        self.assertEqual(st["steps"], [])
+        self.assertEqual(st["started"], 5030.0)
+        self.assertEqual(st["step"], "heat")
+        self.assertEqual(st["remaining"], 650)
+
+    def test_m117_countdown_unchanged(self):
+        r = self.rig([record(ts) for ts in RUNS])
+        r.sr.begin()
+        self.advance(r, 60)
+        r.sr.step("heat")
+        self.assertEqual(r.m117(), ["M117 Start: ~11 min",
+                                    "M117 Start: ~10 min left"])
+        self.assertEqual(self.status(r)["remaining"], 580)
+
+
 if __name__ == "__main__":
     unittest.main()

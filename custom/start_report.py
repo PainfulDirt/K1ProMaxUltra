@@ -37,7 +37,34 @@
 # end() -> block lines, add_event(kind, data), soak_set(target, points,
 # readings).
 # Status: printer["start_report"]: open, bed_stable_since, soak_memory,
-# today (the local date, "YYYY-MM-DD").
+# today (the local date, "YYYY-MM-DD"), and the live start progress (FG7b):
+#   started        wall clock (time.time()) of BEGIN; None without a record
+#                  or for a record a stray STEP opened (no BEGIN)
+#   step           id of the step expected to run now: plan[0] before any
+#                  step, else the first planned id after the plan position of
+#                  the last reported id that is in the plan and not reported
+#                  yet; None with no plan, nothing left, no BEGIN or no record
+#   step_started   wall clock of the last step boundary (BEGIN, then each
+#                  STEP) = when the current step began
+#   steps          [{id, msg, dur, values}] reported so far, in order (a
+#                  repeated id stays separate); values hold only JSON-safe
+#                  scalars (anything else, NaN/inf too, becomes a string)
+#   plan           [{id, dur}] the typical order from the history (ids in
+#                  >= 3 complete records, by the median index of their first
+#                  occurrence; ties: larger median remaining, then id), dur =
+#                  median of the id's summed dur per record; [] under 3
+#                  records and while no record is open
+#   expected_total median total of a start (s), remaining = expected s left
+#                  counted from step_started (the median total at BEGIN, the
+#                  table's value of the last reported id after its first
+#                  report; after a repeated id or one the table lacks, the
+#                  previous estimate minus the time since it was made, at
+#                  least 0; None when there never was one); both None
+#                  without BEGIN
+# On END all of them go back to None / []. The values are built once per
+# BEGIN/STEP/END and get_status hands out the same objects until the next
+# change (never changed in place: the webhooks diff compares with the last
+# result), so a status query costs nothing extra.
 #
 # FG7, countdown: at klippy:ready the last 30 complete start records of the
 # log (and of path.1) are read once; for every step id the median time from
@@ -45,7 +72,9 @@
 # record opened by BEGIN, begin() shows "M117 Start: ~<n> min" and each known
 # step "M117 Start: ~<n> min left" (or "<1 min left"); end() clears the line
 # with a bare M117 and learns the new record. A step of a record nobody began
-# (a manual LIDAR_BED_MESH) shows nothing. Without an M117 command ([display_
+# (a manual LIDAR_BED_MESH) shows nothing. The same table and the step plan
+# feed the status fields above (screens that know them count down every
+# second; the M117 line stays for those that do not). Without an M117 command ([display_
 # status]) or when M117 fails once, the countdown is off for the session.
 # The log is appended synchronously (at most 1 MB, two writes per print).
 #
@@ -59,6 +88,7 @@ import logging
 import math
 import os
 import re
+import time
 
 HISTORY_MAX = 30    # start records the countdown learns from
 HISTORY_TAIL = 262144   # bytes read from the end of the log
@@ -66,6 +96,7 @@ MIN_RECORDS = 3     # a step id needs this many records for a countdown
 ENTER_BAND = 0.5    # C from the target to count as stable
 STAY_BAND = 1.0     # C from the target before stable is lost again
 _NUM = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)$")
+_wall = time.time   # wall clock of the progress fields (tests patch it)
 
 
 def rotate_if_big(path, limit):
@@ -162,6 +193,61 @@ def remaining_table(records):
         if len(v) >= MIN_RECORDS:
             table[sid] = _median(v)
     return table
+
+
+def step_plan(records):
+    """The typical step order of a start: [{"id", "dur"}] for every id seen
+    in at least 3 complete records, ordered by the median index of the id's
+    first occurrence among the record's unique ids (ties: larger median
+    remaining from remaining_table, then the id). dur = median over the
+    records of the id's summed dur in the record. [] under 3 records."""
+    idx, durs = {}, {}
+    for rec in records:
+        if not _complete(rec):
+            continue
+        order, sums = [], {}
+        for st in rec["steps"]:
+            if not isinstance(st, dict):
+                continue
+            sid = str(st.get("id"))
+            try:
+                d = float(st.get("dur") or 0.0)
+            except (TypeError, ValueError):
+                d = 0.0
+            if not math.isfinite(d):
+                d = 0.0
+            if sid not in sums:
+                order.append(sid)
+                sums[sid] = 0.0
+            sums[sid] += d
+        for i, sid in enumerate(order):
+            idx.setdefault(sid, []).append(i)
+            durs.setdefault(sid, []).append(sums[sid])
+    rems = remaining_table(records)
+    plan = []
+    for sid, ii in idx.items():
+        if len(ii) < MIN_RECORDS:
+            continue
+        rem = rems.get(sid)
+        plan.append(((_median(ii), -rem if rem is not None else math.inf,
+                      sid), {"id": sid, "dur": round(_median(durs[sid]), 1)}))
+    plan.sort(key=lambda kv: kv[0])
+    return [p for _, p in plan]
+
+
+def _safe_value(v):
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else str(v)
+    return str(v)
+
+
+def _safe_values(values):
+    """A copy of a step's values with only JSON-safe scalars."""
+    if not isinstance(values, dict):
+        return {}
+    return dict((str(k), _safe_value(v)) for k, v in values.items())
 
 
 def _truthy(v):
@@ -266,6 +352,14 @@ class StartReport:
         self._begun = False        # the open record was opened by begin()
         self._shown = False        # a countdown line is on the screen
         self._countdown_on = True
+        # FG7b live progress: the step plan, the begun record's wall times,
+        # and the published (never changed in place) status values
+        self.plan = []
+        self._started = None
+        self._step_started = None
+        self._remaining = None
+        self._progress = {}
+        self._publish()
         self.printer.register_event_handler("klippy:ready", self._ready)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
@@ -307,6 +401,7 @@ class StartReport:
             self._say("start report: could not write %s: %s" % (self.path, e))
 
     def _open(self, now, values):
+        self._started = self._step_started = self._remaining = None
         self.record = {"kind": "start", "time": self._now_iso(),
                        "file": self._filename(),
                        "values": {str(k).lower(): v
@@ -328,8 +423,11 @@ class StartReport:
                 self._append(rec)
             self._open(self.reactor.monotonic(), values)
             self._begun = True
+            self._started = self._step_started = _wall()
+            self._remaining = self.table.get("_total")
         except Exception:
             logging.exception("start_report: begin failed")
+        self._publish()
         total = self.table.get("_total")
         if total is not None:
             self._m117("Start: ~%d min" % max(1, math.ceil(total / 60.0)))
@@ -347,9 +445,26 @@ class StartReport:
                 "msg": msg or "",
                 "values": {str(k).lower(): v for k, v in values.items()}})
             self.last_t = now
+            if self._begun:
+                # the table knows the time left after an id's first report;
+                # after a repeat (a retried touch) or an id it lacks, the
+                # previous estimate runs on, so the countdown never jumps up
+                # or goes blank
+                wall, sid = _wall(), str(step_id)
+                first = sum(1 for s in self.record["steps"]
+                            if s.get("id") == sid) == 1
+                rem = self.table.get(sid) if first else None
+                if (rem is None and self._remaining is not None
+                        and self._step_started is not None):
+                    rem = max(0.0, self._remaining
+                              - (wall - self._step_started))
+                self._step_started = wall
+                self._remaining = rem
         except Exception:
             logging.exception("start_report: step failed")
+            self._publish()
             return
+        self._publish()
         if self._begun:
             rem = self.table.get(str(step_id))
             if rem is not None:
@@ -362,6 +477,7 @@ class StartReport:
         self._shown = self._begun = False
         try:
             rec, self.record = self.record, None
+            self._publish()
             if rec is None:
                 return []
             block = format_block(rec)
@@ -369,6 +485,7 @@ class StartReport:
         except Exception:
             logging.exception("start_report: end failed")
             self.record = None
+            self._publish()
             return []
         self._learn(rec)
         return block
@@ -379,8 +496,61 @@ class StartReport:
             if _complete(rec):
                 self.history = (self.history + [rec])[-HISTORY_MAX:]
                 self.table = remaining_table(self.history)
+                self.plan = step_plan(self.history)
         except Exception:
             logging.exception("start_report: countdown table failed")
+
+    # FG7b live progress ------------------------------------------------------
+    def _current_step(self):
+        """The planned step expected to run now (None: no BEGIN, no plan or
+        nothing left)."""
+        if self.record is None or not self._begun:
+            return None
+        plan_ids = [p["id"] for p in self.plan]
+        if not plan_ids:
+            return None
+        reported = [str(s.get("id")) for s in self.record["steps"]]
+        if not reported:
+            return plan_ids[0]
+        pos = -1
+        for sid in reversed(reported):
+            if sid in plan_ids:
+                pos = plan_ids.index(sid)
+                break
+        done = set(reported)
+        for sid in plan_ids[pos + 1:]:
+            if sid not in done:
+                return sid
+        return None
+
+    def _publish(self):
+        """Build the status progress values afresh (new objects: a status
+        handed out before is never changed). Never raises."""
+        empty = {"started": None, "step": None, "step_started": None,
+                 "steps": [], "plan": [], "expected_total": None,
+                 "remaining": None}
+        try:
+            rec = self.record
+            if rec is None:
+                self._progress = empty
+                return
+            steps = [{"id": str(s.get("id")), "msg": str(s.get("msg") or ""),
+                      "dur": float(s.get("dur") or 0.0),
+                      "values": _safe_values(s.get("values"))}
+                     for s in rec["steps"] if isinstance(s, dict)]
+            begun = self._begun and self._started is not None
+            self._progress = {
+                "started": self._started if begun else None,
+                "step": self._current_step() if begun else None,
+                "step_started": self._step_started if begun else None,
+                "steps": steps,
+                "plan": [dict(p) for p in self.plan],
+                "expected_total": (self.table.get("_total") if begun
+                                   else None),
+                "remaining": self._remaining if begun else None}
+        except Exception:
+            logging.exception("start_report: progress status failed")
+            self._progress = empty
 
     def _m117(self, text):
         """Show text on the screen (a bare M117 for ""); the first failure
@@ -425,8 +595,10 @@ class StartReport:
                              "start countdown off")
             self.history = load_history(self.path)
             self.table = remaining_table(self.history)
+            self.plan = step_plan(self.history)
         except Exception:
             logging.exception("start_report: start history not loaded")
+        self._publish()
 
     def _bed_timer(self, eventtime):
         try:
@@ -499,10 +671,12 @@ class StartReport:
             mem = {"age_min": (eventtime - s["time"]) / 60.0,
                    "target": s["target"], "points": s["points"],
                    "readings": s["readings"], "stable": stable}
-        return {"open": self.record is not None,
-                "bed_stable_since": self.bed_stable_since,
-                "soak_memory": mem,
-                "today": datetime.date.today().isoformat()}
+        st = {"open": self.record is not None,
+              "bed_stable_since": self.bed_stable_since,
+              "soak_memory": mem,
+              "today": datetime.date.today().isoformat()}
+        st.update(self._progress)
+        return st
 
     # commands --------------------------------------------------------------
     def cmd_START_REPORT(self, gcmd):
