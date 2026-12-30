@@ -1,7 +1,7 @@
 From c987ffbb9af08264a54e6e017e6498b17e7f3423 Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:31:25 +0100
-Subject: [PATCH 2/7] K1 Max redesign: one family look, status bar, rail,
+Subject: [PATCH 2/8] K1 Max redesign: one family look, status bar, rail,
  Printer tab
 
 - Palette (bg #0A0E14, surface #161C24, amber accent #FFB300, cyan info,
@@ -10157,6 +10157,3 @@ index ae89fb8..f8f8a16 100644
  lv_color_t col(Colour c);
  // [theme] primary_colour / secondary_colour, the two accents a user has always
  // been able to set: "0x2196F3" (or "2196F3") -> colour, def when absent or
--- 
-2.56.1
-

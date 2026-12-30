@@ -1,7 +1,7 @@
 From 26761f1a3b8349304a32fc4a5283a471e58015ab Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 01:45:47 +0100
-Subject: [PATCH 7/7] Print-done photo: the design size when there is no layout
+Subject: [PATCH 7/8] Print-done photo: the design size when there is no layout
  to go by
 
 Without a display (qemu smoke, no framebuffer) the layout is 0x0 and the
@@ -25,6 +25,3 @@ index 68bfc55..b22be52 100644
    v.photo_h = v.photo_w * 9 / 16;
    lv_obj_set_size(v.photo_wait, v.photo_w, v.photo_h);
    v.name = K1::pretty_file(fname);
--- 
-2.56.1
-

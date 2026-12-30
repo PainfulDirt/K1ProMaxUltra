@@ -1,0 +1,99 @@
+From 42ab70c2ba9826e1ce4492e11ae9531f3077f176 Mon Sep 17 00:00:00 2001
+From: JablcQo <PainfulDirt@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:46:44 +0100
+Subject: [PATCH 8/8] Time left without the slicer's prepare time; power-on
+ preheat switch
+
+---
+ src/k1_panel.cpp           | 2 ++
+ src/k1_state.h             | 5 +++++
+ src/print_status_panel.cpp | 7 ++++++-
+ src/status_bar.cpp         | 7 ++++++-
+ 4 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/k1_panel.cpp b/src/k1_panel.cpp
+index 50ffdbf..288573f 100644
+--- a/src/k1_panel.cpp
++++ b/src/k1_panel.cpp
+@@ -22,6 +22,8 @@ struct SwitchInfo {
+ 
+ // the order START_PRINT works through them; the words are the Fluidd ones
+ const SwitchInfo SWITCHES[] = {
++  {"Power_On_Preheat", "Before the print", "Preheat at power-on",
++   "Heats the bed to 60 C when the printer is switched on; off after an hour without a print."},
+   {"Adaptive_Glass_Soak", "Before the print", "Glass soak",
+    "Waits until the heated glass bed stops moving; skipped when the bed was already stable."},
+   {"Chamber_Heat_Soak", "Before the print", "Chamber heat soak",
+diff --git a/src/k1_state.h b/src/k1_state.h
+index 7f6daff..86c8a72 100644
+--- a/src/k1_state.h
++++ b/src/k1_state.h
+@@ -5,6 +5,7 @@
+ // status bar, the home print card and the Printer tab. Everything here copies
+ // under State's lock (State::peek) and never inserts into the state.
+ 
++#include <atomic>
+ #include "state.h"
+ 
+ #include <string>
+@@ -39,6 +40,10 @@ inline bool klippy_ready() {
+ }
+ // "1h 05m", "12m", "45s"
+ std::string short_duration(double seconds);
++
++// seconds left by the slicer's estimate, -1 = no estimate (set by the print
++// status, shown by the status bar too)
++extern std::atomic<int> slicer_left;
+ // _MAINTENANCE's items that are due now (labels), from maint_hours and the
+ // counted print hours; a never-marked item counts as due. `known` is false
+ // when the macro is not there (an older config).
+diff --git a/src/print_status_panel.cpp b/src/print_status_panel.cpp
+index a675b5d..3aac151 100644
+--- a/src/print_status_panel.cpp
++++ b/src/print_status_panel.cpp
+@@ -270,6 +270,7 @@ void PrintStatusPanel::reset() {
+   elapsed.update_label("0s");
+   time_left.update_label("...");
+   estimated_time_s = 0;
++  K1::slicer_left = -1;
+ 
+   auto v = State::get_instance()->get_data("/printer_state/configfile/config/extruder/filament_diameter"_json_pointer);
+   filament_diameter = v.is_null() ? 1.750 : std::stod(v.template get<std::string>());
+@@ -588,7 +589,11 @@ void PrintStatusPanel::handle_callback(lv_event_t *event) {
+ }
+ 
+ void PrintStatusPanel::update_time_progress(uint32_t time_passed) {
+-    int32_t remaining = estimated_time_s - time_passed;
++    // print_duration starts with the first extrusion, but the estimate may hold
++    // START_PRINT's time too (Orca's prepare time, START_PRINT PREP=)
++    const int32_t prep = static_cast<int32_t>(K1::stnum("/start_report/slicer_prep"));
++    int32_t remaining = static_cast<int32_t>(estimated_time_s) - prep - static_cast<int32_t>(time_passed);
++    K1::slicer_left = estimated_time_s > 0 && remaining >= 0 ? remaining : -1;
+     if (remaining < 0) {
+       // XXX: better estimate
+       time_left.update_label("...");
+diff --git a/src/status_bar.cpp b/src/status_bar.cpp
+index 44daf55..15ea558 100644
+--- a/src/status_bar.cpp
++++ b/src/status_bar.cpp
+@@ -27,6 +27,8 @@ std::vector<std::string> K1::maintenance_due(bool *known) {
+   return due;
+ }
+ 
++std::atomic<int> K1::slicer_left{-1};
++
+ std::string K1::short_duration(double s) {
+   if (s < 0 || std::isnan(s)) return "-";
+   const long t = static_cast<long>(s + 0.5);
+@@ -124,7 +126,10 @@ void StatusBar::refresh() {
+     if (m.empty()) {
+       const std::string f = K1::pretty_file(K1::ststr("/print_stats/filename"));
+       m = f;
+-      if (progress > 0.02 && duration > 60) {
++      const int left = K1::slicer_left;
++      if (left >= 0 && duration > 0) {
++        m = fmt::format("{} left  |  {}", K1::short_duration(left), f);
++      } else if (progress > 0.02 && duration > 60) {
+         m = fmt::format("{} left  |  {}", K1::short_duration(duration * (1 - progress) / progress), f);
+       }
+     }

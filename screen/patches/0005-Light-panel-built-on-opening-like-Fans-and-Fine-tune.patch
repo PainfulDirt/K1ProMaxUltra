@@ -1,7 +1,7 @@
 From ae28d9e747b2d696681e252b65ab018989fdd278 Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:36:20 +0100
-Subject: [PATCH 5/7] Light panel built on opening, like Fans and Fine tune
+Subject: [PATCH 5/8] Light panel built on opening, like Fans and Fine tune
 
 The LED list and the single-LED state (the Light tile's icon and toggle)
 are kept without the widgets; single-LED mode is decided from the list
@@ -296,6 +296,3 @@ index d076b66..88a4224 100644
    std::string single_led_id;
    bool single_led_is_output_pin{false};
    double single_led_last_value{0.0};
--- 
-2.56.1
-

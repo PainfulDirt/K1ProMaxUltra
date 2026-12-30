@@ -362,6 +362,9 @@ class StartReport:
         self._step_started = None
         self._remaining = None
         self._progress = {}
+        # seconds of the slicer's estimate that are preparation (START_PRINT
+        # PREP=); kept through the print: the screen takes them off
+        self.slicer_prep = 0.0
         self._publish()
         self.printer.register_event_handler("klippy:ready", self._ready)
         gcode = self.printer.lookup_object("gcode")
@@ -425,6 +428,11 @@ class StartReport:
                 rec["aborted"] = True
                 self._append(rec)
             self._open(self.reactor.monotonic(), values)
+            try:
+                prep = float(values.get("prep") or 0.0)
+            except (TypeError, ValueError):
+                prep = 0.0
+            self.slicer_prep = prep if 0.0 <= prep < 86400.0 else 0.0
             self._begun = True
             self._started = self._step_started = _wall()
             self._remaining = self.table.get("_total")
@@ -677,7 +685,8 @@ class StartReport:
         st = {"open": self.record is not None,
               "bed_stable_since": self.bed_stable_since,
               "soak_memory": mem,
-              "today": datetime.date.today().isoformat()}
+              "today": datetime.date.today().isoformat(),
+              "slicer_prep": self.slicer_prep}
         st.update(self._progress)
         return st
 

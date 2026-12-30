@@ -115,8 +115,10 @@ class Fg5Tests(unittest.TestCase):
         self.assertEqual(live, [])
         self.assertIn("#runout_distance: <length>", text)
         self.assertIn("#[filament_switch_sensor", text)
-        self.assertFalse(any(s.startswith("filament_switch_sensor")
-                             for s in tuning.sections()))
+        # only the DXC extruder's own sensor; the rear one's block stays commented
+        self.assertEqual([s for s in tuning.sections()
+                          if s.startswith("filament_switch_sensor")],
+                         ["filament_switch_sensor dxc"])
 
 
 if __name__ == "__main__":

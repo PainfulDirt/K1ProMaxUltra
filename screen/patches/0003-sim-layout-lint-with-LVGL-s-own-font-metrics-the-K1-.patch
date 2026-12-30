@@ -1,7 +1,7 @@
 From c5605076c1f6c71f52a883c6cbd92648e9568f7f Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:30:56 +0100
-Subject: [PATCH 3/7] sim: layout lint with LVGL's own font metrics, the K1's
+Subject: [PATCH 3/8] sim: layout lint with LVGL's own font metrics, the K1's
  dpi
 
 "lint <file>" walks every visible label of the frame and measures its text
@@ -422,6 +422,3 @@ index c519de1..9220176 100644
    } else if (cmd == "wait") {
      int ms = 0;
      in >> ms;
--- 
-2.56.1
-

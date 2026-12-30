@@ -128,6 +128,7 @@ class World:
         total_layer = meta.get("layer_count") or 1666
         est = meta.get("estimated_time") or 19534
         dur = est * progress
+        s["start_report"]["slicer_prep"] = float(os.environ.get("FAKE_PREP", 0))
         s["print_stats"].update({"state": "printing", "filename": self.PRINT_FILE,
                                  "print_duration": dur, "total_duration": dur + 905,
                                  "filament_used": 9100.0 * progress, "message": "",

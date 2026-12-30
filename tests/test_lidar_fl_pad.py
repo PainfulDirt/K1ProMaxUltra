@@ -71,20 +71,24 @@ class PadTests(unittest.TestCase):
         self.in_order(tail, [
             "G0 X140.000 Y92.000", "G0 Z0.300", "M109 S220", "G0 Z0.500",
             "G1 E8.00", "G1 X160.000 Y92.000 E20.000", "G1 E-0.50",
-            "G0 X150.000 Y92.000", "G0 Z3.000", "G0 X150.000 Y150.000",
+            "G0 X170.000 Y92.000", "G0 Z3.000", "G0 X150.000 Y150.000",
             "RESTORE_GCODE_STATE NAME=_fl_after MOVE=1", "G1 E0.50"])
         # hot only over the pad
         self.assertFalse([l for l in L[:L.index("SCAN")]
                           if l.startswith("M109")], L)
         self.assertEqual(len([l for l in L if l.startswith("M109")]), 1)
 
-    def test_wipe_over_the_pad_at_the_purge_height(self):
+    def test_ends_like_the_start_purge(self):
+        # one way only: a fast move on past the end snaps the string. Never
+        # back over the line (2026-12-23, seen by the user: the nozzle
+        # ploughed through the hot plastic it had just laid)
         L = self.after()
         i = L.index("G1 X160.000 Y92.000 E20.000 F144")
-        j = next(k for k in range(i, len(L))
-                 if L[k].startswith("G0 X150.000 Y92.000"))
-        # no lift between the line's end and the wipe back over it
-        self.assertFalse([l for l in L[i:j] if " Z" in l], L[i:j + 1])
+        self.assertTrue(L[i + 1].startswith("G1 E-0.50"), L[i:])
+        self.assertEqual(L[i + 2], "G0 X170.000 Y92.000 F%.0f"
+                         % (self.lidar.speed * 60.0))
+        j = next(k for k in range(i, len(L)) if L[k].startswith("G0 Z"))
+        self.assertFalse([l for l in L[i + 3:j] if " X" in l], L[i:j + 1])
 
     def test_no_room_heats_as_before(self):
         self.lidar._check_reach = Recorder(raises=command_error("no reach"))

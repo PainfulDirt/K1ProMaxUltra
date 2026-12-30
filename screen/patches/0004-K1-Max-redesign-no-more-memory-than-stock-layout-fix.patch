@@ -1,7 +1,7 @@
 From 9666f5bc021bde6c5cfc50d112935225e72d4ecc Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:30:56 +0100
-Subject: [PATCH 4/7] K1 Max redesign: no more memory than stock, layout fixes
+Subject: [PATCH 4/8] K1 Max redesign: no more memory than stock, layout fixes
  from the lint
 
 Memory (live heap in the simulator at or below the stock build's):
@@ -1311,6 +1311,3 @@ index 8f89c18..aa46bd8 100644
  };
  
  #endif  // __STATUS_BAR_H__
--- 
-2.56.1
-

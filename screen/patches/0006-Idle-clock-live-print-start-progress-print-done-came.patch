@@ -1,7 +1,7 @@
 From e4255ed0b0a9ef1174f480a22cd7c24b3d8c00c3 Mon Sep 17 00:00:00 2001
 From: JablcQo <PainfulDirt@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 01:34:37 +0100
-Subject: [PATCH 6/7] Idle clock, live print-start progress, print-done camera
+Subject: [PATCH 6/8] Idle clock, live print-start progress, print-done camera
  photo
 
 - k1_clock: after [k1max] clock_after_sec (default 180, 0 = off) idle and
@@ -4041,6 +4041,3 @@ index 0404c2f..a675b5d 100644
    std::string header = m;
    if (pending) {
      if (header.empty()) header = "Print start running";
--- 
-2.56.1
-

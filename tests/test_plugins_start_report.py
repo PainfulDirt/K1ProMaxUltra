@@ -277,6 +277,20 @@ class TestProgressStatus(unittest.TestCase):
         r.reactor.advance(secs)
         self.wall[0] += secs
 
+    def test_slicer_prep_stays_through_the_print(self):
+        r = self.rig()
+        self.assertEqual(self.status(r)["slicer_prep"], 0.0)
+        r.sr.begin(prep=600.0)
+        self.assertEqual(self.status(r)["slicer_prep"], 600.0)
+        r.sr.step("purge")
+        r.sr.end()
+        self.assertEqual(self.status(r)["slicer_prep"], 600.0)
+        for bad in ("", "x", -5, 1e9, float("nan")):
+            r.sr.begin(prep=bad)
+            self.assertEqual(self.status(r)["slicer_prep"], 0.0, bad)
+        r.sr.begin()        # a file without PREP=
+        self.assertEqual(self.status(r)["slicer_prep"], 0.0)
+
     def test_step_plan_order_and_dur(self):
         mod = load("start_report")
         plan = mod.step_plan(plan_history())

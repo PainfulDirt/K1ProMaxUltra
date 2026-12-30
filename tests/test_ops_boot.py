@@ -35,6 +35,7 @@ class BootTest(unittest.TestCase):
         for p in ("lidar-bridge.py", "lidar-direct.py"):
             fr.write(fr.custom(p).replace(fr.root, ""), "# daemon\n")
         fr.stub("check-updates", path=self.cpath("check-updates.sh"))
+        fr.stub("power-on", path=self.cpath("power-on.sh"))
         fr.stub("lidar-start", path=self.cpath("lidar-start.sh"))
         fr.stub("ip", 'case "$*" in *"addr show"*) cat "%s" 2> /dev/null ;; '
                 'esac\nexit 0' % fr.path("/fake/eth0"))
@@ -306,6 +307,11 @@ class TestAll(BootTest):
             time.sleep(0.1)
         self.assertEqual(self.fr.calls("check-updates"), ["--boot"])
         self.assertEqual(self.fr.calls("lidar-start"), [""])
+        for _ in range(50):
+            if self.fr.calls("power-on"):
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.fr.calls("power-on"), [""])
 
     def test_usage(self):
         self.assertEqual(self.boot("bogus").returncode, 2)

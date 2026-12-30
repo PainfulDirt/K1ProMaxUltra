@@ -26,6 +26,7 @@
 | `Purge_Check` | off | on: the purge is a solid patch measured by the LiDAR (`LIDAR_PURGE_CHECK`, report only) |
 | `LiDAR_Mesh` | off (here on) | on: START_PRINT meshes with the LiDAR instead of the Microprobe, ~12 min faster, same first layer (see [lidar.md](lidar.md#bed-mesh)); the Microprobe takes over when the LiDAR can't |
 | `LiDAR_Camera` | off | on: the LiDAR's IR camera is a second webcam in Fluidd (see [lidar.md](lidar.md#status-camera-and-stream-mode)); off hides it and keeps the fill light off |
+| `Power_On_Preheat` | on | the bed heats to 60 °C when the printer is switched on (not after a Klipper restart), so the first print starts sooner; off again after 60 min without a print |
 | `Phase_Correction` | on | phase correction (klipper-phase-correction, when installed) on or off. A change during a print applies after it. Needs a profile: see [maintenance.md](maintenance.md#phase-correction) |
 
 Notifications are not in this panel: `NOTIFY_ENABLE ENABLE=1` switches them on (off in a fresh install, on here). See [pi.md](pi.md#notifications).

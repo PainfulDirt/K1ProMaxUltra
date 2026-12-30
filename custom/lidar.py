@@ -6668,8 +6668,9 @@ class Lidar:
     def _fl_prime(self, p, lift, retract, target):
         """Hot again and primed on the pad after the first-layer scan, like
         the start purge: heated low over the plate, refilled (retract + tip
-        mm in place), a purge line, a short retract and a wipe back over the
-        line (a string stays in it). Called lifted. target 0: no heating."""
+        mm in place), a purge line, a short retract and a fast move on past
+        its end (snaps the string; never back over the hot line). Called
+        lifted. target 0: no heating."""
         run = self.gcode.run_script_from_command
         run("G90\nG0 X%.3f Y%.3f F%.0f" % (p["x0"], p["y0"],
                                           self.speed * 60.0))
@@ -6682,9 +6683,8 @@ class Lidar:
         if p["purge"] > 0:
             run("G1 X%.3f Y%.3f E%.3f F%.0f" % (p["x1"], p["y1"], p["purge"],
                                                 p["feed"]))
-        run("G1 E-%.2f F2100\nG0 X%.3f Y%.3f F6000\nG90\nG0 Z%.3f F600" % (
-            self.FL_PRIME_RETRACT, (p["x0"] + p["x1"]) / 2.0,
-            (p["y0"] + p["y1"]) / 2.0, lift))
+        run("G1 E-%.2f F2100\nG0 X%.3f Y%.3f F%.0f\nG90\nG0 Z%.3f F600" % (
+            self.FL_PRIME_RETRACT, p["fx"], p["fy"], self.speed * 60.0, lift))
 
     FL_FINAL_A2 = ("First-layer check: not run at the end of a multi-layer"
                    " print (layer 2 never called _FIRST_LAYER_AFTER)")

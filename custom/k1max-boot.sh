@@ -288,6 +288,8 @@ do_cron() {
 do_bg() {
     # check-updates.sh --boot waits 10 minutes and for NTP itself
     sh "$C/check-updates.sh" --boot > /dev/null 2>&1 &
+    # bed preheat after switching on, once Klipper is ready
+    sh "$C/power-on.sh" > /dev/null 2>&1 &
     # LiDAR: keep it powered and start the open driver for lidar.py
     sh "$C/lidar-start.sh" > /dev/null 2>&1 &
     return 0
