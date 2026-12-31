@@ -13,7 +13,7 @@ Check these once on a new printer, in this order (least risky first), in standby
 | 3 TBL gate | passed 2026-12-21 |
 | 4 Hotend fan and guard | passed 2026-12-21: ~8000 rpm, `min_rpm` set to 4000 |
 | 5 keep_out seam | passed 2026-12-21 |
-| 6 Screws and knob direction | positions confirmed; the direction (`cw_raises`) is **open** |
+| 6 Screws and knob direction | passed 2026-12-31: tightening lowers the corner, `cw_raises: False` |
 | 7 Runout distance | **open** |
 | 8 MPC from cold | **open** |
 | 9 Layer wrapper | **open** |

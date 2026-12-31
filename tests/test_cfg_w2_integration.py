@@ -45,7 +45,7 @@ class SectionTests(unittest.TestCase):
             "screw2": "278, 23", "screw2_name": "front right",
             "screw3": "248, 272", "screw3_name": "rear right",
             "screw4": "48, 272", "screw4_name": "rear left",
-            "pitch": "0.7", "cw_raises": "True", "deadband": "0.02",
+            "pitch": "0.7", "cw_raises": "False", "deadband": "0.02",
             "advise_above": "0.15", "min_prints": "3", "history": "30",
             "min_span": "120", "max_error": "0.05", "jump": "0.08",
             "touch_passes": "2", "touch_samples": "3",
@@ -122,7 +122,7 @@ class PluginLoadTests(unittest.TestCase):
                          [(19.0, 23.0), (278.0, 23.0), (248.0, 272.0),
                           (48.0, 272.0)])
         self.assertEqual((bs.pitch, bs.cw_raises, bs.advise_above,
-                          bs.touch_z), (0.7, True, 0.15, 3.0))
+                          bs.touch_z), (0.7, False, 0.15, 3.0))
         self.assertIsNone(bs.z_screws)
 
     def test_hotend_guard_loads(self):

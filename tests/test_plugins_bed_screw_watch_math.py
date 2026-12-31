@@ -65,7 +65,8 @@ class MathTest(unittest.TestCase):
             self.bs.fit_plane(few)
 
     def test_saved_mesh_numbers(self):
-        params, rows = read_mesh(os.path.join(ROOT, "printer.cfg.save_config"))
+        params, rows = read_mesh(os.path.join(
+            ROOT, "tests", "fixtures", "bed_mesh_12x12.cfg"))
         pts = self.bs.mesh_points(params, rows)
         self.assertEqual(len(pts), 144)
         fit = self.bs.fit_plane(pts)
