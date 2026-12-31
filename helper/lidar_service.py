@@ -234,6 +234,8 @@ class Service:
         self.skew = {}
         # SHAPER_CALIBRATE (custom/shaper_remote.py): the running job
         self.shaper = None
+        # CHOPPER_TUNE (custom/chopper_tune.py): the running job
+        self.chopper = None
         # LIDAR_XY_CHECK: the running job (lidar_xycheck.Job)
         self.xy = None
         self.lock = threading.Lock()
@@ -314,6 +316,22 @@ class Service:
             import lidar_shaper
             self.shaper = lidar_shaper.ShaperJob(self.data_dir)
             return {"ok": True}
+        if cmd == "chop_begin":
+            if not self.raw_files:       # --profile k1
+                return {"ok": False, "error": "the service runs on the K1"}
+            import numpy  # noqa: F401  (missing: refused before any move)
+            import lidar_chopper
+            self.chopper = lidar_chopper.ChopperJob(self.data_dir)
+            return {"ok": True}
+        if cmd in ("chop_data", "chop_score", "chop_save", "chop_end"):
+            job = self.chopper
+            if job is None:
+                return {"ok": False, "error": "no chopper job here"}
+            if cmd == "chop_end":
+                self.chopper = None      # memory back
+                return {"ok": True}
+            return {"chop_data": job.data, "chop_score": job.score,
+                    "chop_save": job.save}[cmd](req)
         if cmd == "phase_begin":
             if not self.raw_files:       # --profile k1
                 return {"ok": False, "error": "the service runs on the K1"}

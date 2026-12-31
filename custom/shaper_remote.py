@@ -130,9 +130,10 @@ class Channel:
 class Stream:
     """The accelerometer client of one sweep: batches to the service."""
 
-    def __init__(self, chan, name):
+    def __init__(self, chan, name, cmd="shaper_data"):
         self.chan = chan
         self.name = name
+        self.cmd = cmd
         self.done = False
         self.error = None
         self.count = 0
@@ -149,7 +150,7 @@ class Stream:
             self.lost = msg.get("overflows", 0)
             self.count += len(data)
             self.chan.feed({
-                "cmd": "shaper_data", "axis": self.name,
+                "cmd": self.cmd, "axis": self.name,
                 "t": base64.b64encode(t.tobytes()).decode(),
                 "a": base64.b64encode(a.tobytes()).decode()})
         except Exception as e:

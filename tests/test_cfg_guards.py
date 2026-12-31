@@ -12,7 +12,8 @@ cfg = load_cfg(*CFG_FILES)
 
 GUARDED = ["ADAPTIVE_GLASS_SOAK", "NOZZLE_DEEP_CLEAN", "TRUE_ZERO_TOUCH",
            "CHAMBER_HEAT_SOAK", "LIDAR_MESH_CALIBRATION", "MESH_BENCHMARK_RUN",
-           "LIDAR_XY_CHECK_RUN"]
+           "LIDAR_XY_CHECK_RUN", "NOZZLE_GROWTH_RUN",
+           "CHOPPER_TUNE_RUN"]
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
@@ -45,7 +46,8 @@ class GuardTests(unittest.TestCase):
                                    "toolhead": {"homed_axes": ""}})
             for name in ("ADAPTIVE_GLASS_SOAK", "NOZZLE_DEEP_CLEAN",
                          "TRUE_ZERO_TOUCH", "MESH_BENCHMARK_RUN",
-                         "LIDAR_MESH_CALIBRATION", "LIDAR_XY_CHECK_RUN"):
+                         "LIDAR_MESH_CALIBRATION", "LIDAR_XY_CHECK_RUN",
+                         "NOZZLE_GROWTH_RUN", "CHOPPER_TUNE_RUN"):
                 with self.subTest(macro=name, state=state):
                     L = render(cfg, "gcode_macro " + name, p).lines
                     self.assertEqual(L[0], "G28")
@@ -61,6 +63,25 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(L), 1)
         self.assertTrue(L[0].startswith(
             "RESPOND TYPE=error MSG=\"LIDAR_MESH_CALIBRATION: AXIS=X or AXIS=Y"))
+
+    def test_nozzle_growth_wipes_first_and_restores_the_heaters(self):
+        p = make_printer(cfg, {"extruder": {"target": 0.0},
+                               "heater_bed": {"target": 0.0}})
+        L = [l.strip() for l in render(cfg, "gcode_macro NOZZLE_GROWTH_RUN", p,
+                                       {"SOAK": "30"}).lines]
+        self.assertEqual(L, [
+            "M190 S60.0", "_NOZZLE_TO_TEMP TEMP=150",
+            "_TOUCH_NOZZLE_WIPE TEMP=220.0",
+            "NOZZLE_GROWTH_CALIBRATE SOAK=30", "M140 S0.0", "M104 S0.0"])
+
+    def test_chopper_tune_passes_its_parameters(self):
+        run = "gcode_macro CHOPPER_TUNE_RUN"
+        p = make_printer(cfg)
+        self.assertEqual([l.strip() for l in render(cfg, run, p).lines],
+                         ["CHOPPER_TUNE MOTOR=BOTH"])
+        self.assertEqual(render(cfg, run, p, {
+            "MOTOR": "a", "SPEEDS": "46,70"}).lines[-1].strip(),
+            "CHOPPER_TUNE MOTOR=A SPEEDS=46,70")
 
     def test_xy_check_meshes_first_and_passes_its_parameters(self):
         run = "gcode_macro LIDAR_XY_CHECK_RUN"

@@ -50,6 +50,8 @@ Pellcorp's older **Bed_Warp_Stabilisation** (a fixed timer after the bed reaches
 | `BELTS_SHAPER_CALIBRATION` | measures both belts and draws the comparison |
 | `LIDAR_MESH` | a LiDAR bed mesh now: see [lidar.md](lidar.md#bed-mesh) |
 | `MESH_BENCHMARK_RUN` | compares all mesh methods on a hot plate |
+| `CHOPPER_TUNE_RUN` | `MOTOR=A\|B\|BOTH`: tries other driver settings of the X/Y motors and measures how much the head shakes, ~10 min per motor, clear plate; reports only: see [maintenance.md](maintenance.md#driver-settings) |
+| `NOZZLE_GROWTH_RUN` | cleans the nozzle and measures how much longer it gets per degree, ~15 min on the empty plate (best without filament): see [features.md](features.md#nozzle-growth) |
 | `LIDAR_XY_CHECK_RUN` | `MOTOR=A\|B\|BOTH`: photos of the empty plate show bad spots of an X/Y belt or a pulley out of true, ~11 min per motor: see [lidar.md](lidar.md#checking-the-xy-belts) |
 | `LIDAR_DRIVER` | restarts the LiDAR driver |
 | `CALIBRATE_NEXT_PRINT` | `WHAT=shaper\|twist\|heaters\|all`: marks a calibration as due, so it runs before the next print |
@@ -77,6 +79,8 @@ Typed in the console (some also have buttons).
 | `LIDAR_PURGE_CHECK` | measures the purge patch (±0.05 mm); report only when called from START_PRINT |
 | `LIDAR_LAYER_CHECK` | scans the tops at a layer: flags 0.5 mm low or 0.3 mm high, at most 60 s, report only. The layers are `variable_layers` of `_LIDAR_LAYER_CHECK` (`[]` = off), run from the slicer's `SET_PRINT_STATS_INFO CURRENT_LAYER=` |
 | `LIDAR_TREND` | writes `/var/lib/k1-lidar/trend.html` on the Pi; with the Pi's `trend` component it shows in Fluidd as `config/lidar/trend.html` |
+| `CHOPPER_TUNE_SAVE` | puts the better driver setting the last `CHOPPER_TUNE` found in `printer.cfg` (then `SAVE_CONFIG` and `PHASE_CORRECTION_CALIBRATE`) |
+| `NOZZLE_GROWTH` | shows the nozzle growth in use; `VALUE=<um per C>` sets it by hand, `VALUE=0` forgets it. `NOZZLE_GROWTH_CALIBRATE TEMPS=100,125,150,170 SOAK=60 SAVE=0` is the measurement of the button alone |
 | `FILAMENT_STATUS`, `FILAMENT_STORE_EXPORT` | the saved values per filament and nozzle; the export writes `filament_store_export.json` for the Orca presets. Keys are `<name>\|0.4`; old keys without `\|` count as the 0.4 nozzle. Saved flow is kept within 0.8-1.2 and the Z offset within ±0.15 mm |
 | `FILAMENT_ALIAS` | `NAME= TO=`: a filament uses the values saved for another; `NAME= REMOVE=1` ends it |
 | `LIDAR_PLATE NAME=` | the plate now on the bed (e.g. `textured_pei`): LiDAR calibrations are kept per plate. Without `NAME=` it lists them |

@@ -32,11 +32,14 @@
 #
 #   [filament_store]
 #
-#   FILAMENT_APPLY NAME=<slicer's name> [TYPE=<type>] [NOZZLE=<mm>] [CLEAR=1]
+#   FILAMENT_APPLY NAME=<slicer's name> [TYPE=<type>] [TEMP=<first layer C>]
+#                  [NOZZLE=<mm>] [CLEAR=1]
 #       START_PRINT's filament step: M221 (100 / flow factor; always set,
 #       Klipper keeps M221 across prints; S100 in the calibration print
 #       lidar_pa_flow_test.gcode), SET_GCODE_OFFSET Z (the learned offset when
-#       First_Layer_Learn is on, else 0), SET_PRESSURE_ADVANCE ... FORCE=1 when
+#       First_Layer_Learn is on, else the nozzle's growth up to TEMP
+#       (nozzle_growth, custom/nozzle_growth.py), at most 0.05 and never
+#       closer to the plate, else 0), SET_PRESSURE_ADVANCE ... FORCE=1 when
 #       a PA is saved, last_filament_name (the full key). One console line per
 #       value, and a "filament" step in the start report (with failed=[...]
 #       when a G-code line failed; that is also answered with "!!"). An empty
@@ -77,6 +80,8 @@ import time
 TEST_FILE = "lidar_pa_flow_test.gcode"
 FLOW_MIN, FLOW_MAX = 0.8, 1.2
 FL_Z_MAX = 0.15          # mm, the learned first-layer Z offset is kept within
+# the nozzle growth (custom/nozzle_growth.py): um per C, and what it may lift
+GROWTH_K_MAX, GROWTH_Z_MAX = 2.5, 0.05
 NOZZLE_SEP = "|"
 NOZZLE_DEFAULT = 0.4     # old keys without "|<nozzle>" are this nozzle's
 NOZZLE_MIN, NOZZLE_MAX = 0.1, 2.0
@@ -378,9 +383,24 @@ class FilamentStore:
             return " from %s (old key, 0.4 nozzle)" % (src,)
         return ""
 
-    def _plan(self, key, in_test):
+    def _growth(self, temp):
+        """The Z offset (mm, never negative) for a first layer at temp, from
+        the measured nozzle growth (custom/nozzle_growth.py): the touch is at
+        150 C and a hotter nozzle is longer. Only what is hotter than the
+        temperature z_offset was tuned at counts."""
+        g = self._vars().get("nozzle_growth")
+        if not isinstance(g, dict):
+            return 0.0, 0.0, 0.0
+        k, ref = _num(g.get("k")), _num(g.get("ref"))
+        if k is None or ref is None or not 0.0 < k <= GROWTH_K_MAX:
+            return 0.0, 0.0, 0.0
+        z = _clamp(k * (temp - ref) / 1000.0, 0.0, GROWTH_Z_MAX)
+        return round(z, 3), k, ref
+
+    def _plan(self, key, in_test, temp=0.0):
         """What START_PRINT applies for key: dict with the G-code lines
-        (script), the console lines (say) and the values."""
+        (script), the console lines (say) and the values. temp: the first
+        layer's nozzle temperature (0 = not known)."""
         script, say = [], []
         # first-layer Z offset (also the z the flow entry is corrected to)
         zv, zsrc, zhow = self.lookup("fl_zoffset", key)
@@ -432,8 +452,15 @@ class FilamentStore:
                 say.append("Flow %.3f%s for %s%s%s: M221 S%.1f" % (
                     f, f_clamped or "", key, self._from(key, fsrc, fhow),
                     detail, s))
-        # Z offset
-        if self._learn_on():
+        # Z offset: the learned one (the nozzle's growth is in it: it was
+        # learned hot), else the growth alone
+        learn = self._learn_on()
+        grown, k, ref = self._growth(temp)
+        if grown and not (learn and z_saved is not None):
+            z = grown
+            say.append("First layer: Z offset %+.3f for %.0fC (nozzle growth"
+                       " %.2f um per C above %.0fC)" % (z, temp, k, ref))
+        elif learn:
             z = z_saved if z_saved is not None else 0.0
             if zv is None:
                 say.append("First layer: nothing saved for %s (Z offset "
@@ -485,11 +512,12 @@ class FilamentStore:
         name = gcmd.get("NAME", "")
         ftype = gcmd.get("TYPE", "")
         self.cur_nozzle = self._parse_nozzle(gcmd, gcmd.get("NOZZLE", ""))
+        temp = _num(gcmd.get("TEMP", ""), 0.0)
         key = self.key(name, ftype)
         state, filename = self._print_state()
         in_test = state in ("printing", "paused") and filename == TEST_FILE
         try:
-            plan = self._plan(key, in_test)
+            plan = self._plan(key, in_test, temp)
         except Exception as e:
             logging.exception("filament_store: plan failed")
             gcmd.respond_info("Filament: could not read the saved values for "

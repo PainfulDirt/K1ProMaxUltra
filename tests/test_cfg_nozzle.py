@@ -182,6 +182,13 @@ class FilamentApplyNozzleTests(unittest.TestCase):
                 self.assertTrue(self.apply_line(
                     sec, {"nozzle_diameter": 0.25}).endswith("NOZZLE=0.2"))
 
+    def test_filament_apply_gets_the_first_layer_temperature(self):
+        # for the nozzle growth (custom/nozzle_growth.py)
+        L = lines("gcode_macro _SAF_START_PRINT_AFTER_BED_MESH", printer({}),
+                  {"FILAMENT_NAME": "PETG", "EXTRUDER_TEMP": "250"})
+        self.assertIn(" TEMP=250.0 ", [l for l in L if l.startswith(
+            "FILAMENT_APPLY")][0])
+
 
 if __name__ == "__main__":
     unittest.main()

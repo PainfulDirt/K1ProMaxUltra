@@ -32,6 +32,14 @@ After that the nozzle stays at 150 °C until the touch. It is cleaned again befo
 
 Then the nozzle taps the bed at the mesh zero point, and that contact becomes Z=0. A bad tap (Kalico's tap quality) cleans again on its own. The Microprobe checks the result: a touch that reads early gets one more clean and touch, and after that START_PRINT falls back to the Microprobe's Z instead of trusting it.
 
+## Nozzle growth
+
+**Problem:** the nozzle touches the bed at 150 °C (hotter would mark the plate) but prints at 210-250 °C, and a hot nozzle is longer.
+
+`NOZZLE_GROWTH_RUN` ([custom/nozzle_growth.py](../custom/nozzle_growth.py)) cleans the nozzle and touches the plate at 100, 125, 150 and 170 °C and back down again. The Microprobe touches the same spot each time, so what the bed does meanwhile drops out; a line through the differences is the growth per degree. A run that doesn't fit a line (plastic on the nozzle) isn't saved. ~15 min on an empty plate, best without filament. Measure again after changing the nozzle or the hotend.
+
+From then on a first layer hotter than `reference_temp` (220 °C, where `z_offset` of `[load_cell_probe]` is right) is lifted by the growth, at most 0.05 mm and never closer to the plate. A filament with a learned Z offset (`First_Layer_Learn`) keeps that one: it was learned with the hot nozzle, so the growth is already in it. `NOZZLE_GROWTH` shows what is in use. Not measured on this printer yet; other people found 0.5-1.1 µm per degree, 0.015-0.035 mm at 250 °C.
+
 ## Microprobe position and reach
 
 **Problem:** Where the Microprobe can reach.

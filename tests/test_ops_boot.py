@@ -16,9 +16,9 @@ OUR_CRON = ("0 4 * * * /usr/data/pellcorp-overrides/custom/check-updates.sh"
             " > /dev/null 2>&1")
 CLEANUP_CRON = ("30 * * * * /usr/data/pellcorp-overrides/custom/cleanup.sh"
                 " --daily > /dev/null 2>&1")
-PLUGINS = ("twist_touch keep_out lidar lidar_serial nozzle_wipe flush_monitor"
-           " probe_retry filament_store start_report bed_screw_watch hotend_guard"
-           " lidar_checks shaper_remote phase_remote").split()
+PLUGINS = ("twist_touch nozzle_growth keep_out lidar lidar_serial nozzle_wipe"
+           " flush_monitor probe_retry filament_store start_report bed_screw_watch hotend_guard"
+           " lidar_checks shaper_remote phase_remote chopper_tune").split()
 
 
 class BootTest(unittest.TestCase):
@@ -191,7 +191,7 @@ class TestCheck(BootTest):
         res = self.boot("check")
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertNotIn("FAIL", res.stdout)
-        self.assertIn("OK plugin links (14)", res.stdout)
+        self.assertIn("OK plugin links (16)", res.stdout)
 
     def test_check_finds_stale_link_and_changes_nothing(self):
         self.boot("links")

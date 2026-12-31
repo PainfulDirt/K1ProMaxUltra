@@ -3,7 +3,7 @@
 [← README](../README.md)
 
 - [Updates](#updates)
-- [Cleanup](#cleanup), [boot script](#boot-script), [phase correction](#phase-correction)
+- [Cleanup](#cleanup), [boot script](#boot-script), [phase correction](#phase-correction), [driver settings](#driver-settings)
 - [SSH](#ssh)
 - [Backups](#backups)
 
@@ -33,6 +33,12 @@ Once a day, the first hour the printer has nothing to do (`custom/cleanup.sh --d
 ## Phase correction
 
 `tuning.cfg` includes `/usr/data/k1max/phase_correction*.cfg`, which the boot script links only when klipper-phase-correction and Kalico's `motion_queuing` are installed. The profile isn't in git: make it with `PHASE_CORRECTION_CALIBRATE` (G28 first, bed clear). The `Phase_Correction` switch turns it on and off.
+
+## Driver settings
+
+`CHOPPER_TUNE_RUN` ([custom/chopper_tune.py](../custom/chopper_tune.py)) looks for the `driver_TBL`, `TOFF`, `HSTRT` and `HEND` the X and Y motors run smoothest with, measured with the accelerometer. It moves one motor at a time (the diagonals of a CoreXY printer), finds the two speeds where it hums most, tries about 130 settings there and then compares the winner with the present setting, turn and turn about, at 25-200 mm/s. ~10 min per motor, clear plate, the numbers are calculated on the Pi and kept in `/var/lib/k1-lidar/chopper/`.
+
+It only reports: afterwards the drivers have the old setting, X and Y are homed and phase correction is on again. When it says "better", `CHOPPER_TUNE_SAVE` and `SAVE_CONFIG` keep the setting; then run `PHASE_CORRECTION_CALIBRATE`, the old profile belongs to the old setting. Settings whose chopper could be heard are left out. The method comes from [chopper-autotune](https://github.com/anton-vinogradov/chopper-autotune). Not run on this printer yet.
 
 ## SSH
 

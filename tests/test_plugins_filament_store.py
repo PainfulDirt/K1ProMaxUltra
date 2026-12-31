@@ -284,6 +284,50 @@ class TestApply(unittest.TestCase):
                          (None, None, None))
 
 
+class TestNozzleGrowth(unittest.TestCase):
+    """the first layer's Z for a hotter nozzle (custom/nozzle_growth.py)"""
+    GROWTH = {"nozzle_growth": {"k": 0.6, "ref": 220.0, "t": "2026-12-31"}}
+
+    def offset(self, variables, learn=1, **params):
+        r = Rig(variables, learn=learn)
+        text = "\n".join(r.cmd("FILAMENT_APPLY", NAME="PETG", NOZZLE="0.4",
+                               **params))
+        self.assertEqual(len(r.gcode.lines_starting("SET_GCODE_OFFSET")), 1)
+        z = float(r.gcode.lines_starting("SET_GCODE_OFFSET")[0]
+                  .split("Z=")[1])
+        self.assertEqual(r.report.steps[-1][1]["z_offset"], z)
+        return z, text
+
+    def test_a_hotter_first_layer_is_lifted(self):
+        for learn in (0, 1):
+            z, text = self.offset(self.GROWTH, learn, TEMP="250")
+            self.assertEqual(z, 0.018)
+            self.assertIn("+0.018 for 250C", text)
+
+    def test_never_closer_to_the_plate(self):
+        for temp in ("190", "220", "0", ""):
+            self.assertEqual(self.offset(self.GROWTH, TEMP=temp)[0], 0.0,
+                             temp)
+        self.assertEqual(self.offset(self.GROWTH)[0], 0.0)
+
+    def test_a_learned_offset_already_has_it(self):
+        v = dict(self.GROWTH, fl_zoffset={"PETG|0.4": 0.01})
+        self.assertEqual(self.offset(v, 1, TEMP="250")[0], 0.01)
+        # Learn off: the learned value isn't used, the growth is
+        self.assertEqual(self.offset(v, 0, TEMP="250")[0], 0.018)
+
+    def test_nothing_or_nonsense_saved(self):
+        for g in (None, {}, {"k": "x", "ref": 220.0}, {"k": 0.6}, 5,
+                  {"k": -3.0, "ref": 220.0}, {"k": 99.0, "ref": 220.0}):
+            with self.subTest(g=g):
+                self.assertEqual(self.offset({"nozzle_growth": g},
+                                             TEMP="250")[0], 0.0)
+
+    def test_at_most_50_um(self):
+        g = {"nozzle_growth": {"k": 2.0, "ref": 220.0}}
+        self.assertEqual(self.offset(g, TEMP="300")[0], 0.05)
+
+
 class TestStatusCommands(unittest.TestCase):
     def test_status_lists_nozzles(self):
         r = Rig(dict(LIVE, filament_pa={"PETG|0.6": 0.05}))
