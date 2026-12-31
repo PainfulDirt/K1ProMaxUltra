@@ -30,7 +30,7 @@ HALF = 45.0             # mm of belt, half width of the running line
 NOISE_MAX = 10.0        # um: more = no verdict
 BAD_MAX = 0.05          # share of pairs without a match: more = no verdict
 SPOT_MIN, SPOT_NOISE = 25.0, 5.0    # um; times the noise
-PULLEY_MARK = 10.0      # um
+PULLEY_MARK = 20.0      # um; a good pulley makes 5-10
 SAME = 10.0             # um rms between two runs
 
 
@@ -406,14 +406,16 @@ def page(run, prevs):
 or damage on the belt, or an idler. The number is the motor's position: move the
 head to a place with the same number and mark the belt at the motor pulley and
 at the idlers. On a CoreXY printer motor A stands at X+Y, motor B at X-Y, and
-the head is off by half of the value in X and half in Y.</li>
+the head is off by half of the value in X and half in Y. The depth is measured
+from the belt on both sides of the spot, so it is more than the curve shows: the
+curve has slow changes taken out.</li>
 <li><b>Pulley</b>: an error that comes back with every turn of the motor.</li>
 <li><b>Other direction</b>: where the head stops when it arrives from the other
 side. Belt tension, friction and play make it; there is no limit for it yet.</li>
 <li>The grey band is what counts as normal. All limits come from one printer
 (K1 Max) and are provisional. Not measured: scale, skew, slow changes over more
 than about 90 mm.</li>
-<li>A test box on that printer showed no visible flaw from a 0.07 mm spot: look
+<li>A test box on that printer showed no visible flaw from a 0.09 mm spot: look
 at your prints before you change parts.</li></ul></body></html>""" % (
         html.escape(run["date"]), _CSS, html.escape(run["date"]),
         "".join(out))
@@ -428,7 +430,7 @@ class Job:
     def __init__(self, name, rows, diagonal, loader=load):
         self.name, self.rows, self.diagonal = name, rows, diagonal
         self.loader = loader
-        self.tests = []                 # (exposure, [path, path])
+        self.tests = {}                 # exposure -> {0: path, 1: path}
         self.files = {}                 # (row, index) -> path
         self.shifts = [[None] * (len(r["belt"]) - 1) for r in rows]
         self.rev = [[] for _ in rows]
@@ -441,22 +443,18 @@ class Job:
     def _px(self, row):
         return self.rows[row]["step"] / MM_PX
 
-    def test(self, exposure, path):
-        """One of the two test photos (one step apart) at an exposure."""
-        for e, paths in self.tests:
-            if e == exposure:
-                paths.append(path)
-                return
-        self.tests.append((exposure, [path]))
+    def test(self, exposure, n, path):
+        """Test photo n (0, 1: one step apart) at an exposure."""
+        self.tests.setdefault(exposure, {})[n] = path
 
     def exposure(self):
         """The first tested exposure whose two photos match well: {"exposure",
         "q", "tiles"}; ValueError when none does."""
         best = None
-        for e, paths in self.tests:
-            if len(paths) != 2:
+        for e, paths in self.tests.items():
+            if 0 not in paths or 1 not in paths:
                 continue
-            a, b = (prepare(self.loader(p)) for p in paths)
+            a, b = (prepare(self.loader(paths[n])) for n in (0, 1))
             m = first_shift(a, b, self._px(0), self.diagonal)
             if m and (best is None or m["q"] > best["q"]):
                 best = {"exposure": e, "q": round(m["q"], 2), "tiles": m["n"]}

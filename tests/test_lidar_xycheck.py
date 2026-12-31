@@ -86,7 +86,11 @@ class TestVerdict(unittest.TestCase):
         wave = 20.0 * np.sin(2 * np.pi * self.u / 40.0 + 1.0)
         r, _ = self.judge(wave + self.dip(330.0, -90.0))
         self.assertAlmostEqual(r["pulley"], 20.0, delta=4.0)
-        self.assertIn("runs out of true", X.line(r))
+
+    def test_pulley_verdict(self):
+        for um, text in ((10.0, ": fine"), (30.0, "runs out of true")):
+            r, _ = self.judge(um * np.sin(2 * math.pi * self.u / 40.0))
+            self.assertIn(text, X.line(r))
 
     def test_slow_error_is_not_reported(self):
         # +-100 um arc over the whole row = the camera height (X beam twist)
@@ -210,8 +214,8 @@ class TestPhotos(unittest.TestCase):
         belt = [300.0 + 3 * K * i for i in range(3)]
         job = X.Job("t", [row(belt)], True, loader=paths.__getitem__)
         for e in (2000, 4000):
-            job.test(e, "p0")
-            job.test(e, "p1")
+            job.test(e, 0, "p0")
+            job.test(e, 1, "p1")
         self.assertEqual(job.exposure()["exposure"], 2000)
         for i in range(3):
             job.add(0, "fwd", i, "p%d" % i)
@@ -230,8 +234,8 @@ class TestPhotos(unittest.TestCase):
     def test_blank_plate_has_no_exposure(self):
         blank = np.full((700, 900), 40.0, np.float32)
         job = X.Job("t", [row([0.0, 4.0])], True, loader=lambda p: blank)
-        job.test(2000, "a")
-        job.test(2000, "b")
+        job.test(2000, 0, "a")
+        job.test(2000, 1, "b")
         with self.assertRaisesRegex(ValueError, "too little texture"):
             job.exposure()
         job.close()
