@@ -7,6 +7,9 @@
 #   predict / predict_err     the plane at a point, and its standard error
 #                             there (grows with the distance from the centroid:
 #                             a small mesh extrapolated to the screws is honest)
+#   beyond(foot, x, y)        how far a point lies beyond the mesh; the glass
+#                             shape adds SHAPE_ERR of error for each half mesh
+#                             size
 #   fit_saddle(pts, fit)      d of z = plane + d (x-cx)(y-cy): the bed twist
 #   mesh_points(params, m)    (x, y, z) of a probed matrix, NaN dropped,
 #                             thinned to at most 400 points
@@ -129,6 +132,15 @@ def predict_err(fit, x, y, sigma):
     lever = (1.0 / fit.n + inv[0] * dx * dx + 2.0 * inv[1] * dx * dy
              + inv[2] * dy * dy)
     return sigma * math.sqrt(max(lever, 0.0))
+
+
+def beyond(foot, x, y):
+    """How far (x, y) lies beyond a mesh (foot: min_x, max_x, min_y, max_y),
+    in halves of the mesh's size; 0 on it."""
+    out = [max(0.0, abs(v - (lo + hi) / 2.0) / ((hi - lo) / 2.0) - 1.0)
+           if hi > lo else 0.0
+           for v, lo, hi in ((x, foot[0], foot[1]), (y, foot[2], foot[3]))]
+    return math.hypot(*out)
 
 
 def fit_saddle(pts, fit):
@@ -424,6 +436,11 @@ DEFAULT_NAMES = ("front left", "front right", "rear right", "rear left")
 DEFAULT_REF = (153.0, 173.3)
 FULL_SHAPE = 240.0          # mm both ways: the mesh refreshes the shape map
 SIGMA_MIN = 0.010           # mm: noise floor of a fit
+# mm per half mesh size beyond the mesh (beyond()): the glass isn't flat, a
+# small mesh lies on a slope of its shape, which the scatter of its points
+# doesn't show. 12 LiDAR meshes of 47-130 mm against one of 239 x 179 and one of
+# 219 x 193 mm (2026-12-22 to 31, shape map subtracted): 16 um rms at the screws
+SHAPE_ERR = 0.015
 JUMP_HISTORY = 5            # entries a jump is judged against
 ADVICE_HISTORY = 8          # entries the advice is averaged over
 LIDAR_INFO_AGE = 120.0      # s: lidar.mesh_info younger than this names it
@@ -987,7 +1004,9 @@ class BedScrews:
                 note = "not used (small mesh, no shape map of this plate)"
         if fit is not None:
             sigma = max(fit.rms, SIGMA_MIN)
-            err = max(predict_err(fit, x, y, sigma) for x, y in self.screws)
+            err = max(math.hypot(predict_err(fit, x, y, sigma),
+                                 SHAPE_ERR * beyond(foot, x, y))
+                      for x, y in self.screws)
             used = err <= self.max_error and not no_shape
             if not used and not note:
                 note = "not used (error %.3f mm at a screw)" % (err,)

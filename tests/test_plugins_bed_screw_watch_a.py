@@ -198,15 +198,44 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(shape["plate"], "textured_pei")
         self.assertEqual(len(shape["z"]), 6)
         full_err = env.tilt["hist"][-1][4]
-        env.record(plane_mesh(A0, B0, 123, 183, 143.3, 203.3))
+        env.record(plane_mesh(A0, B0, 98, 208, 118.3, 228.3))
         e = env.tilt["hist"][-1]
         self.assertEqual(e[11], 1)
         self.assertGreater(e[4], full_err)
         self.assertEqual(e[1:3], [244, 27])
         # another plate: its shape map is not this one
         env.sv.allVariables["lidar_plate"] = "smooth"
-        env.record(plane_mesh(A0, B0, 123, 183, 143.3, 203.3))
+        env.record(plane_mesh(A0, B0, 98, 208, 118.3, 228.3))
         self.assertEqual(env.tilt["hist"][-1][11], 0)
+
+    def test_small_mesh_says_little_about_the_screws(self):
+        """2026-12-31: a 70 x 85 mm mesh, then one of 219 x 193 mm with 97 um
+        between them at a screw, on the same area within 40 um: a false
+        "rear left down 0.18 mm". The glass isn't flat, its shape tilts a
+        small mesh (16 um per half mesh size beyond it, 12 LiDAR meshes)."""
+        full = plane_mesh(A0, B0)
+        env = Env(mesh=full)
+        env.record()                    # the shape map of this plate
+        env.clock += 60.0
+        env.run("SCREWS_ADJUSTED")
+        out = env.record(plane_mesh(288e-6, 80e-6, 93.0, 163.0, 93.0, 178.3,
+                                    5))
+        self.assertIn("not used (error 0.0", out[0])
+        self.assertEqual(env.tilt["hist"][-1][11], 0)
+        self.assertGreater(env.tilt["hist"][-1][4], 50)
+        out = env.record(plane_mesh(595e-6, -310e-6, 5.3, 224.7, 48.3, 241.7,
+                                    10))
+        self.assertEqual(len(out), 1, out)
+        self.assertIsNone(env.tilt.get("flag"))
+        self.assertEqual(env.tilt["hist"][-1][11], 1)
+
+    def test_error_beyond_the_mesh(self):
+        bs = load("bed_screw_watch")
+        foot = [100.0, 200.0, 50.0, 250.0]
+        self.assertEqual(bs.beyond(foot, 100.0, 250.0), 0.0)
+        self.assertEqual(bs.beyond(foot, 150.0, 60.0), 0.0)
+        self.assertAlmostEqual(bs.beyond(foot, 250.0, 150.0), 1.0)
+        self.assertAlmostEqual(bs.beyond(foot, 0.0, 350.0), 5 ** 0.5)
 
     def test_full_mesh_stores_saddle(self):
         env = Env()
