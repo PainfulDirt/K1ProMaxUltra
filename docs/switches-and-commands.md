@@ -50,6 +50,7 @@ Pellcorp's older **Bed_Warp_Stabilisation** (a fixed timer after the bed reaches
 | `BELTS_SHAPER_CALIBRATION` | measures both belts and draws the comparison |
 | `LIDAR_MESH` | a LiDAR bed mesh now: see [lidar.md](lidar.md#bed-mesh) |
 | `MESH_BENCHMARK_RUN` | compares all mesh methods on a hot plate |
+| `LIDAR_XY_CHECK_RUN` | `MOTOR=A\|B\|BOTH`: photos of the empty plate show bad spots of an X/Y belt or a pulley out of true, ~11 min per motor: see [lidar.md](lidar.md#checking-the-xy-belts) |
 | `LIDAR_DRIVER` | restarts the LiDAR driver |
 | `CALIBRATE_NEXT_PRINT` | `WHAT=shaper\|twist\|heaters\|all`: marks a calibration as due, so it runs before the next print |
 | `BACKUP_TO_GITHUB` | saves the config overrides and pushes them here |

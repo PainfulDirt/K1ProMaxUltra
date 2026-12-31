@@ -11,7 +11,8 @@ from tests.jinja_render import (CFG_FILES, HAVE_JINJA, load_cfg, make_printer,
 cfg = load_cfg(*CFG_FILES)
 
 GUARDED = ["ADAPTIVE_GLASS_SOAK", "NOZZLE_DEEP_CLEAN", "TRUE_ZERO_TOUCH",
-           "CHAMBER_HEAT_SOAK", "LIDAR_MESH_CALIBRATION", "MESH_BENCHMARK_RUN"]
+           "CHAMBER_HEAT_SOAK", "LIDAR_MESH_CALIBRATION", "MESH_BENCHMARK_RUN",
+           "LIDAR_XY_CHECK_RUN"]
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
@@ -44,7 +45,7 @@ class GuardTests(unittest.TestCase):
                                    "toolhead": {"homed_axes": ""}})
             for name in ("ADAPTIVE_GLASS_SOAK", "NOZZLE_DEEP_CLEAN",
                          "TRUE_ZERO_TOUCH", "MESH_BENCHMARK_RUN",
-                         "LIDAR_MESH_CALIBRATION"):
+                         "LIDAR_MESH_CALIBRATION", "LIDAR_XY_CHECK_RUN"):
                 with self.subTest(macro=name, state=state):
                     L = render(cfg, "gcode_macro " + name, p).lines
                     self.assertEqual(L[0], "G28")
@@ -60,6 +61,19 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(L), 1)
         self.assertTrue(L[0].startswith(
             "RESPOND TYPE=error MSG=\"LIDAR_MESH_CALIBRATION: AXIS=X or AXIS=Y"))
+
+    def test_xy_check_meshes_first_and_passes_its_parameters(self):
+        run = "gcode_macro LIDAR_XY_CHECK_RUN"
+        p = make_printer(cfg)
+        self.assertEqual(
+            [l.strip() for l in render(cfg, run, p).lines],
+            ["LIDAR_MESH LEVEL=1", "LIDAR_XY_CHECK MOTOR=BOTH"])
+        self.assertEqual(
+            render(cfg, run, p, {"MOTOR": "a", "REVERSE": "0"}).lines[-1],
+            "LIDAR_XY_CHECK MOTOR=A REVERSE=0")
+        L = render(cfg, run, p, {"MOTOR": "X"}).lines
+        self.assertEqual(L, ["RESPOND TYPE=error MSG='LIDAR_XY_CHECK_RUN:"
+                             " MOTOR=A, B or BOTH'"])
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")

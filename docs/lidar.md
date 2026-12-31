@@ -115,6 +115,23 @@ It prints 9 PA lines (PA 0.00–0.08) as a real print, photographed by the LiDAR
 
 `BOTH` (the default while flow isn't trusted) judges with both, saves nothing and asks in Fluidd which to save (`LIDAR_FLOW_SAVE METHOD=IR` / `METHOD=LIDAR`, also typed); `IR` or `LIDAR` saves directly. Saved per filament (`lidar_flow`, applied as M221 at print start; keep the slicer's flow ratio at 1.0); nothing is saved when the lowest band already passes or none does. PA and flow in one print: type `LIDAR_PA_FLOW_CALIBRATE TESTS=PA,FLOW PA_METHOD=… FLOW_METHOD=…` (keep X86–206 Y33–182 clear).
 
+## Checking the X/Y belts
+
+`LIDAR_XY_CHECK_RUN` (button) shows how evenly the X and Y motors move the head, without a print and without an accelerometer. The LiDAR's camera photographs the plate's texture every 3 mm along a row that turns **one motor only** (on a CoreXY printer the diagonals: along X+Y only motor A = `stepper_x` turns, along X−Y only motor B = `stepper_y`). Two neighbouring photos overlap, so their shift is the way the head really went. 12 places are then reached once more from the other side. The plate must be empty (textured PEI works; on a plate without texture the command stops before the row); the bed can be cold or hot, the heaters are left alone. ~11 min per motor, `MOTOR=A` or `B` does one.
+
+```
+LiDAR XY check motor A: 1 spot, 0.09 mm at X+Y 289 (belt: look there and at every idler it passes); pulley 0.007 mm: fine; other direction 0.10 mm; noise 0.005 mm
+```
+
+(numbers measured on this printer on 2026-12-31)
+
+- **spot**: the head is off for a few centimetres of the belt and then right again. The place is given as X+Y (or X−Y) of the nozzle: the belt is always in the same place there, wherever on that diagonal the head is. Dirt or damage on the belt, or an idler; a spot under ~0.03 mm isn't told from noise.
+- **pulley**: an error that repeats every turn of the motor (`rotation_distance`). 5-10 µm is normal; above 0.02 mm the pulley runs out of true or has dirt between its teeth.
+- **other direction**: how far apart the head stops when it comes from the other side (belt tension, friction, play). A number to compare with later runs, there is no limit for it yet.
+- A run is compared with the last earlier one of the same motor ("same as on …" / "changed since …"): run it again after cleaning or tightening a belt. The page with the charts and the numbers stay on the Pi in `/var/lib/k1-lidar/xycheck/`; the photos are deleted (`KEEP=1` keeps them).
+
+It is a check, not a calibration: it changes nothing, and it can't see an error that grows slowly over the whole bed (wrong `rotation_distance`, skew; measure a printed part for those). `LIDAR_XY_CHECK` is the command without homing and mesh (`STEP=`, `REVERSE=`, `KEEP=`). It needs the Pi: the photo analysis is too heavy for the printer.
+
 ## Where the LiDAR looks
 
 `LIDAR_OFFSET_CALIBRATION` prints a small cross and finds the laser line's position from camera photos, checked against a LiDAR scan. Rerun it after changing the LiDAR mount, or when `LIDAR_STATUS` says that the module has changed since the last run.
