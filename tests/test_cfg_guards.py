@@ -13,7 +13,7 @@ cfg = load_cfg(*CFG_FILES)
 GUARDED = ["ADAPTIVE_GLASS_SOAK", "NOZZLE_DEEP_CLEAN", "TRUE_ZERO_TOUCH",
            "CHAMBER_HEAT_SOAK", "LIDAR_MESH_CALIBRATION", "MESH_BENCHMARK_RUN",
            "LIDAR_XY_CHECK_RUN", "NOZZLE_GROWTH_RUN",
-           "CHOPPER_TUNE_RUN"]
+           "CHOPPER_TUNE_RUN", "LIDAR_MICROSCOPE_RUN"]
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
@@ -82,6 +82,21 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(render(cfg, run, p, {
             "MOTOR": "a", "SPEEDS": "46,70"}).lines[-1].strip(),
             "CHOPPER_TUNE MOTOR=A SPEEDS=46,70")
+
+    def test_the_microscope_never_homes_by_itself(self):
+        # Z homing in the middle would come down on the print to look at
+        run = "gcode_macro LIDAR_MICROSCOPE_RUN"
+        L = render(cfg, run, make_printer(
+            cfg, {"toolhead": {"homed_axes": "xy"}})).lines
+        self.assertEqual(len(L), 1, L)
+        self.assertIn("home first", L[0])
+        p = make_printer(cfg)
+        self.assertEqual([l.strip() for l in render(cfg, run, p).lines],
+                         ["LIDAR_MICROSCOPE X=150.0 Y=150.0 SIZE=30"
+                          " SURFACE=0.0"])
+        self.assertEqual(render(cfg, run, p, {
+            "X": "60", "SIZE": "60,20", "SURFACE": "12.4"}).lines[-1].strip(),
+            "LIDAR_MICROSCOPE X=60.0 Y=150.0 SIZE=60,20 SURFACE=12.4")
 
     def test_xy_check_meshes_first_and_passes_its_parameters(self):
         run = "gcode_macro LIDAR_XY_CHECK_RUN"

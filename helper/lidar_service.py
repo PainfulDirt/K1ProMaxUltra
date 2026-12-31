@@ -21,6 +21,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import argparse
 import array
+import base64
 import json
 import math
 import os
@@ -238,6 +239,7 @@ class Service:
         self.chopper = None
         # LIDAR_XY_CHECK: the running job (lidar_xycheck.Job)
         self.xy = None
+        self.mic = None
         self.lock = threading.Lock()
         os.makedirs(data_dir, exist_ok=True)
 
@@ -664,6 +666,8 @@ class Service:
             return self.photo(req)
         if cmd in ("xy_begin", "xy_photo", "xy_exposure", "xy_finish"):
             return self.xy_check(cmd, req)
+        if cmd in ("mic_begin", "mic_photo", "mic_finish", "mic_get"):
+            return self.microscope(cmd, req)
         if cmd == "pf_plan":
             import lidar_pa_flow
             self.pf_gen += 1        # a new calibration job starts
@@ -951,7 +955,6 @@ class Service:
     def photo(self, req):
         """One fill-light (or laser) picture through the driver, stored as
         photos/<job>/<name>.jpg with its pose."""
-        import base64
         import lidar_camera   # numpy/PIL: refused before any picture
         t0 = time.time()
         r = self.mw.call({"control": "ir_photo", "light": req.get("light", 1),
@@ -980,11 +983,12 @@ class Service:
                 "bytes": len(data), "secs": round(time.time() - t0, 2),
                 "intr": res.get("intr"), "median": med}
 
-    # LIDAR_XY_CHECK's photo folders that go after the run (KEEP=1: xykeep_*)
-    XY_JOB = re.compile(r"xy_\d{8}-\d{6}\Z")
+    # LIDAR_XY_CHECK's and LIDAR_MICROSCOPE's photo folders that go after the
+    # run (KEEP=1: xykeep_*, mickeep_*)
+    XY_JOB = re.compile(r"(xy|mic)_\d{8}-\d{6}\Z")
 
     def _xy_clean(self):
-        """The photo folders of finished or broken off LIDAR_XY_CHECK runs."""
+        """The photo folders of finished or broken off runs."""
         base = os.path.join(self.data_dir, "photos")
         for job in os.listdir(base) if os.path.isdir(base) else ():
             d = os.path.join(base, job)
@@ -1069,6 +1073,78 @@ class Service:
                 "results": [dict((k, v) for k, v in r.items()
                                  if k not in ("belt", "v", "w"))
                             for r in results]}
+
+    MIC_PICTURE = re.compile(r"mic-\d{8}-\d{6}\.jpg\Z")
+
+    def microscope(self, cmd, req):
+        """LIDAR_MICROSCOPE (lidar_microscope.py): mic_begin {job, area} ->
+        lens, cells (where the photos' centres go); mic_photo {job, kind
+        test|lens|cell, i, name + photo()'s keys} (test -> next: the exposure
+        to try, None = this one); mic_finish {job} -> name, file, bytes;
+        mic_get {name, offset} -> data (base64, up to 64 kB)."""
+        d = os.path.join(self.data_dir, "microscope")
+        if cmd == "mic_get":
+            name = str(req.get("name"))
+            if not self.MIC_PICTURE.match(name):
+                return {"ok": False, "error": "no such picture"}
+            try:
+                with open(os.path.join(d, name), "rb") as f:
+                    f.seek(max(0, int(req.get("offset", 0))))
+                    data = f.read(65536)
+            except OSError as e:
+                return {"ok": False, "error": "picture %s: %s" % (name, e)}
+            return {"ok": True, "data": base64.b64encode(data).decode()}
+        if not self.raw_files:           # --profile k1
+            return {"ok": False, "error": "LIDAR_MICROSCOPE is calculated on"
+                    " the helper computer only (service runs on the printer)"}
+        import lidar_microscope as mic
+        try:
+            if cmd == "mic_begin":
+                self.mic = None
+                self._xy_clean()
+                self.mic = mic.Job(req["job"], req["area"])
+                return {"ok": True, "lens": self.mic.plan["lens"],
+                        "cells": self.mic.plan["cells"]}
+            job = self.mic
+            if job is None or job.name != req.get("job"):
+                return {"ok": False, "error": "no microscope run %s here (the"
+                        " service was restarted?)" % (req.get("job"),)}
+            if cmd == "mic_photo":
+                r = self.photo(req)
+                if not r["ok"]:
+                    return r
+                if req["kind"] == "test":
+                    return {"ok": True, "next": mic.next_exposure(
+                        job.loader(r["file"]), req["exposure"])}
+                job.add(req["kind"], req["i"], r["file"])
+                return {"ok": True}
+            return self._mic_finish(job, d)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+
+    def _mic_finish(self, job, d):
+        self.mic = None
+        os.makedirs(d, exist_ok=True)
+        lens = os.path.join(d, "lens.json")
+        try:
+            with open(lens) as f:
+                saved = json.load(f)["k"]
+        except (OSError, ValueError, KeyError, TypeError):
+            saved = None
+        im, info = job.finish(saved)
+        k = info.pop("k")
+        if info["lens"] == "measured":
+            write_atomic(lens, json.dumps({"k": k}).encode())
+        name = time.strftime("mic-%Y%m%d-%H%M%S.jpg")
+        path = os.path.join(d, name)
+        im.save(path + ".tmp", "JPEG", quality=85)
+        os.replace(path + ".tmp", path)
+        for old in sorted(n for n in os.listdir(d)
+                          if self.MIC_PICTURE.match(n))[:-10]:
+            os.remove(os.path.join(d, old))
+        self._xy_clean()
+        return dict(info, ok=True, name=name, file=path, width=im.width,
+                    height=im.height, bytes=os.path.getsize(path))
 
     def offset_cam(self, req):
         """LIDAR_OFFSET_CALIBRATE's camera part: the cross and the laser line

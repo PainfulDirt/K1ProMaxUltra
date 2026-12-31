@@ -8,6 +8,7 @@ The K1 Max's own LiDAR, dead under a stock Simple AF, driven by the open driver 
 - [First-layer check](#first-layer-check)
 - [Pressure advance](#pressure-advance), [flow](#flow-experimental), [offset](#where-the-lidar-looks)
 - [Status, camera and stream mode](#status-camera-and-stream-mode)
+- [Microscope](#microscope)
 
 ## Bed mesh
 
@@ -146,3 +147,20 @@ It is a check, not a calibration: it changes nothing, and it can't see an error 
 - **Over-temperature.** The module's own limit is 75 °C. Above it, it still measures; the console warns, at most every 10 minutes.
 - `LIDAR_STREAM_MODE MODE=1` lets the module capture continuously (10.7 instead of 5 frames/s). It isn't the default: dwell scans only got ~15 % faster (moves dominate) and meshes were ~12 µm rms noisier. Each mode keeps its own `LIDAR_TIMING`.
 - The driver refuses the commands that would change the module for good: Creality's sticker calibration, factory restore, firmware update, baud rate and watchdog settings (written to the module's flash), and the deliberate hang.
+
+## Microscope
+
+`LIDAR_MICROSCOPE_RUN` (button) makes one large close-up picture of the plate or of a printed surface with the LiDAR's camera: 0.02 mm per pixel, so every line of a first layer can be seen. One photo is well lit only in its middle, so the head takes one every ~12 x 10 mm and the Pi puts them together; ~5 s per photo, 30 x 30 mm takes about 1.5 min.
+
+| Parameter | |
+|---|---|
+| `X=150 Y=150` | the middle of the area, plate coordinates |
+| `SIZE=30` or `60,20` | mm; up to 150 photos. From about 110 x 110 mm on the pixels get larger |
+| `SURFACE=0` | how high the surface lies above the plate (the part's height). The nozzle travels 3 mm above it: **nothing on the plate may be taller**, also not beside the area, because the X beam sweeps the whole width |
+
+The picture is in Fluidd under Configuration, `microscope/mic-<time>.jpg` (the last 10 are kept, also on the Pi in `/var/lib/k1-lidar/microscope/`), with a scale bar and the place on the plate below it; right = +X, up = +Y.
+
+- The button never homes: Z homing would come down on a print in the middle of the plate. Look at a finished print while the printer is still homed.
+- Every run measures the camera first (scale, rotation and lens, from three photos 2.5 mm apart) and finds its own exposure. On a surface with too little detail the last measured camera is used; the message says so.
+- The photos are placed where the head was sent. An error of the belts shows as a small step between two photos; see [the belt check](#checking-the-xy-belts).
+- `LIDAR_MICROSCOPE` is the command (also `EXPOSURE=`, `KEEP=1` for the single photos). It needs the Pi and an idle printer.

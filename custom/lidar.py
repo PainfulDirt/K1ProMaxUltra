@@ -70,6 +70,14 @@
 #       of true, the difference to arriving from the other side. A diagnosis,
 #       nothing is corrected. ~11 min per motor, needs an empty plate and an
 #       active bed mesh. Wrapped by LIDAR_XY_CHECK_RUN (tuning.cfg)
+#   LIDAR_MICROSCOPE [X=150] [Y=150] [SIZE=30|60,20] [SURFACE=0] [EXPOSURE=0]
+#       [KEEP=0]
+#       one close-up picture, 0.02 mm per pixel, put together on the helper
+#       from photos ~12 x 10 mm apart (~5 s each) and stored in config/
+#       microscope (the last 10). X/Y the middle of the area on the plate,
+#       SURFACE = how high the surface lies above the plate: the nozzle goes
+#       scan_z above it, so nothing on the plate may be taller. EXPOSURE 0 =
+#       found with test photos
 #   LIDAR_TWIST_CALIBRATE [AXIS=X] [Y=145] [X0=5] [X1=270] [POINTS=7]
 #       [PASSES=2] [SAMPLES=3] [MAX_SPREAD=0.04] [APPLY=1]
 #       AXIS=Y [X=100,200] [POINTS=9] [Y0=6] [Y1=264]: the same along Y,
@@ -129,6 +137,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import array
+import base64
 import errno
 import json
 import logging
@@ -2415,7 +2424,8 @@ class Lidar:
                     "LIDAR_OFFSET_CALIBRATE", "LIDAR_TIMING",
                     "LIDAR_BED_MESH", "LIDAR_TWIST_CALIBRATE",
                     "LIDAR_GRID_CALIBRATE", "MESH_COMPARE", "MESH_BENCHMARK",
-                    "LIDAR_XY_CHECK", "FIRST_LAYER_SCAN", "SKEW_SCAN", "SKEW_CALIBRATE",
+                    "LIDAR_XY_CHECK", "LIDAR_MICROSCOPE",
+                    "FIRST_LAYER_SCAN", "SKEW_SCAN", "SKEW_CALIBRATE",
                     "LIDAR_STREAM_MODE", "LIDAR_PA_FLOW_CALIBRATE",
                     "LIDAR_PA_FLOW_STEP", "LIDAR_FLOW_SAVE", "LIDAR_PA_SAVE",
                     "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT",
@@ -6276,12 +6286,12 @@ class Lidar:
         return x0 - xo, x1 - xo, y0 - yo, y1 - yo
 
     def _xy_photo(self, req):
-        """One photo for the helper; a second try, a lost picture must not
-        end a 20 minute run."""
+        """One photo for the helper (LIDAR_XY_CHECK, LIDAR_MICROSCOPE); a
+        second try, a lost picture must not end a 20 minute run."""
         try:
             return self._svc(req, timeout=60.0)
         except self.printer.command_error as e:
-            self.gcode.respond_info("LiDAR XY check: %s, once more" % (e,))
+            self.gcode.respond_info("%s, once more" % (e,))
             self.reactor.pause(self.reactor.monotonic() + 2.0)
         return self._svc(req, timeout=60.0)
 
@@ -6383,6 +6393,146 @@ class Lidar:
             gcmd.respond_info("LiDAR " + str(text))
         gcmd.respond_info("LiDAR XY check: page with the charts on the helper:"
                           " %s" % (res["html"],))
+
+    desc_LIDAR_MICROSCOPE = (
+        "One large close-up picture (0.02 mm per pixel) of the plate or of a"
+        " printed surface: X= Y= its middle, SIZE=30 or 60,20 mm, SURFACE="
+        " its height above the plate (nothing on the plate may be taller)."
+        " Goes to config/microscope")
+
+    # pictures kept in config/microscope
+    MIC_KEEP = 10
+
+    def _pictures_dir(self):
+        """config/microscope beside printer.cfg: Fluidd shows it."""
+        cfg = self.printer.get_start_args().get("config_file", "")
+        return os.path.join(os.path.dirname(os.path.abspath(cfg)),
+                            "microscope")
+
+    def cmd_LIDAR_MICROSCOPE(self, gcmd):
+        """The helper plans the photos and puts them together
+        (lidar_microscope.py); here: the moves, and the picture fetched in
+        small pieces."""
+        state = self.printer.lookup_object("print_stats").get_status(
+            self.reactor.monotonic())["state"]
+        if state in ("printing", "paused"):
+            raise gcmd.error("LiDAR: not while a print is running")
+        if not self.service or self.svc_local:
+            raise gcmd.error("LiDAR: LIDAR_MICROSCOPE needs the helper computer"
+                             " (putting the photos together is too heavy for"
+                             " the printer itself)")
+        x, y = gcmd.get_float("X", 150.0), gcmd.get_float("Y", 150.0)
+        try:
+            size = [float(v) for v in gcmd.get("SIZE", "30").split(",")]
+            w, h = size * 2 if len(size) == 1 else size
+        except ValueError:
+            raise gcmd.error("LiDAR: SIZE=30 or SIZE=60,20 (mm)")
+        surface = gcmd.get_float("SURFACE", 0.0, minval=0.0)
+        exposure = gcmd.get_int("EXPOSURE", 0, minval=0, maxval=8000)
+        keep = gcmd.get_int("KEEP", 0, minval=0, maxval=1)
+        area = [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]
+        z = surface + self.scan_z
+        st = self.printer.lookup_object("toolhead").get_status(
+            self.reactor.monotonic())
+        if z + 5.0 > st["axis_maximum"][2]:
+            raise gcmd.error("LiDAR: SURFACE=%.1f is too high" % (surface,))
+        self._check_reach(gcmd, [(area[0], area[1], area[2], area[1]),
+                                 (area[0], area[3], area[2], area[3])],
+                          self.scan_z)
+        job = time.strftime("mickeep_%Y%m%d-%H%M%S" if keep
+                            else "mic_%Y%m%d-%H%M%S")
+        plan = self._svc_checked({"cmd": "mic_begin", "job": job,
+                                  "area": area},
+                                 [("lens", list, 3), ("cells", list, 1)])
+        xo, yo = self._xo(self.scan_z), self._yo(self.scan_z)
+        spots = dict((k, [(float(p[0]) - xo, float(p[1]) - yo)
+                          for p in plan[k]]) for k in ("lens", "cells"))
+        self._check_reach(gcmd, [p + p for k in ("lens", "cells")
+                                 for p in spots[k]])
+        n = len(spots["cells"])
+        gcmd.respond_info(
+            "LiDAR microscope: %.0f x %.0f mm around X%.0f Y%.0f, %d photos"
+            " (~%.0f min)" % (w, h, x, y, n + 5, max(1.0, (n + 5) * 5 / 60.0)))
+        run = self.gcode.run_script_from_command
+
+        def photo(kind, i, p, name=None):
+            run("G1 X%.3f Y%.3f F6000\nM400\nG4 P250" % p)
+            return self._xy_photo({
+                "cmd": "mic_photo", "job": job, "kind": kind, "i": i,
+                "name": name or "%s_%03d" % (kind, i), "x": p[0], "y": p[1],
+                "z": z, "light": 1, "laser": 0, "exposure": exposure})
+        # up before anything goes sideways: the head may stand beside a part
+        now = self._gcode_position()[2]
+        try:
+            run("G90\nG1 Z%.3f F600" % (max(now, z + 5.0),))
+            run("G1 X%.3f Y%.3f F9000\nG1 Z%.3f F600" % (
+                spots["lens"][0] + (z,)))
+            if not exposure:
+                exposure = 1000
+                for i in range(4):
+                    e = photo("test", i, spots["lens"][0]).get("next")
+                    if not isinstance(e, int):
+                        break
+                    exposure = e
+            for i, p in enumerate(spots["lens"]):
+                photo("lens", i, p)
+            for i, p in enumerate(spots["cells"]):
+                photo("cell", i, p)
+        finally:
+            run("G90\nG1 Z%.3f F600" % (
+                min(z + 17.0, st["axis_maximum"][2] - 1.0),))
+        gcmd.respond_info("LiDAR microscope: photos done, the helper puts them"
+                          " together")
+        res = self._svc_checked({"cmd": "mic_finish", "job": job},
+                                [("name", str), ("bytes", int), ("file", str)],
+                                60.0 + 3.0 * n)
+        path = self._fetch_picture(gcmd, res["name"], res["bytes"])
+        self.last_result = {"cmd": "LIDAR_MICROSCOPE", "file": path,
+                            "exposure": exposure, "lens": res.get("lens"),
+                            "mm_px": res.get("mm_px")}
+        gcmd.respond_info(
+            "LiDAR microscope: config/microscope/%s, %s mm per pixel%s%s" % (
+                res["name"], res.get("mm_px"),
+                "" if res.get("lens") == "measured" else
+                "; too little detail to measure the lens, %s one used" % (
+                    res.get("lens"),),
+                "; %d photos missing" % (res["missing"],)
+                if res.get("missing") else ""))
+
+    def _fetch_picture(self, gcmd, name, size):
+        """mic_get piece by piece into config/microscope; the oldest ones
+        there go. -> its path."""
+        if not re.match(r"mic-\d{8}-\d{6}\.jpg\Z", name):
+            raise gcmd.error("LiDAR microscope: bad picture name %r" % (name,))
+        if not 0 < size <= 40000000:
+            raise gcmd.error("LiDAR microscope: picture of %d bytes" % (size,))
+        d = self._pictures_dir()
+        tmp = os.path.join(d, name + ".tmp")
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(tmp, "wb") as f:
+                at = 0
+                while at < size:
+                    r = self._svc_checked({"cmd": "mic_get", "name": name,
+                                           "offset": at}, [("data", str)])
+                    part = base64.b64decode(r["data"])
+                    if not part:
+                        raise gcmd.error("LiDAR microscope: the picture ends"
+                                         " after %d of %d bytes" % (at, size))
+                    f.write(part)
+                    at += len(part)
+            os.replace(tmp, os.path.join(d, name))
+            old = sorted(n for n in os.listdir(d)
+                         if re.match(r"mic-\d{8}-\d{6}\.jpg\Z", n))
+            for n in old[:-self.MIC_KEEP]:
+                os.remove(os.path.join(d, n))
+        except (OSError, ValueError) as e:
+            raise gcmd.error("LiDAR microscope: %s not stored (%s); it is on"
+                             " the helper" % (name, e))
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        return os.path.join(d, name)
 
     desc_LIDAR_GRID_CALIBRATE = (
         "Calibrate the LiDAR against nozzle touches on a grid (COUNT=7,5):"
