@@ -1,0 +1,21 @@
+--- a/steppersync.c
++++ b/steppersync.c
+@@ -142,9 +142,16 @@
+     se->bg_gen_steps_time = gen_steps_time;
+     se->bg_flush_clock = flush_clock;
+     se->bg_clear_history_clock = clear_history_clock;
+-    se->have_work = 1;
++    // K1 local patch (2026-12-13): generate the steps on the calling thread.
++    // On the K1/K1C (Ingenic XBurst2 MIPS, kernel 4.4) the background step
++    // threads sometimes produce a step earlier than the one before it
++    // ("stepcompress ... Invalid sequence", KalicoCrew/kalico#1111); with
++    // the generation on one thread the same prints run clean.  The thread
++    // stays idle (have_work 0); se_finalize_gen_steps returns bg_result.
++    se->bg_result = se_generate_steps(se);
++    if (se->bg_result)
++        errorf("Error in syncemitter '%s' step generation", se->name);
+     pthread_mutex_unlock(&se->lock);
+-    pthread_cond_signal(&se->cond);
+ }
+ 
+ // Wait for background thread to complete last step generation request

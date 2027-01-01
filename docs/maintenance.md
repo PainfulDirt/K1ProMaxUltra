@@ -20,7 +20,7 @@ custom/update.sh --snapshot-only
 custom/update.sh --rollback /usr/data/backups/k1max-update-<time>
 ```
 
-> **Kalico updates and the step-generation fix.** On the K1's MIPS CPU, Kalico `nov2026` can stop a long print with "Internal error in stepcompress" ([kalico#1111](https://github.com/KalicoCrew/kalico/issues/1111)). This printer runs a patched `c_helper.so`, which is not in this repo. A Kalico update overwrites it.
+> **Kalico updates and the step-generation fix.** On the K1's MIPS CPU, Kalico `nov2026` can stop a long print with "Internal error in stepcompress" ([kalico#1111](https://github.com/KalicoCrew/kalico/issues/1111)). This printer runs the patched `c_helper.so` from [kalico-nov2026/](../kalico-nov2026/README.md). A Kalico update overwrites it: `sh kalico-nov2026/setup.sh check`, then `steps`.
 
 ## Cleanup
 
@@ -32,7 +32,7 @@ Once a day, the first hour the printer has nothing to do (`custom/cleanup.sh --d
 
 ## Phase correction
 
-`tuning.cfg` includes `/usr/data/k1max/phase_correction*.cfg`, which the boot script links only when klipper-phase-correction and Kalico's `motion_queuing` are installed. The profile isn't in git: make it with `PHASE_CORRECTION_CALIBRATE` (G28 first, bed clear). The `Phase_Correction` switch turns it on and off.
+`tuning.cfg` includes `/usr/data/k1max/phase_correction*.cfg`, which the boot script links only when klipper-phase-correction and Kalico's `motion_queuing` are installed ([how](../kalico-nov2026/README.md)). The profile isn't in git: make it with `PHASE_CORRECTION_CALIBRATE` (G28 first, bed clear). The `Phase_Correction` switch turns it on and off.
 
 ## Driver settings
 

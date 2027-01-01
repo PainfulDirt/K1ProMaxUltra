@@ -23,6 +23,7 @@ pi/                      optional Pi services, one component at a time (see docs
   k1pi/                  the Python package (watch, timelapse, plug, detector, Spoolman link, notify)
   systemd/, moonraker/   units and Moonraker snippets
   spikes/                spikes FG11/FG22
+kalico-nov2026/          Kalico nov2026 and phase correction on any Simple AF K1: guide, setup.sh, libraries
 screen/                  the touch screen of this printer (GrumpyScreen fork): see screen/README.md
 orcaslicer/              OrcaSlicer 2.4 profiles (5 nozzles, 59 processes, 13 filaments): see orcaslicer/README.md
 docs/                    this documentation

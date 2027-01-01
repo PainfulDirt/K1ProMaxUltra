@@ -55,6 +55,7 @@ Measured on this printer; the details are in [docs/lidar.md](docs/lidar.md#lidar
 | [Updates and maintenance](docs/maintenance.md) | updates with rollback, cleanup, SSH, backups to this repo |
 | [Network and the Pi](docs/pi.md) | the LiDAR service, optional services, phone notifications |
 | [Using this on your own K1](docs/install.md) | what you need, what to change, the steps |
+| [Kalico nov2026 and phase correction](kalico-nov2026/README.md) | the same versions on any Simple AF K1, with any probe |
 | [Printer checklist](docs/printer-checklist.md) | what to check before the first print, with this printer's results |
 | [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md) | what doesn't work yet, and what is next |
 | [Development](docs/development.md) | layout of the repo, tests, rules for commits |
@@ -68,6 +69,7 @@ printer.cfg ...  Pellcorp's overrides: only the lines that differ
 custom/          Kalico plugins, LiDAR driver, boot and update scripts
 helper/, pi/     the LiDAR service and optional services on a Raspberry Pi
 screen/          the touch screen
+kalico-nov2026/  Kalico nov2026 and phase correction for any Simple AF K1
 orcaslicer/      slicer profiles
 docs/            the documentation
 ```

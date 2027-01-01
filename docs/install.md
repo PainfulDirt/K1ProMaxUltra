@@ -10,11 +10,7 @@ Only want the LiDAR? [FreeTheBeam](https://github.com/PainfulDirt/FreeTheBeam) i
 
 - **Simple AF** (Pellcorp) from September 2026 or later, installed with the Microprobe option. This build's `S13mcu_update` can also flash the bed MCU.
 - **Kalico instead of Klipper**, on Pellcorp's `nov2026` branch, which has the multi-chip `hx711s` load-cell driver with a tare per channel and `register_as_probe: False`:
-  ```
-  cd /usr/data/pellcorp && sh ./installer.sh --klipper-repo kalico nov2026
-  ```
-  Then **switch the printer off and on**. That flashes the main, nozzle and bed MCUs (bed firmware `bed0 221` is needed). Check `/usr/data/mcu.versions` afterwards. Then, with the bed empty, measure the load-cell tare: `LOAD_CELL_CALIBRATE TARE=1 SAVE=1`.
-  Long prints on `nov2026` can stop with "Internal error in stepcompress" on the K1's CPU: see [maintenance.md](maintenance.md#updates).
+  the steps, for any probe (BTT Eddy too), are in [kalico-nov2026/](../kalico-nov2026/README.md), with phase correction and the fix for long prints that stop with "Internal error in stepcompress" on the K1's CPU. The bed firmware `bed0 221` is needed: it comes with that branch.
 - A **Microprobe V2**. The stock load cells stay in place; they're only used for the nozzle touch.
 
 ## Steps

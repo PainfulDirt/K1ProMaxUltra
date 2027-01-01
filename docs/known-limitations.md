@@ -9,4 +9,4 @@
 - `NOZZLE_SCRUB` refuses after every Z re-home, including the True Zero touch, so a bad tap later in START_PRINT gets no scrub: the probe's own retry and fail rules handle it. It never presses against a strip height from another Z frame.
 - An update can't start during a print, but START_PRINT isn't blocked while an update runs. A print started meanwhile isn't stopped: a failed update then leaves Klipper running and asks for `update.sh --rollback` after the print.
 - The LiDAR misreads thin white or translucent plastic, most of all on black PEI: see [lidar.md](lidar.md#first-layer-check).
-- Kalico `nov2026` needs a patched `c_helper.so` on the K1 for long prints: see [maintenance.md](maintenance.md#updates).
+- Kalico `nov2026` needs a patched `c_helper.so` on the K1 for long prints: see [kalico-nov2026/](../kalico-nov2026/README.md).
