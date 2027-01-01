@@ -49,10 +49,49 @@ class EarlyWipeTests(unittest.TestCase):
                              "_TOUCH_NOZZLE_WIPE TEMP=220.0",
                              "START_REPORT STEP=wipe"])
 
+    LIDAR = {"lidar": {"preflight_ok": True},
+             "output_pin LiDAR_Soak": {"value": 1.0},
+             "output_pin Adaptive_Glass_Soak": {"value": 1.0}}
+
+    def test_lidar_reading_before_the_wipe(self):
+        # the wipe counts as soak time when the glass is still there after it
+        L = lines(WIPE, printer(extra=self.LIDAR), {"TEMP": "220.0"})
+        self.assertEqual(L[:3], ["_GLASS_SOAK BASELINE=1",
+                                 "_NOZZLE_TO_TEMP TEMP=150",
+                                 "_TOUCH_NOZZLE_WIPE TEMP=220.0"])
+        for off in ("LiDAR_Soak", "Adaptive_Glass_Soak"):
+            p = printer(extra=merged(self.LIDAR, {
+                "output_pin " + off: {"value": 0.0}}))
+            self.assertEqual(index_of(lines(WIPE, p, {"TEMP": "220"}),
+                                      "_GLASS_SOAK"), -1)
+
     def test_no_wipe_when_switched_off(self):
         for p in (printer(touch=0.0), printer(clean=0.0),
                   printer(extra={TOUCH: {"enabled": False}})):
             self.assertEqual(lines(WIPE, p, {"TEMP": "220"}), [])
+
+
+@unittest.skipUnless(HAVE_JINJA, "jinja2 missing")
+class PreheatTests(unittest.TestCase):
+    """The nozzle warms up over the last strip of the bare scan, below the
+    temperature where it runs."""
+
+    def scan(self, **params):
+        p = printer(extra={
+            "print_stats": {"state": "printing", "filename": "a.gcode"},
+            "output_pin First_Layer_Check": {"value": 1.0},
+            "output_pin PA_Calibration": {"value": 0.0}})
+        L = lines("gcode_macro _LIDAR_PRINT_SCAN", p,
+                  dict({"PROFILE": "2026-12-22"}, **params))
+        return L[index_of(L, "FIRST_LAYER_SCAN PHASE=before")]
+
+    def test_preheat(self):
+        for temp, want in (("220", "180"), ("200", "170.0"), ("260", "180"),
+                           (None, "0")):
+            line = self.scan(**({} if temp is None
+                                else {"EXTRUDER_TEMP": temp}))
+            self.assertIn(" PREHEAT=%s" % want, line)
+            self.assertNotIn("PREHEAT=-", line)
 
 
 @unittest.skipUnless(HAVE_JINJA, "jinja2 missing")

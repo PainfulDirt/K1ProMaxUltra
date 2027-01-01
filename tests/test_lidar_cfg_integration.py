@@ -28,9 +28,11 @@ STATS = "gcode_macro SET_PRINT_STATS_INFO"
 
 NEW_PINS = {"LiDAR_Soak": ("lidar_soak_pin", "sw_lidar_soak"),
             "Plate_Check": ("plate_check_pin", "sw_plate_check"),
-            "Purge_Check": ("purge_check_pin", "sw_purge_check")}
+            "Purge_Check": ("purge_check_pin", "sw_purge_check"),
+            "PA_Calibration": ("pa_calibration_pin", "sw_pa_calibration")}
 PREFLIGHT_SWITCHES = ("LiDAR_Mesh", "LiDAR_Soak", "Plate_Check",
-                      "Purge_Check", "First_Layer_Check", "First_Layer_Learn")
+                      "Purge_Check", "PA_Calibration", "First_Layer_Check",
+                      "First_Layer_Learn")
 
 RAW = ('EXTRUDER_TEMP=220 BED_TEMP=60 FILAMENT_NAME="PLA @K1 Max Tuned"'
        ' PLATE="Textured PEI Plate" NOZZLE=0.4')
@@ -180,6 +182,19 @@ class SoakTests(unittest.TestCase):
                                      "STEP"), -1, L)
         # W1 removed _START_STATE (ruling 5)
         self.assertFalse(any("_START_STATE" in l for l in L), L)
+
+    def test_baseline_is_one_reading_at_the_same_spots(self):
+        soak = lines(SOAK, soak_printer({"LiDAR_Soak": 1}))
+        L = lines(SOAK, soak_printer({"LiDAR_Soak": 1}), {"BASELINE": "1"})
+        i = index_of(L, "LIDAR_SOAK")
+        self.assertTrue(L[i].endswith(" BASELINE=1"), L[i])
+        self.assertNotIn("FALLBACK", L[i])
+        self.assertEqual(spots_of(L[i]),
+                         spots_of(soak[index_of(soak, "LIDAR_SOAK")]))
+        # never the probe soak, whatever the switch
+        for sw in ({"LiDAR_Soak": 1}, {}):
+            L = lines(SOAK, soak_printer(sw), {"BASELINE": "1"})
+            self.assertEqual(index_of(L, "_GLASS_SOAK_PROBE"), -1, L)
 
     def test_spots_are_bed_positions(self):
         # ruling 2: the probe soak's points are nozzle positions (the probe

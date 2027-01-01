@@ -2418,6 +2418,8 @@ class Lidar:
         # LIDAR_SOAK: None until it runs, True when the LiDAR could not soak
         # (_GLASS_SOAK_PROBE IF_LIDAR_FAILED=1 then runs the probe soak)
         self.soak_failed = None
+        # LIDAR_SOAK BASELINE=1: the reading before the nozzle wipe
+        self.soak_base = None
         # (job key, plate) of the last mesh the learned map was taken off
         self.corrmap_applied = None
         for cmd in ("LIDAR_STATUS", "LIDAR_SCAN", "LIDAR_PA_CREALITY",
@@ -2430,7 +2432,7 @@ class Lidar:
                     "LIDAR_PA_FLOW_STEP", "LIDAR_FLOW_SAVE", "LIDAR_PA_SAVE",
                     "LIDAR_PLATE", "FIRST_LAYER_BIAS", "LIDAR_PREFLIGHT",
                     "LIDAR_SOAK", "LIDAR_PURGE_CHECK",
-                    "LIDAR_LAYER_CHECK", "LIDAR_TREND"):
+                    "LIDAR_LAYER_CHECK", "LIDAR_TREND", "LIDAR_PRINT_PA"):
             fn = self._keyed(cmd, getattr(self, "cmd_" + cmd))
             if cmd in self.TEMP_LOGGED:
                 fn = self._temp_logged(cmd, fn)
@@ -3717,13 +3719,16 @@ class Lidar:
         " every 40 s until the bed stops moving (BED_TEMP= heats first,"
         " SPOTS=\"x,y;...\", FORCE=1 with the switch off); on a LiDAR"
         " failure the probe soak runs (FALLBACK=0: only lidar.soak_failed is"
-        " set, the caller runs it); never fails")
+        " set, the caller runs it); BASELINE=1: only one reading, before the"
+        " nozzle wipe, for the soak after it; never fails")
 
     def cmd_LIDAR_SOAK(self, gcmd):
         # never raises: a LiDAR failure becomes the probe soak. FALLBACK=0
         # (from inside _GLASS_SOAK): only soak_failed is set and the caller
         # runs the probe soak; _GLASS_SOAK run from here would be refused by
         # Klipper as a recursive macro call
+        if str(gcmd.get("BASELINE", "0")).strip() == "1":
+            return self._soak_take_base(gcmd)
         self.soak_failed = None
         fallback = str(gcmd.get("FALLBACK", "1")).strip() != "0"
         try:
@@ -3753,6 +3758,78 @@ class Lidar:
                                   " (%s)" % (e,))
             except Exception:
                 logging.exception("LIDAR_SOAK: console")
+
+    # BASELINE=1: one reading before START_PRINT's nozzle wipe
+    SOAK_BASE_HOT = 300.0            # s the bed is at temperature before it
+    SOAK_BASE_AGE = 900.0            # s it is good for
+
+    def _soak_bed(self):
+        """(bed target, stable since: reactor time or None). The start
+        report watches the bed; without it there is no baseline."""
+        now = self.reactor.monotonic()
+        bed = self.printer.lookup_object("heater_bed", None)
+        sr = self.printer.lookup_object("start_report", None)
+        return (bed.get_status(now).get("target") if bed else None,
+                sr.get_status(now).get("bed_stable_since") if sr else None)
+
+    def _soak_take_base(self, gcmd):
+        """LIDAR_SOAK BASELINE=1, before the nozzle wipe: where the glass is
+        now. The wipe takes over two minutes; when the soak's first check
+        after it finds the glass unmoved, that was the soak. Only on a bed
+        that has been hot for a while (after another print, preheated): a
+        fresh one moves for sure. Never fails: without it the soak runs as
+        usual."""
+        self.soak_base = None
+        try:
+            now = self.reactor.monotonic()
+            target, since = self._soak_bed()
+            pin = self.printer.lookup_object("output_pin Adaptive_Glass_Soak",
+                                             None)
+            if pin is None or not pin.get_status(now).get("value", 0) > 0 \
+                    or not self._macro_vars("_GLASS_SOAK").get(
+                        "enabled", True) \
+                    or since is None or now - since < self.SOAK_BASE_HOT \
+                    or self._preflight_blocked():
+                return
+            z = self.scan_z
+            route = self._soak_route(gcmd, self._soak_spots(gcmd), z)
+            self._soak_last_spots = list(route)
+            self.gcode.run_script_from_command(
+                "SAVE_GCODE_STATE NAME=_lidar_soak")
+            try:
+                self._soak_go_up(route[0], z)
+                t = self.reactor.monotonic()
+                cur = self._soak_check(route, z)
+            finally:
+                if not self.printer.is_shutdown():
+                    self.gcode.run_script_from_command(
+                        "RESTORE_GCODE_STATE NAME=_lidar_soak")
+            self.soak_base = {"time": t, "readings": cur, "target": target,
+                              "route": list(route)}
+        except Exception:
+            logging.exception("LIDAR_SOAK BASELINE=1")
+
+    def _soak_use_base(self, route):
+        """The baseline's (time, readings) when it fits this soak, once."""
+        b, self.soak_base = self.soak_base, None
+        if b is None or b["route"] != list(route) or \
+                self.reactor.monotonic() - b["time"] > self.SOAK_BASE_AGE:
+            return None
+        target, since = self._soak_bed()
+        if since is None or since > b["time"] or target != b["target"]:
+            return None
+        return b["time"], b["readings"]
+
+    def _soak_go_up(self, home, z):
+        """To the home spot at scan height: up first, down last, never low
+        across the plate."""
+        xo, yo = self._xo(z), self._yo(z)
+        pos = self.printer.lookup_object("toolhead").get_position()
+        zm = "G0 Z%.3f F600" % (z,)
+        xy = "G0 X%.3f Y%.3f F%.0f" % (home[0] - xo, home[1] - yo,
+                                        max(self.speed, 150.0) * 60.0)
+        self.gcode.run_script_from_command(
+            "G90\n%s\n%s" % ((zm, xy) if pos[2] < z else (xy, zm)))
 
     def _soak(self, gcmd):
         """The soak; None when done (settled, not settled, switched off),
@@ -3790,19 +3867,17 @@ class Lidar:
             " times in a row (at most %d checks)" % (
                 len(route), len(route) - 1, cfg["interval"],
                 cfg["threshold"], cfg["settled_needed"], cfg["max_checks"]))
-        toolhead = self.printer.lookup_object("toolhead")
-        xo, yo = self._xo(z), self._yo(z)
-        home = route[0]
-        zm = "G0 Z%.3f F600" % (z,)
-        xy = "G0 X%.3f Y%.3f F%.0f" % (home[0] - xo, home[1] - yo,
-                                        max(self.speed, 150.0) * 60.0)
-        pos = toolhead.get_position()
         history, prev, n, settled, change = [], None, 0, False, None
+        # the readings so far (time, mm per spot), the one from before the
+        # nozzle wipe first; the bed also counts as settled when it is where
+        # it was settled_needed intervals ago
+        base = self._soak_use_base(route)
+        seen = [] if base is None else [base]
+        apart = cfg["settled_needed"] * cfg["interval"]
+        by_base = False
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_lidar_soak")
         try:
-            # up first, down last: never low across the plate
-            self.gcode.run_script_from_command(
-                "G90\n%s\n%s" % ((zm, xy) if pos[2] < z else (xy, zm)))
+            self._soak_go_up(route[0], z)
             for n in range(1, cfg["max_checks"] + 1):
                 if n > 1:
                     self.reactor.pause(self.reactor.monotonic()
@@ -3810,16 +3885,21 @@ class Lidar:
                     if self.printer.is_shutdown():
                         logging.info("LIDAR_SOAK: printer shut down")
                         return None
+                now = self.reactor.monotonic()
                 cur = self._soak_check(route, z)
                 temp = self._module_temp()
                 change = lidar_checks.soak_change(prev, cur)
                 if prev is not None:
                     history.append(change)
                 prev = cur
+                old = [s for s in seen if now - s[0] >= apart]
+                since = lidar_checks.soak_change(old[-1][1], cur) \
+                    if old else None
+                seen.append((now, cur))
                 self._trend_log("soak", {
                     "date": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "method": "lidar", "check": n, "change": change,
-                    "readings": cur, "module_c": temp,
+                    "readings": cur, "module_c": temp, "since": since,
                     "spots": [list(s) for s in route]})
                 gcmd.respond_info(
                     "LiDAR soak: check %d: %s (module %s)" % (
@@ -3831,6 +3911,11 @@ class Lidar:
                                              cfg["settled_needed"]):
                     settled = True
                     break
+                if lidar_checks.soak_back(history, since, cfg["threshold"],
+                                          cfg["settled_needed"]):
+                    settled, change = True, since
+                    by_base = base is not None and old[-1] is base
+                    break
         finally:
             # (each check switches the laser off in its own finally; after
             # a shutdown no command runs)
@@ -3838,8 +3923,10 @@ class Lidar:
                 self.gcode.run_script_from_command(
                     "RESTORE_GCODE_STATE NAME=_lidar_soak")
         if settled:
-            msg = "LiDAR soak: settled after %d checks (largest change" \
-                " %.4f mm)" % (n, change)
+            msg = "LiDAR soak: settled after %d check%s (largest change" \
+                " %.4f mm%s)" % (
+                    n, "" if n == 1 else "s", change,
+                    " since before the nozzle wipe" if by_base else "")
         else:
             msg = "LiDAR soak: not settled after %d checks" % (n,)
             self._notify(msg, "warn")
@@ -5303,6 +5390,12 @@ class Lidar:
                 if ref is not None:
                     bx0, bx1 = min(bx0, ref[0]), max(bx1, ref[0])
                     by0, by1 = min(by0, ref[1]), max(by1, ref[1])
+                # the PA calibration beside this print needs a true first
+                # layer height too (LIDAR_PRINT_PA STEP=PLAN ran before)
+                spot = self._ppa_area()
+                if spot is not None:
+                    bx0, bx1 = min(bx0, spot[0]), max(bx1, spot[2])
+                    by0, by1 = min(by0, spot[1]), max(by1, spot[3])
                 x0 = max(x0, bx0 - m)
                 x1 = min(x1, bx1 + m)
                 y0 = max(y0, by0 - m)
@@ -6814,6 +6907,8 @@ class Lidar:
             bm.set_mesh(None)
         try:
             for i, x in enumerate(fl["strips"]):
+                if phase == "before" and i == len(fl["strips"]) - 1:
+                    self._fl_preheat(fl)
                 name = "fl_%s%02d" % (phase[0], i)
                 self._scan_dwell(name, x, fl["y0"], fl["y1"], fl["step"],
                                  fl["z"])
@@ -6823,6 +6918,18 @@ class Lidar:
             if bm is not None:
                 bm.set_mesh(mesh)
         fl["z_" + phase] = round(fl["z"] + self._fl_z_offset(), 5)
+
+    def _fl_preheat(self, fl):
+        """The last bare strip is being scanned: the nozzle heats up to
+        PREHEAT= meanwhile, low enough not to run yet, so the wait before the
+        purge is shorter. Only up, never a cold nozzle."""
+        heat = fl.get("preheat") or 0.0
+        heater = self.printer.lookup_object("toolhead").get_extruder() \
+            .get_heater()
+        target = heater.get_status(self.reactor.monotonic())["target"]
+        if 0.0 < target < heat:
+            fl["temps_before"] = self._temps()
+            self.gcode.run_script_from_command("M104 S%.0f" % (heat,))
 
     def _fl_before(self, gcmd):
         self.fl = None
@@ -6887,6 +6994,8 @@ class Lidar:
                        filament_name=gcmd.get("FILAMENT_NAME", "") or "",
                        file=ps.get_status(self.reactor.monotonic()).get(
                            "filename") if ps is not None else "",
+                       preheat=gcmd.get_float("PREHEAT", 0.0, minval=0.0,
+                                              maxval=200.0),
                        armed=False)
         t0 = self.reactor.monotonic()
         try:
@@ -6900,7 +7009,7 @@ class Lidar:
             self._report("fl_check", str(e), armed=0)
             return
         self.fl["armed"] = True
-        self.fl["temps_before"] = self._temps()
+        self.fl.setdefault("temps_before", self._temps())
         gcmd.respond_info(
             "First-layer check: bare plate scanned, %d strips X%.0f-%.0f,"
             " Y%.0f-%.0f every %.1fmm, %.0fs (the first layer is scanned"
@@ -7894,47 +8003,63 @@ class Lidar:
             self._scan_dwell(s["name"] + suffix, s["x"], s["y0"], s["y1"],
                              0.4, 3.0, job=t.get("job"))
 
+    def _pf_bare(self, t, temp=150.0, photo=True):
+        """The bare plate before the test is printed: nozzle cool (no ooze on
+        the plate), exposure for this plate, a plate photo (photo exposure,
+        fallback decision; photo=False: the LiDAR alone measures), the
+        strips."""
+        self.gcode.run_script_from_command(
+            "M104 S%.0f\nTEMPERATURE_WAIT SENSOR=extruder MAXIMUM=155" % (
+                temp,))
+        pp = t["plate_photo"]
+        self._pf_goto(pp["x"], pp["y"])
+        ae = self._job_exposure()
+        t["exposure"], t["x_range"] = ae["exposure"], ae.get("x_range")
+        ph = self._pf_photo(t, "plate", pp["x"], pp["y"], 1000) if photo \
+            else {}
+        med = ph.get("median") or 0.0    # None: brightness unreadable
+        t["photo_exposure"] = 2000 if med < 20 else 1000
+        # LiDAR PA strips: asked for, or a bright plate (the camera's
+        # fallback)
+        t["lidar_pa"] = "pa" in t and (
+            t["pa"].get("method", "ir") != "ir" or med > 60)
+        if t["lidar_pa"]:
+            s = t["pa_strip"]
+            self._scan_dwell("pf_pa_base", s["x"], s["y0"], s["y1"], 0.4,
+                             3.0, job=t.get("job"))
+        self._pf_strips(t)
+        if not photo:
+            self.gcode.respond_info(
+                "LiDAR calibration: exposure %d (%s), bare plate scanned" % (
+                    t["exposure"], ae.get("x_range")))
+            return
+        self.gcode.respond_info(
+            "LiDAR calibration: exposure %d (%s), plate %.0f -> photos at"
+            " %d%s%s" % (t["exposure"], ae.get("x_range"), med,
+                         t["photo_exposure"],
+                         ", LiDAR PA strip too" if t["lidar_pa"] else "",
+                         ", %d bare band strips" % len(t["strips"])
+                         if t.get("strips") else ""))
+
+    def _pf_photos(self, t):
+        """The printed test: its photos and strips (nozzle cool)."""
+        e = t.get("photo_exposure", 2000)
+        for ph in t["photos"]:
+            self._pf_photo(t, ph["name"], ph["x"], ph["y"],
+                           ph.get("exposure") or e)
+        if t.get("lidar_pa"):
+            s = t["pa_strip"]
+            self._scan_dwell("pf_pa_scan", s["x"], s["y0"], s["y1"], 0.4,
+                             3.0, job=t.get("job"))
+        self._pf_strips(t, "_after")
+
     def cmd_LIDAR_PA_FLOW_STEP(self, gcmd):
         t = self._pf_job(gcmd)
         step = gcmd.get("STEP", "").upper()
         if step == "BARE":
-            # nozzle cool (no ooze on the plate), exposure for this plate,
-            # a plate photo (photo exposure, fallback decision), the strips
-            self.gcode.run_script_from_command(
-                "M104 S150\nTEMPERATURE_WAIT SENSOR=extruder MAXIMUM=155")
-            pp = t["plate_photo"]
-            self._pf_goto(pp["x"], pp["y"])
-            ae = self._job_exposure()
-            t["exposure"], t["x_range"] = ae["exposure"], ae.get("x_range")
-            ph = self._pf_photo(t, "plate", pp["x"], pp["y"], 1000)
-            med = ph.get("median") or 0.0    # None: brightness unreadable
-            t["photo_exposure"] = 2000 if med < 20 else 1000
-            # LiDAR PA strips: asked for, or a bright plate (the camera's
-            # fallback)
-            t["lidar_pa"] = "pa" in t and (
-                t["pa"].get("method", "ir") != "ir" or med > 60)
-            if t["lidar_pa"]:
-                s = t["pa_strip"]
-                self._scan_dwell("pf_pa_base", s["x"], s["y0"], s["y1"], 0.4,
-                                 3.0, job=t.get("job"))
-            self._pf_strips(t)
-            self.gcode.respond_info(
-                "LiDAR calibration: exposure %d (%s), plate %.0f -> photos at"
-                " %d%s%s" % (t["exposure"], ae.get("x_range"), med,
-                             t["photo_exposure"],
-                             ", LiDAR PA strip too" if t["lidar_pa"] else "",
-                             ", %d bare band strips" % len(t["strips"])
-                             if t.get("strips") else ""))
+            self._pf_bare(t)
         elif step == "PHOTOS":
-            e = t.get("photo_exposure", 2000)
-            for ph in t["photos"]:
-                self._pf_photo(t, ph["name"], ph["x"], ph["y"],
-                               ph.get("exposure") or e)
-            if t.get("lidar_pa"):
-                s = t["pa_strip"]
-                self._scan_dwell("pf_pa_scan", s["x"], s["y0"], s["y1"], 0.4,
-                                 3.0, job=t.get("job"))
-            self._pf_strips(t, "_after")
+            self._pf_photos(t)
         elif step == "ANALYZE":
             try:
                 self._pf_analyze(t)
@@ -8013,6 +8138,267 @@ class Lidar:
             "LiDAR pressure advance: %.4f for %s (%s, saved for this"
             " filament, used from the next START_PRINT)" % (
                 pa["pa"], key, how))
+
+    # ------------------------------- PA calibration beside a print
+    # The PA_Calibration switch: START_PRINT prints the PA lines of
+    # LIDAR_PA_FLOW_CALIBRATE where the plate stays free, measures them with
+    # the LiDAR (PA_METHOD=LIDAR: a bare and a printed strip, no camera) and
+    # prints the part with the result (saved for the filament too). In three
+    # steps, because the pieces belong at different points of START_PRINT:
+    # PLAN before the bed mesh (which then covers the spot too), BARE with
+    # the nozzle still cool, PRINT once it is hot and before the purge line
+    # (which primes the nozzle again). Whatever goes wrong costs the
+    # calibration, never the print: no step raises.
+    ppa = None                # the planned calibration of this print
+    PPA_EDGE = (5.0, 5.0, 295.0, 280.0)   # the plate the test may use
+    PPA_REACH_MARGIN = 1.0                # mm inside the travel limits
+    PPA_GAP = 3.0             # mm between the purge line and the test
+    PPA_PATCH_MARGIN = 32.0   # mm Purge_Check's patch takes beside the print
+    PPA_PRIME = 25.0          # mm of filament (and line) before the PA lines
+    PPA_MIN_TEMP = 170.0      # C: nothing is printed with a colder target
+
+    desc_LIDAR_PRINT_PA = (
+        "Step of the PA calibration START_PRINT runs beside the print"
+        " (PA_Calibration switch): STEP=PLAN, BARE or PRINT; never fails")
+
+    def cmd_LIDAR_PRINT_PA(self, gcmd):
+        step = (self._job_param(gcmd, "STEP") or "").upper()
+        fn = {"PLAN": self._ppa_plan, "BARE": self._ppa_bare,
+              "PRINT": self._ppa_print}.get(step)
+        if fn is None:
+            raise gcmd.error("LIDAR_PRINT_PA: STEP=PLAN, BARE or PRINT")
+        if step == "PLAN":
+            self.ppa = None
+        elif self.ppa is None or self.ppa["file"] != self._print_file():
+            self.ppa = None
+            return            # PLAN said why, or the switch was off then
+        try:
+            reason = fn(gcmd)
+        except Exception as e:
+            logging.exception("LIDAR_PRINT_PA %s", step)
+            reason = "%s" % (e,)
+        if reason is not None:
+            self.ppa = None
+            msg = ("PA calibration: skipped (%s), the print uses the saved or"
+                   " the file's PA" % (reason,))
+            try:
+                gcmd.respond_info(msg)
+            except Exception:
+                logging.exception("LIDAR_PRINT_PA: console")
+            self._report("pa_cal", msg, result="skipped")
+
+    def _print_file(self):
+        """The file being printed, None outside a print."""
+        st = self.printer.lookup_object("print_stats").get_status(
+            self.reactor.monotonic())
+        return st.get("filename") if st.get("state") in (
+            "printing", "paused") else None
+
+    def _ppa_area(self):
+        """The planned test's area (x0, y0, x1, y1) of this print, or None."""
+        if self.ppa is None or self.ppa["file"] != self._print_file():
+            return None
+        return self.ppa["test"]["area"]
+
+    def _ppa_reach(self, z):
+        """(xmin, xmax, ymin, ymax) of the test's origins: nozzle (prime
+        line X-12 to the last line X+20, Y to Y+120) and laser (the strip at
+        X+10, Y-3 to Y+123) stay inside the travel."""
+        st = self.printer.lookup_object("toolhead").get_status(
+            self.reactor.monotonic())
+        lo, hi = st["axis_minimum"], st["axis_maximum"]
+        xo, yo, m = self._xo(z), self._yo(z), self.PPA_REACH_MARGIN
+        return (max(lo[0] + 12.0, lo[0] + xo - 10.0) + m,
+                min(hi[0] - 20.0, hi[0] + xo - 10.0) - m,
+                max(lo[1], lo[1] + yo + 3.0) + m,
+                min(hi[1] - 120.0, hi[1] + yo - 123.0) - m)
+
+    def _ppa_plan(self, gcmd):
+        """Find a free spot and get the test's plan. None when planned."""
+        fname = self._print_file()
+        if fname is None:
+            return "only inside a file print"
+        if not self.service:
+            return "no LiDAR service"
+        if self.svc_local:
+            return "needs the Pi, the analysis is too heavy for the printer"
+        if self._preflight_blocked():
+            return "the LiDAR pre-flight failed (%s)" % (
+                (self.preflight or {}).get("reason") or "?",)
+        area = print_area(self._job_param(gcmd, "PRINT_MIN") or "",
+                          self._job_param(gcmd, "PRINT_MAX") or "")
+        if area is None:
+            return "the file does not say where it prints (PRINT_MIN/MAX)"
+        temp = self._job_param(gcmd, "EXTRUDER_TEMP", float)
+        if temp is None or temp < self.PPA_MIN_TEMP:
+            return "no nozzle temperature (EXTRUDER_TEMP)"
+        kamp = self.printer.lookup_object("gcode_macro _KAMP_Settings", None)
+        kv = getattr(kamp, "variables", None) or {}
+        margin = float(kv.get("purge_margin", 15.0)) + self.PPA_GAP
+        pin = self.printer.lookup_object("output_pin Purge_Check", None)
+        if pin is not None and pin.get_status(
+                self.reactor.monotonic()).get("value", 0) > 0:
+            margin = max(margin, self.PPA_PATCH_MARGIN)
+        eo = self.printer.lookup_object("exclude_object", None)
+        objs = eo.get_status(self.reactor.monotonic()).get(
+            "objects", []) if eo is not None else []
+        busy = lidar_checks.print_keepout(
+            area, [o.get("polygon") or [] for o in objs], margin,
+            float(kv.get("purge_amount", 48.0)) + 10.0)
+        bmc = getattr(self.printer.lookup_object("bed_mesh", None), "bmc",
+                      None)
+        spot = None
+        for x, y in lidar_checks.pa_spots(
+                busy, self._ppa_reach(3.0), self.PPA_EDGE,
+                getattr(bmc, "zero_ref_pos", None)):
+            try:
+                self._check_reach(gcmd, [
+                    (x - 12.0, y, x - 12.0, y + 120.0),
+                    (x - 12.0, y + 120.0, x + 20.0, y + 120.0),
+                    (x + 20.0, y + 120.0, x + 20.0, y),
+                    (x + 20.0, y, x - 12.0, y)], need_homed=False)
+                self._check_reach(gcmd, [(x + 10.0, y - 3.0, x + 10.0,
+                                          y + 123.0)], z=3.0,
+                                  need_homed=False)
+            except self.printer.command_error:
+                continue
+            spot = (x, y)
+            break
+        if spot is None:
+            return "no free 38x124 mm beside the print"
+        toolhead = self.printer.lookup_object("toolhead")
+        ext = toolhead.get_extruder()
+        plan = self._svc({"cmd": "pf_plan", "params": {
+            "tests": ["pa"], "pa_method": "lidar", "extruder_temp": temp,
+            "bed_temp": self._job_param(gcmd, "BED_TEMP", float) or 0.0,
+            "filament_name": self._job_param(gcmd, "FILAMENT_NAME") or "",
+            "filament_type": self._job_param(gcmd, "FILAMENT_TYPE") or "",
+            "x": spot[0], "y": spot[1], "pa_keep": 0.0,
+            "fil_area": getattr(ext, "filament_area", 2.405),
+            "max_accel": toolhead.max_accel}})
+        moves = lidar_checks.pa_inline_moves(plan["gcode"])
+        self._check_reach(gcmd, plan["laser_segments"], z=3.0,
+                          need_homed=False)
+        test = dict(plan["test"], job=time.strftime("%Y%m%d-%H%M%S"))
+        self.ppa = {"file": fname, "test": test, "moves": moves,
+                    "x": spot[0], "y": spot[1], "temp": temp, "bare": False,
+                    "min": "%.3f,%.3f" % area[:2],
+                    "max": "%.3f,%.3f" % area[2:]}
+        a = test["area"]
+        gcmd.respond_info(
+            "PA calibration: planned beside the print, X%.0f-%.0f"
+            " Y%.0f-%.0f" % (a[0], a[2], a[1], a[3]))
+        return None
+
+    def _ppa_bare(self, gcmd):
+        """The spot's bare plate, nozzle cool (START_PRINT heats it later)."""
+        target = self._ppa_heater()[1]
+        self._pf_bare(self.ppa["test"], min(target, 150.0), photo=False)
+        self.ppa["bare"] = True
+        return None
+
+    def _ppa_heater(self):
+        """(temperature, target) of the nozzle."""
+        return self.printer.lookup_object("toolhead").get_extruder(
+            ).get_heater().get_temp(self.reactor.monotonic())
+
+    def _ppa_print(self, gcmd):
+        """Print the lines, measure them, use the PA. Called hot, parked for
+        the purge; ends the same way."""
+        p, self.ppa = self.ppa, None
+        t, run = p["test"], self.gcode.run_script_from_command
+        if not p["bare"]:
+            return "the bare plate was not scanned"
+        target = self._ppa_heater()[1]
+        if target < self.PPA_MIN_TEMP:
+            return "the nozzle is not heated"
+        toolhead = self.printer.lookup_object("toolhead")
+        accel = toolhead.max_accel
+        pa_was = toolhead.get_extruder().get_status(
+            self.reactor.monotonic()).get("pressure_advance", 0.0)
+        kamp = self.printer.lookup_object("gcode_macro _KAMP_Settings", None)
+        kv = getattr(kamp, "variables", None) or {}
+        feed = float(kv.get("flow_rate", 12.0)) / 5.0 * 60.0
+        x, y = p["x"] - 12.0, p["y"] + 58.0
+        gcmd.respond_info("PA calibration: printing 9 lines beside the print")
+        lines = [
+            # a purge line behind the test's own prime line, which is too
+            # short for a nozzle that oozed while it heated up
+            "M221 S100", "M83", "G90",
+            "SET_VELOCITY_LIMIT ACCEL=%.0f" % (min(5000.0, accel),),
+            "G1 Z3 F600", "G0 X%.3f Y%.3f F9000" % (x, y),
+            "G0 Z%.3f F600" % (float(kv.get("purge_height", 0.5)),),
+            "G1 E%.2f F%.0f" % (float(kv.get("tip_distance", 7.0)), feed),
+            "G1 Y%.3f E%.2f F%.0f" % (y + self.PPA_PRIME, self.PPA_PRIME,
+                                      feed),
+            "G1 E-0.5 F2100",
+            "G0 Y%.3f F9000" % (y + self.PPA_PRIME + 10.0,),
+            "M106 S64"] + p["moves"] + [
+            # cool down over that purge line, nothing drips on the PA lines
+            "G90", "G1 Z3 F600",
+            "G0 X%.3f Y%.3f F9000" % (x, y + self.PPA_PRIME / 2.0),
+            "M104 S150", "M106 S255",
+            "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=155", "M106 S0"]
+        run("SAVE_GCODE_STATE NAME=_lidar_print_pa")
+        try:
+            try:
+                run("\n".join(lines))
+                self._pf_photos(t)
+            finally:
+                self._ppa_restore(p, target, accel, pa_was)
+            return self._ppa_result(gcmd, t, p["temp"])
+        finally:
+            # hot again on every path: the purge line comes next
+            run("M109 S%.0f" % (target,))
+
+    def _ppa_restore(self, p, target, accel, pa_was):
+        """Everything as before the test, heating again and parked where the
+        purge starts. Each line on its own: one that fails (after an error in
+        the test) must not keep the others from running."""
+        for line in ("M106 S0", "G90", "G1 Z3 F600",
+                     "RESTORE_GCODE_STATE NAME=_lidar_print_pa",
+                     "SET_VELOCITY_LIMIT ACCEL=%.0f" % (accel,),
+                     "SET_PRESSURE_ADVANCE ADVANCE=%.4f FORCE=1" % (pa_was,),
+                     "M104 S%.0f" % (target,),
+                     "_SAF_SMART_PARK PRINT_MIN=%s PRINT_MAX=%s" % (
+                         p["min"], p["max"])):
+            try:
+                self.gcode.run_script_from_command(line)
+            except Exception:
+                logging.exception("LIDAR_PRINT_PA: %s", line)
+
+    def _ppa_result(self, gcmd, t, temp):
+        """The measured PA: saved for the filament and used by this print.
+        None, or why there is none. temp: the first layer's nozzle C."""
+        r = self._svc({"cmd": "pf_analyze", "job": t["job"], "test": t},
+                      timeout=240.0)
+        pas = r.get("pas") or {}
+        for line in [l for m in sorted(pas) for l in pas[m].get("report")
+                     or []]:
+            gcmd.respond_info(line)
+        pa = r.get("pa")
+        if not pa or not pa.get("ok"):
+            return "not measured: %s" % ((pa or {}).get("reason")
+                                         or "no result",)
+        saved = dict(self._saved().get("filament_pa") or {})
+        key = self._pf_key(t)
+        saved[key] = round(pa["pa"], 4)
+        self.gcode.run_script_from_command(
+            'SAVE_VARIABLE VARIABLE=filament_pa VALUE="%s"' % (
+                repr(saved).replace(" ", ""),))
+        # as at the next START_PRINT: sets the PA and has the file's own
+        # SET_PRESSURE_ADVANCE replaced by it. TEMP: it also sets the Z offset
+        # again, without it the nozzle growth's share would be gone
+        self.gcode.run_script_from_command(
+            'FILAMENT_APPLY NAME="%s" TYPE="%s" TEMP=%.0f NOZZLE=%s' % (
+                t.get("filament_name", ""), t.get("filament_type", ""), temp,
+                self._saved_nozzle()))
+        self._bench_supersede("pa")
+        msg = "PA calibration: %.4f for %s, used by this print and saved" % (
+            pa["pa"], key)
+        gcmd.respond_info(msg)
+        self._report("pa_cal", msg, pa=round(pa["pa"], 4))
+        return None
 
     BENCH_FILE = "flow_benchmark.json"
     BENCH_WHAT = (("pa", "PA", "LIDAR_PA_SAVE", lambda v: "%.4f" % v["pa"]),

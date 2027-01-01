@@ -99,13 +99,19 @@ With `First_Layer_Check` on, the LiDAR scans the bare plate under the objects be
 
 ## Pressure advance
 
-`LIDAR_PA_CALIBRATION`: `EXTRUDER_TEMP=`, `BED_TEMP=` (default 210/60), `FILAMENT_NAME=` (default: the last printed filament), `X=`/`Y=` (default 100/35; keep X86–124 Y33–157 clear), `PA_START=`/`PA_STEP=`, `METHOD=` (default `IR`).
+`LIDAR_PA_CALIBRATION`: `EXTRUDER_TEMP=`, `BED_TEMP=` (default 210/60), `FILAMENT_NAME=` (default: the last printed filament), `X=`/`Y=` (default 100/35; keep X86–124 Y33–157 clear), `PA_START=`/`PA_STEP=`, `METHOD=` (default `LIDAR`).
 
-It prints 9 PA lines (PA 0.00–0.08) as a real print, photographed by the LiDAR's **camera** after a cool-down (line width to a few µm). Inside START_PRINT, before the purge, the Pi picks the exposure for the plate and takes a plate photo. PA comes from how the lines bulge after slowing down and thin after speeding up, and is applied and saved for this filament and nozzle.
+It prints 9 PA lines (PA 0.00–0.08) as a real print and measures them with the **LiDAR**: a bare strip over the lines before the purge, the same strip after the print and a cool-down, and from both the lines' cross-sections around the speed changes. PA comes from how the lines bulge after slowing down and thin after speeding up, and is applied and saved for this filament and nozzle. Thin translucent lines read wrong, and on black PEI the outer lines may fall outside the usable laser line (±9 mm vs ±10 mm).
 
-`METHOD=LIDAR` measures the same lines with the LiDAR instead (bare strip over the lines before the purge, the same strip after the print, the lines' cross-sections around the speed changes; the camera is the default because the LiDAR misreads thin translucent lines, and on black PEI the outer lines may fall outside the usable laser line, ±9 mm vs ±10 mm).
+`METHOD=IR` photographs the same lines with the LiDAR's camera instead (line width; inside START_PRINT, before the purge, the Pi picks the exposure for the plate and takes a plate photo). It was the default until 2026-12-31: up to then the camera gave a usable PA in 1 of 5 runs, the LiDAR in 3 of 3.
 
 `METHOD=BOTH` is a benchmark: both are measured and reported, nothing is saved, and Fluidd asks which to save (buttons run `LIDAR_PA_SAVE METHOD=IR` / `METHOD=LIDAR`, also typed, for the last benchmark). Needs the Pi service; the report is `pf-<job>.html` on the Pi.
+
+**Before every print:** the `PA_Calibration` switch (off by default) runs the LiDAR measurement (`METHOD=LIDAR`, no camera) inside START_PRINT, beside the part, and prints the part with the result (`LIDAR_PRINT_PA`, ~6 min; also saved for the filament):
+
+- The spot (38 × 124 mm, lines along Y) is chosen before the bed mesh, clear of the first layer, the purge line and the keep-out zones, where nozzle and laser both reach. The LiDAR mesh covers it too; a Microprobe mesh keeps its edge values there. The bare strip is scanned with the nozzle still cool.
+- After the heat-up and before the purge line it primes, prints the 9 lines, cools to 155 °C for the second strip and heats up again. The purge line then runs as always.
+- It never stops a print. Without room, the Pi, `PRINT_MIN`/`PRINT_MAX` from the presets or a clear result, one console line says why and the print goes on with the saved or the file's PA.
 
 ## Flow (experimental)
 

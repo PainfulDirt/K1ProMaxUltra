@@ -11,7 +11,7 @@ import unittest
 from tests.lidar_fixture import Recorder, command_error, make_lidar, \
     run_command
 
-from lidar_checks import soak_change, soak_settled
+from lidar_checks import soak_back, soak_change, soak_settled
 
 
 def setUpModule():
@@ -47,6 +47,20 @@ class TestSoakMath(unittest.TestCase):
         self.assertFalse(soak_settled([0.01, None]))
         self.assertFalse(soak_settled([0.01, 0.012]))
         self.assertTrue(soak_settled([0.05, 0.001], needed=1))
+
+    def test_soak_back(self):
+        # back where it was two checks ago, only noise in between
+        self.assertTrue(soak_back([0.014, 0.0135], 0.004))
+        # it moved away and came back: not noise
+        self.assertFalse(soak_back([0.05, 0.05], 0.0))
+        # small steps the same way add up
+        self.assertFalse(soak_back([0.011, 0.013], 0.024))
+        # the reading from before the wipe, no check in between
+        self.assertTrue(soak_back([], 0.011))
+        self.assertFalse(soak_back([], None))
+        self.assertFalse(soak_back([None], 0.001))
+        # only the last `needed` changes count
+        self.assertTrue(soak_back([0.08, 0.02, 0.01], 0.01))
 
 
 # --- the command -------------------------------------------------------------
@@ -426,6 +440,131 @@ class TestSoakCommand(unittest.TestCase):
         rig.run()
         self.assertNotIn("_GLASS_SOAK", rig.scripts())
         self.assertEqual(rig.check_no(), 1)
+
+    def test_noise_does_not_repeat_the_checks(self):
+        # 2026-12-28: the glass stood still, single changes of 12-16 um kept
+        # the soak going for 10 checks. The home spot and one corner, um
+        seen = [21, 17, 15, 15, 14, 19, 18, 21, 18, 15]
+        back = [63, 49, 60, 59, 66, 53, 41, 41, 48, 49]
+
+        def bed(check, spot):
+            return 3.0 + {1: seen, 2: back}.get(spot, [0] * 10)[
+                check - 1] / 1000.0
+        rig = SoakRig(bed=bed)
+        rig.run()
+        self.assertEqual(rig.check_no(), 3)
+        self.assertIn("settled after 3 checks", rig.said())
+
+
+class StartReport:
+    def __init__(self, since):
+        self.since = since
+
+    def get_status(self, eventtime):
+        return {"bed_stable_since": self.since}
+
+
+class TestSoakBaseline(unittest.TestCase):
+    """LIDAR_SOAK BASELINE=1: one reading before the nozzle wipe, so the
+    ~140 s of the wipe count as soak time."""
+    WIPE = 144.0
+
+    def rig(self, bed=None, since=0.0):
+        rig = SoakRig(bed=bed)
+        rig.printer.add_object("start_report", StartReport(since))
+        return rig
+
+    def wipe(self, rig, seconds=WIPE):
+        rig.reactor.pause(rig.reactor.monotonic() + seconds)
+
+    def test_still_glass_needs_one_check_after_the_wipe(self):
+        rig = self.rig()
+        rig.run(BASELINE="1")
+        self.assertEqual(rig.check_no(), 1)
+        self.assertEqual(rig.lidar._laser.calls[-1][0], (False,))
+        self.assertIsNone(rig.lidar.get_status(0.0)["soak_failed"])
+        self.wipe(rig)
+        t0 = rig.reactor.monotonic()
+        rig.run()
+        self.assertEqual(rig.check_no(), 2)
+        self.assertLess(rig.reactor.monotonic() - t0, 40.0)
+        self.assertIn("settled after 1 check", rig.said())
+        self.assertIn("before the nozzle wipe", rig.said())
+
+    def test_moved_during_the_wipe_soaks_on(self):
+        def bed(check, spot):
+            return 3.0 + (0.03 if spot == 3 and check > 1 else 0.0)
+        rig = self.rig(bed=bed)
+        rig.run(BASELINE="1")
+        self.wipe(rig)
+        rig.run()
+        # the usual three checks after it
+        self.assertEqual(rig.check_no(), 1 + 3)
+
+    def test_used_once(self):
+        rig = self.rig()
+        rig.run(BASELINE="1")
+        self.wipe(rig)
+        rig.run()
+        rig.run()
+        self.assertEqual(rig.check_no(), 2 + 3)
+
+    def test_only_on_a_bed_that_has_been_hot(self):
+        # just heated up: it moves for sure, the reading would be wasted
+        for since in (None, 990.0):
+            rig = self.rig(since=since)
+            rig.run(BASELINE="1")
+            self.assertEqual(rig.check_no(), 0)
+            self.assertEqual(rig.gcode.scripts, [])
+
+    def test_no_start_report_no_baseline(self):
+        rig = SoakRig()
+        rig.run(BASELINE="1")
+        self.assertEqual(rig.check_no(), 0)
+
+    def test_no_wipe_in_between_counts_nothing(self):
+        # the wipe was skipped after a few seconds: too short to say anything
+        rig = self.rig()
+        rig.run(BASELINE="1")
+        self.wipe(rig, 11.0)
+        rig.run()
+        self.assertEqual(rig.check_no(), 1 + 3)
+
+    def test_bed_not_stable_since(self):
+        rig = self.rig()
+        rig.run(BASELINE="1")
+        self.wipe(rig)
+        rig.printer.lookup_object("start_report").since = \
+            rig.reactor.monotonic() - 60.0
+        rig.run()
+        self.assertEqual(rig.check_no(), 1 + 3)
+
+    def test_other_spots(self):
+        rig = self.rig()
+        rig.run(BASELINE="1", SPOTS="150,150;40,40;200,40")
+        self.wipe(rig)
+        rig.run(SPOTS="150,150;60,40;200,40")
+        self.assertEqual(rig.check_no(), 1 + 3)
+
+    def test_failure_is_silent(self):
+        for exc in (command_error("LiDAR: driver timeout"),
+                    RuntimeError("bug")):
+            rig = self.rig(bed=lambda c, s: exc)
+            rig.run(BASELINE="1")
+            self.assertIsNone(rig.lidar.get_status(0.0)["soak_failed"])
+            self.assertNotIn("_GLASS_SOAK", rig.scripts())
+            self.assertEqual(rig.lidar._laser.calls[-1][0], (False,))
+            rig.bed = lambda c, s: 3.0
+            n = rig.check_no()
+            rig.run()
+            self.assertEqual(rig.check_no(), n + 3)
+
+    def test_switch_off(self):
+        rig = self.rig()
+        rig.printer.lookup_object(
+            "output_pin Adaptive_Glass_Soak").value = 0
+        rig.run(BASELINE="1")
+        self.assertEqual(rig.check_no(), 0)
 
 
 if __name__ == "__main__":

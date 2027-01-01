@@ -140,5 +140,44 @@ class PadTests(unittest.TestCase):
                           "G1 E7.00"])
 
 
+class PreheatTests(unittest.TestCase):
+    """The nozzle heats up over the last bare strip (2026-12-31: 25 s of
+    waiting for it after a 175 s scan)."""
+
+    def setUp(self):
+        self.lidar, self.printer = make_lidar()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.heater = self.printer.lookup_object("toolhead").extruder.heater
+        self.heater.temp, self.heater.target = 150.0, 150.0
+        self.lidar.fl = dict(_fl_state(), strips=[50.0, 76.0, 102.0],
+                             preheat=180.0)
+        self.lidar._svc = Recorder(result={"ok": True})
+        self.lidar._scan_dwell = Recorder(
+            fn=lambda name, *a, **k: self.gcode.scripts.append(name))
+
+    def scans(self, phase):
+        self.lidar._fl_scans(None, phase)
+        return [s for s in self.gcode.scripts
+                if s.startswith(("fl_", "M10"))]
+
+    def test_heats_over_the_last_strip(self):
+        self.assertEqual(self.scans("before"),
+                         ["fl_b00", "fl_b01", "M104 S180", "fl_b02"])
+        # what the check records is the nozzle of the scan before
+        self.assertEqual(self.lidar.fl["temps_before"][0], 150.0)
+
+    def test_never_over_the_printed_layer(self):
+        self.assertEqual(self.scans("after"), ["fl_a00", "fl_a01", "fl_a02"])
+
+    def test_only_up_and_only_a_heated_nozzle(self):
+        for target, preheat in ((0.0, 180.0), (200.0, 180.0), (150.0, 0.0),
+                                (150.0, None)):
+            self.gcode.scripts.clear()
+            self.heater.target = target
+            self.lidar.fl["preheat"] = preheat
+            self.assertEqual(self.scans("before"),
+                             ["fl_b00", "fl_b01", "fl_b02"])
+
+
 if __name__ == "__main__":
     unittest.main()

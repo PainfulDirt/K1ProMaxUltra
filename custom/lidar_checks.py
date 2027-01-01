@@ -343,6 +343,20 @@ def soak_settled(history, threshold=0.012, needed=2):
     return all(_num(c) and c < threshold for c in history[-needed:])
 
 
+def soak_back(history, since, threshold=0.012, needed=2, noise=2.0):
+    """The other way to be settled: the bed is within threshold of where it
+    was `needed` checks ago (since: soak_change to that reading, None =
+    none), and the changes in between (history, soak_change per check, the
+    last `needed` of them) are no larger than noise * threshold. One reading
+    scatters by 5-10 um, so single changes over the threshold on a glass that
+    stands still kept the soak going (2026-12-28: 10 checks where 3 would
+    do); steps the same way add up in `since`, a bed that left and came back
+    shows in history."""
+    if not _num(since) or since >= threshold:
+        return False
+    return all(_num(c) and c < noise * threshold for c in history[-needed:])
+
+
 # --- purge patch check (FL4) -------------------------------------------------
 def purge_patch_xy(print_min, print_max, reach, w=20.0, d=12.0, margin=8.0):
     """Where to print the w x d mm purge patch: its front-left corner (x, y),
@@ -367,6 +381,99 @@ def purge_patch_xy(print_min, print_max, reach, w=20.0, d=12.0, margin=8.0):
         if rx0 <= x and x + w <= rx1 and ry0 <= y and y + d <= ry1:
             return (x, y)
     return None
+
+
+# --- PA calibration beside the print (PA_Calibration switch) ------------------
+# the calibration's area around its origin (X, Y = the first PA line's start,
+# helper/lidar_pa_flow.py plan_pa_flow with TESTS=PA): prime line on the left,
+# 9 lines, the laser strip's end on the right
+PA_AREA = (-14.0, -2.0, 24.0, 122.0)
+
+
+def print_keepout(area, polygons, margin, run):
+    """The box the start of a print uses: the first layer (area: x0, y0, x1,
+    y1 with brim and skirt, plus the objects' outlines) with `margin` mm
+    around it, where the purge line goes, wide enough for a purge line of
+    `run` mm centred on any of its sides."""
+    xs = [area[0], area[2]] + [p[0] for poly in polygons for p in poly]
+    ys = [area[1], area[3]] + [p[1] for poly in polygons for p in poly]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    dx = max(0.0, (run - (x1 - x0)) / 2.0)
+    dy = max(0.0, (run - (y1 - y0)) / 2.0)
+    return (x0 - max(margin, dx), y0 - max(margin, dy),
+            x1 + max(margin, dx), y1 + max(margin, dy))
+
+
+def pa_spots(busy, reach, plate, ref=None, step=10.0):
+    """Origins (x, y) where the PA calibration fits beside the print, best
+    first. busy: print_keepout's box; reach (xmin, xmax, ymin, ymax): the
+    origins nozzle and laser both reach; plate (x0, y0, x1, y1): the area
+    must lie on it. Best = the bed mesh (print, spot and the zero reference
+    point ref in one box) grows least, then nearest to the print's middle."""
+    ax0, ay0, ax1, ay1 = PA_AREA
+    lo_x, hi_x = max(reach[0], plate[0] - ax0), min(reach[1], plate[2] - ax1)
+    lo_y, hi_y = max(reach[2], plate[1] - ay0), min(reach[3], plate[3] - ay1)
+    if not (lo_x <= hi_x and lo_y <= hi_y):
+        return []
+
+    def axis(lo, hi, extra):
+        vals = set([round(lo, 1), round(hi, 1)])
+        v = math.ceil(lo / step) * step
+        while v <= hi:
+            vals.add(round(v, 1))
+            v += step
+        vals.update(round(e, 1) for e in extra)
+        return sorted(v for v in vals if lo <= v <= hi)
+    cx, cy = (busy[0] + busy[2]) / 2.0, (busy[1] + busy[3]) / 2.0
+    # right against the box and centred on it, besides the grid
+    xs = axis(lo_x, hi_x, (busy[0] - ax1 - 0.1, busy[2] - ax0 + 0.1,
+                           cx - (ax0 + ax1) / 2.0))
+    ys = axis(lo_y, hi_y, (busy[1] - ay1 - 0.1, busy[3] - ay0 + 0.1,
+                           cy - (ay0 + ay1) / 2.0))
+    bx0, by0, bx1, by1 = busy
+    if ref is not None:
+        bx0, bx1 = min(bx0, ref[0]), max(bx1, ref[0])
+        by0, by1 = min(by0, ref[1]), max(by1, ref[1])
+    out = []
+    for x in xs:
+        a0, a1 = x + ax0, x + ax1
+        for y in ys:
+            b0, b1 = y + ay0, y + ay1
+            if a0 < busy[2] and a1 > busy[0] and b0 < busy[3] \
+                    and b1 > busy[1]:
+                continue
+            box = (max(bx1, a1) - min(bx0, a0)) * (max(by1, b1)
+                                                   - min(by0, b0))
+            d = math.hypot((a0 + a1) / 2.0 - cx, (b0 + b1) / 2.0 - cy)
+            out.append((round(box, 1), round(d, 1), x, y))
+    return [(x, y) for _, _, x, y in sorted(out)]
+
+
+def pa_inline_moves(gcode):
+    """The PA lines of plan_pa_flow's G-code (what it prints between
+    EXCLUDE_OBJECT_START and _END) for use inside another print: only moves
+    and PA changes, these with FORCE=1 (the SET_PRESSURE_ADVANCE macro puts
+    the saved PA in the place of a print's own values). ValueError for
+    anything else in there."""
+    out, inside, ended = [], False, False
+    for line in gcode:
+        line = line.strip()
+        if line.startswith("EXCLUDE_OBJECT_START"):
+            inside = True
+        elif line.startswith("EXCLUDE_OBJECT_END"):
+            ended = inside
+            break
+        elif not inside or not line or line.startswith(";"):
+            continue
+        elif line.startswith("SET_PRESSURE_ADVANCE ADVANCE="):
+            out.append(line + " FORCE=1")
+        elif line.startswith(("G0 ", "G1 ")):
+            out.append(line)
+        else:
+            raise ValueError("unexpected line in the PA lines: %s" % (line,))
+    if not ended or not out:
+        raise ValueError("no PA lines in the plan")
+    return out
 
 
 def purge_offset(measured_mm, height_mm, bias_mm, clamp=0.05, reject=0.15):
