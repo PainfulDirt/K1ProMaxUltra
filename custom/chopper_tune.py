@@ -12,7 +12,7 @@
 # stepper_y.
 #   1. with the present setting, 20 to 100 mm/s: the two speeds where the
 #      motor shakes most (SPEEDS= skips this)
-#   2. a search at those speeds, from four starting points (130-170 settings)
+#   2. a search at those speeds, from four starting points (130-210 settings)
 #   3. the best three once more
 #   4. the winner against the present setting, turn and turn about, at nine
 #      speeds from 25 to 200 mm/s: only that decides

@@ -36,9 +36,11 @@ Once a day, the first hour the printer has nothing to do (`custom/cleanup.sh --d
 
 ## Driver settings
 
-`CHOPPER_TUNE_RUN` ([custom/chopper_tune.py](../custom/chopper_tune.py)) looks for the `driver_TBL`, `TOFF`, `HSTRT` and `HEND` the X and Y motors run smoothest with, measured with the accelerometer. It moves one motor at a time (the diagonals of a CoreXY printer), finds the two speeds where it hums most, tries about 130 settings there and then compares the winner with the present setting, turn and turn about, at 25-200 mm/s. ~10 min per motor, clear plate, the numbers are calculated on the Pi and kept in `/var/lib/k1-lidar/chopper/`.
+`CHOPPER_TUNE_RUN` ([custom/chopper_tune.py](../custom/chopper_tune.py)) looks for the `driver_TBL`, `TOFF`, `HSTRT` and `HEND` the X and Y motors run smoothest with, measured with the accelerometer. It moves one motor at a time (the diagonals of a CoreXY printer), finds the two speeds where it hums most, tries 130-210 settings there and then compares the winner with the present setting, turn and turn about, at 25-200 mm/s. 15-18 min per motor, clear plate, the numbers are calculated on the Pi and kept in `/var/lib/k1-lidar/chopper/`.
 
-It only reports: afterwards the drivers have the old setting, X and Y are homed and phase correction is on again. When it says "better", `CHOPPER_TUNE_SAVE` and `SAVE_CONFIG` keep the setting; then run `PHASE_CORRECTION_CALIBRATE`, the old profile belongs to the old setting. Settings whose chopper could be heard are left out. The method comes from [chopper-autotune](https://github.com/anton-vinogradov/chopper-autotune). Not run on this printer yet.
+It only reports: afterwards the drivers have the old setting, X and Y are homed and phase correction is on again. When it says "better", `CHOPPER_TUNE_SAVE` and `SAVE_CONFIG` keep the setting; then run `PHASE_CORRECTION_CALIBRATE`, the old profile belongs to the old setting. Settings whose chopper could be heard are left out. The method comes from [chopper-autotune](https://github.com/anton-vinogradov/chopper-autotune). During the run the extruder's motor is off (so are the questions to its driver, which got lost beside the accelerometer's data and stopped Klipper in the first try).
+
+First runs on this printer, 2027-01-01: with the present 2/1/0/0 (TBL/TOFF/HSTRT/HEND) the motors hum most at 28-36 and 72 mm/s. Motor A: the best of 168 settings (3/4/7/1) is 13-37 % calmer there, but 11-25 % rougher at 110-200 mm/s. Motor B: 2/4/7/0 is 9-36 % calmer up to 72 mm/s, 9-14 % rougher at 110 and 170-200. Both kept as they were: little to gain at printing speed.
 
 ## SSH
 
