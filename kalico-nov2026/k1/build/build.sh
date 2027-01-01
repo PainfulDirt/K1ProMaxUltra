@@ -12,8 +12,9 @@ set -e
 KALICO=${KALICO:-e907be1bf7d126658f1e2fa5c39ed971551d82e2}
 PHASE=${PHASE:-v0.16.0}
 HERE=$(cd "$(dirname "$0")" && pwd)
-[ -f "$1/libc.so.6" ] && [ -f "$1/libm.so.6" ] && [ -f "$1/libpthread.so.0" ] || {
-    sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
+for l in libc.so.6 libm.so.6 libpthread.so.0; do
+    if [ ! -f "$1/$l" ]; then sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; fi
+done
 LIBS=$(cd "$1" && pwd)
 mkdir -p "${2:-$HERE/out}"
 OUT=$(cd "${2:-$HERE/out}" && pwd)
