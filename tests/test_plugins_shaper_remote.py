@@ -115,6 +115,8 @@ class Tester:
 
     def run_test(self, seq, axis, gcmd):
         t0, n = self.th.t, int(self.seconds * 3200)
+        if self.printer.before is None:
+            self.printer.before = list(self.printer.scripts)
         for i in range(0, n, 320):
             data = []
             for k in range(i, min(i + 320, n)):
@@ -133,6 +135,8 @@ class Printer:
         self.reactor = Reactor()
         self.scripts = []
         self.saved = {}
+        # G-code sent before the accelerometer's first sample
+        self.before = None
         gcode = types.SimpleNamespace(
             register_command=lambda *a, **k: None,
             run_script_from_command=self.scripts.append)
@@ -176,7 +180,7 @@ class TestShaperRemote(unittest.TestCase):
     def make(self, addr=None, **kw):
         self.th = Toolhead()
         self.tester = Tester(self.th, **kw)
-        self.printer = Printer(self.tester, self.th)
+        self.printer = self.tester.printer = Printer(self.tester, self.th)
         cfg = types.SimpleNamespace(
             get_printer=lambda: self.printer,
             get=lambda k, d=None: addr or self.addr)
@@ -189,7 +193,13 @@ class TestShaperRemote(unittest.TestCase):
         sr.cmd_SHAPER_CALIBRATE(g)
         st = sr.get_status(0)
         self.assertTrue(st["applied"])
-        self.assertEqual(len(self.printer.scripts), 2)
+        # the accelerometer fills the toolhead board's serial link; answers of
+        # the extruder's driver to Kalico's check every second got lost there
+        # until Kalico shut down (2027-01-01). A motor that is off isn't asked
+        self.assertEqual(len(self.printer.before), 1)
+        self.assertTrue(self.printer.before[0].startswith(
+            "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0\n"))
+        self.assertEqual(len(self.printer.scripts), 3)
         self.assertEqual(set(self.printer.saved), {
             ("input_shaper", "shaper_%s_%s" % (k, a))
             for k in ("type", "freq") for a in "xy"})

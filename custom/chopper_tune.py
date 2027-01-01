@@ -315,8 +315,11 @@ class ChopperTune:
             if not isinstance(e, (shaper_remote.RemoteError, OSError,
                                   self.printer.command_error)):
                 logging.exception("chopper_tune")
-            raise gcmd.error("CHOPPER_TUNE failed: %s. The drivers have"
-                             " their old setting" % (e or type(e).__name__,))
+            raise gcmd.error("CHOPPER_TUNE failed: %s. %s" % (
+                e or type(e).__name__,
+                "Klipper is shut down: after FIRMWARE_RESTART the drivers have"
+                " printer.cfg's setting" if self.printer.is_shutdown() else
+                "The drivers have their old setting"))
         finally:
             self.busy = False
 
@@ -336,6 +339,7 @@ class ChopperTune:
             chan = shaper_remote.Channel(self.reactor, self.service)
             chan.call({"cmd": "chop_begin"}, 10.0)
             data = shaper_remote.Channel(self.reactor, self.service)
+            shaper_remote.rest_extruder(self.printer)
             # from here on something changes
             if phase:
                 undo.append("PHASE_CORRECTION_ENABLE")
@@ -362,7 +366,8 @@ class ChopperTune:
             for c in (chan, data):
                 if c is not None:
                     c.close()
-            for script in reversed(undo):
+            for script in reversed(undo if not self.printer.is_shutdown()
+                                   else []):
                 try:
                     run_script(script)
                 except Exception:

@@ -127,6 +127,17 @@ class Channel:
             self.reactor.pause(now + 0.02)
 
 
+def rest_extruder(printer):
+    """Before a longer stream: the extruder's motor off, so Kalico stops asking
+    its driver every second. The accelerometer fills ~90 % of the toolhead
+    board's serial link (20 of 23 kB/s) and the board drops an answer that
+    does not fit: 10 lost in a row and Kalico shuts down ("Timeout on wait for
+    'tmcuart_response'", 2027-01-01 after 5 min). The next extrusion switches
+    the motor on again. The pause lets Kalico's last message to it through."""
+    printer.lookup_object("gcode").run_script_from_command(
+        "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0\nG4 P500\nM400")
+
+
 class Stream:
     """The accelerometer client of one sweep: batches to the service."""
 
@@ -228,6 +239,7 @@ class ShaperRemote:
         try:
             # the Pi answers before anything moves
             chan.call({"cmd": "shaper_begin"}, 10.0)
+            rest_extruder(self.printer)
             for name in axes:
                 self._sweep(gcmd, chan, name, name)
             if belts:

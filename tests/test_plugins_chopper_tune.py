@@ -212,7 +212,7 @@ class TestRun(unittest.TestCase):
         self.tmc = {"A": Tmc(**self.OLD), "B": Tmc(**self.OLD)}
         self.scripts, self.saved = [], {}
         self.pc = PhaseCorrection()
-        self.state = "standby"
+        self.state, self.down = "standby", False
         objs = {
             "gcode": types.SimpleNamespace(
                 register_command=lambda *a, **k: None,
@@ -226,6 +226,7 @@ class TestRun(unittest.TestCase):
                 set=lambda s, o, v: self.saved.update({(s, o): v}))}
         printer = types.SimpleNamespace(
             command_error=command_error, get_reactor=lambda: Reactor(),
+            is_shutdown=lambda: self.down,
             lookup_object=lambda n, d=None: objs.get(n, d),
             load_object=lambda c, n: self.world)
         self.ct = self.m.load_config(types.SimpleNamespace(
@@ -241,6 +242,9 @@ class TestRun(unittest.TestCase):
         self.tmp.cleanup()
 
     def script(self, s):
+        if s.startswith("SET_STEPPER_ENABLE"):
+            # before the accelerometer's stream, or it does not help
+            self.assertIsNone(self.world.cb)
         self.scripts.extend(s.split("\n"))
         if s.startswith("PHASE_CORRECTION_"):
             self.pc.enabled = s.endswith("ENABLE")
@@ -274,6 +278,9 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.tmc["A"].chip, self.OLD)
         self.assertEqual(self.tmc["A"].fields.v, self.OLD)
         self.assertEqual(self.tmc["B"].writes, [])
+        # the extruder's driver is not asked over the busy link (test_shaper)
+        self.assertIn("SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0",
+                      self.scripts)
         self.assertEqual(self.scripts[-3:], [
             "G28 X Y", "SET_VELOCITY_LIMIT ACCEL=12000"
             " MINIMUM_CRUISE_RATIO=0.500", "PHASE_CORRECTION_ENABLE"])
@@ -315,6 +322,18 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.tmc["A"].chip, self.OLD)
         self.assertTrue(self.pc.enabled)
         self.assertIn("G28 X Y", self.scripts)
+        self.assertFalse(self.ct.busy)
+
+    def test_a_shutdown_is_told_as_it_is(self):
+        def broken(motor, v):
+            self.down = True
+            raise command_error("boom")
+        self.world.shake = broken
+        with self.assertRaises(command_error) as cm:
+            self.ct.cmd_CHOPPER_TUNE(GCmd(MOTOR="A", SPEEDS="48"))
+        self.assertIn("FIRMWARE_RESTART", str(cm.exception))
+        self.assertNotIn("old setting", str(cm.exception))
+        self.assertNotIn("G28 X Y", self.scripts)   # nothing would run
         self.assertFalse(self.ct.busy)
 
     def test_missing_samples_fail(self):
