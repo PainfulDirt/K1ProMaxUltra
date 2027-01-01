@@ -6,13 +6,13 @@
 # one motor back and forth with one setting after the other and keeps the one
 # that shakes the head least.
 #
-# CHOPPER_TUNE [MOTOR=A|B|BOTH] [SPEEDS=48,70]: ~10 min per motor. Needs a
+# CHOPPER_TUNE [MOTOR=A|B|BOTH] [SPEEDS=48,70]: ~15 min per motor. Needs a
 # homed printer, a clear plate and the Pi. On a CoreXY printer a diagonal
 # turns one motor only: along X+Y motor A = stepper_x, along X-Y motor B =
 # stepper_y.
 #   1. with the present setting, 20 to 100 mm/s: the two speeds where the
 #      motor shakes most (SPEEDS= skips this)
-#   2. a search at those speeds, from four starting points (~130 settings)
+#   2. a search at those speeds, from four starting points (130-170 settings)
 #   3. the best three once more
 #   4. the winner against the present setting, turn and turn about, at nine
 #      speeds from 25 to 200 mm/s: only that decides
@@ -283,7 +283,7 @@ class ChopperTune:
 
     desc_CHOPPER_TUNE = (
         "Find the driver setting the X/Y motors run smoothest with"
-        " (MOTOR=A|B|BOTH, ~10 min each, homed, plate clear)")
+        " (MOTOR=A|B|BOTH, ~15 min each, homed, plate clear)")
 
     def cmd_CHOPPER_TUNE(self, gcmd):
         motor = gcmd.get("MOTOR", "BOTH").strip().upper()

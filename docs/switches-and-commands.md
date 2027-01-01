@@ -50,7 +50,7 @@ Pellcorp's older **Bed_Warp_Stabilisation** (a fixed timer after the bed reaches
 | `BELTS_SHAPER_CALIBRATION` | measures both belts and draws the comparison |
 | `LIDAR_MESH` | a LiDAR bed mesh now: see [lidar.md](lidar.md#bed-mesh) |
 | `MESH_BENCHMARK_RUN` | compares all mesh methods on a hot plate |
-| `CHOPPER_TUNE_RUN` | `MOTOR=A\|B\|BOTH`: tries other driver settings of the X/Y motors and measures how much the head shakes, ~10 min per motor, clear plate; reports only: see [maintenance.md](maintenance.md#driver-settings) |
+| `CHOPPER_TUNE_RUN` | `MOTOR=A\|B\|BOTH`: tries other driver settings of the X/Y motors and measures how much the head shakes, ~15 min per motor, clear plate; reports only: see [maintenance.md](maintenance.md#driver-settings) |
 | `NOZZLE_GROWTH_RUN` | cleans the nozzle and measures how much longer it gets per degree, ~15 min on the empty plate (best without filament): see [features.md](features.md#nozzle-growth) |
 | `LIDAR_XY_CHECK_RUN` | `MOTOR=A\|B\|BOTH`: photos of the empty plate show bad spots of an X/Y belt or a pulley out of true, ~11 min per motor: see [lidar.md](lidar.md#checking-the-xy-belts) |
 | `LIDAR_MICROSCOPE_RUN` | `X= Y= SIZE=30\|60,20 SURFACE=`: a large close-up picture (0.02 mm per pixel) of the plate or of a printed surface, in `config/microscope`: see [lidar.md](lidar.md#microscope) |

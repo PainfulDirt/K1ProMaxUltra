@@ -38,7 +38,7 @@ Then the nozzle taps the bed at the mesh zero point, and that contact becomes Z=
 
 `NOZZLE_GROWTH_RUN` ([custom/nozzle_growth.py](../custom/nozzle_growth.py)) cleans the nozzle and touches the plate at 100, 125, 150 and 170 °C and back down again. The Microprobe touches the same spot each time, so what the bed does meanwhile drops out; a line through the differences is the growth per degree. A run that doesn't fit a line (plastic on the nozzle) isn't saved. ~15 min on an empty plate, best without filament. Measure again after changing the nozzle or the hotend.
 
-From then on a first layer hotter than `reference_temp` (220 °C, where `z_offset` of `[load_cell_probe]` is right) is lifted by the growth, at most 0.05 mm and never closer to the plate. A filament with a learned Z offset (`First_Layer_Learn`) keeps that one: it was learned with the hot nozzle, so the growth is already in it. `NOZZLE_GROWTH` shows what is in use. Not measured on this printer yet; other people found 0.5-1.1 µm per degree, 0.015-0.035 mm at 250 °C.
+From then on a first layer hotter than `reference_temp` (220 °C, where `z_offset` of `[load_cell_probe]` is right) is lifted by the growth, at most 0.05 mm and never closer to the plate. A filament with a learned Z offset (`First_Layer_Learn`) keeps that one: it was learned with the hot nozzle, so the growth is already in it. `NOZZLE_GROWTH` shows what is in use. Measured here on 2027-01-01, with filament loaded: 0.44 ±0.08 µm per degree, so +0.013 mm at 250 °C and nothing for PLA; other people found 0.5-1.1 µm.
 
 ## Microprobe position and reach
 
